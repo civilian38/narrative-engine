@@ -3,9 +3,11 @@ import asyncio
 from dataclasses import dataclass
 import logging
 from llama_cpp import Llama
-from typing import Any, Iterator
+from typing import Any, Iterator, AsyncIterator
 from pydantic import TypeAdapter, BaseModel, ValidationError
+from enum import Enum
 
+from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
 from narrative_engine.exceptions import (
     ExternalServiceError,
     InvalidModelResponseError,
@@ -21,18 +23,23 @@ logger = logging.getLogger(__name__)
 
 
 class StreamJsonParser:
-    def __init__(self):
+    def __init__(
+        self,
+        validation_context: Any | None = None,
+    ):
         self.stack: list[str] = []
+        self.raw_response: list[str] = []
         self.in_string = False
         self.escaped = False
 
         self.content_adapter = TypeAdapter(StoryContentItem)
+        self.validation_context = validation_context
 
     def stream_in(
         self,
         chunk: str,
-        validation_context: Any | None = None,
     ) -> Iterator[StoryContentItem]:
+        self.raw_response.append(chunk)
 
         for c in chunk:
 
@@ -58,9 +65,6 @@ class StreamJsonParser:
 
             # Handle the beginning of an object or array.
             if c in {"{", "["}:
-                if self.stack:
-                    self.stack[-1] += c
-
                 self.stack.append(c)
                 continue
 
@@ -101,7 +105,7 @@ class StreamJsonParser:
                             try:
                                 yield self.content_adapter.validate_python(
                                     data,
-                                    context=validation_context,
+                                    context=self.validation_context,
                                 )
                             except ValidationError as e:
                                 raise InvalidModelResponseError(
@@ -114,11 +118,21 @@ class StreamJsonParser:
             if self.stack:
                 self.stack[-1] += c
 
-    def finish(self) -> None:
+    def finish(self) -> StoryCreationResponse:
         if self.stack or self.in_string:
             raise InvalidModelResponseError(
                 "The model response ended before the JSON document was complete."
             )
+
+        if not self.raw_response:
+            raise InvalidOperationError(
+                "chunk response not executed"
+            )
+
+        return StoryCreationResponse.model_validate_json(
+            "".join(self.raw_response),
+            context=self.validation_context,
+        )
 
 @dataclass
 class LLMTask:
@@ -133,6 +147,24 @@ class LLMTask:
     max_retries: int = 3
 
 
+class StreamQueueItemType(str, Enum):
+    content = "content"
+    done = "done"
+    error_retry = "error_retry"
+    error_fail = "error_fail"
+
+
+class StreamQueueItem(BaseModel):
+    type: StreamQueueItemType
+    content: StoryContentItem | SessionTurnRetrieve | None
+
+
+class LMSStatus(str, Enum):
+    idle = "idle"
+    creating_story = "creating_story"
+    updating_character = "updating_character"
+
+
 class LocalModelService:
     def __init__(
         self,
@@ -140,12 +172,11 @@ class LocalModelService:
         model_path: str,
         n_gpu_layers: int,
         n_ctx: int,
-        verbose: bool,
+        verbose: bool = False,
         max_tokens: int = 128000,
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
     ):
-        self.raw_response: list[str] = []
         self.database = database
         self.llm = Llama(
             model_path=model_path,
@@ -157,31 +188,55 @@ class LocalModelService:
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty
         self.llm_service = LLMService(database)
+        self.status = LMSStatus.idle
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+        self._schedule_lock = asyncio.Lock()
         self.queue: asyncio.Queue[LLMTask] = asyncio.Queue()
+        self.stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
 
     async def schedule_story_creation(
-        self,
-        session_narrative_id: int,
-        user_input: str,
+            self,
+            session_narrative_id: int,
+            user_input: str,
     ):
-        allowed_ids, prompt = await asyncio.to_thread(
-            lambda: self.llm_service.create_story_prompt(
-                session_narrative_id,
-                user_input, return_allowed_ids=True
-            )
-        )
-        await self.queue.put(
-            LLMTask(
-                user_input=user_input,
-                prompt=prompt,
-                response_model=StoryCreationResponse,
-                error_history="",
-                kwargs={
-                    "session_narrative_id": session_narrative_id},
-                yield_response_type=None,
-                validation_context=LLMService.allowed_id_config_generator(allowed_ids)
-            )
-        )
+        async with self._schedule_lock:
+            await self._idle_event.wait()
+            self._idle_event.clear()
+            self.status = LMSStatus.creating_story
+
+            try:
+                if not self.stream_queue.empty():
+                    logger.info("Stream Queue is not empty before calling schedule_story_creation")
+                    while not self.stream_queue.empty():
+                        try:
+                            self.stream_queue.get_nowait()
+                            self.stream_queue.task_done()
+                        except asyncio.QueueEmpty:
+                            break
+
+                allowed_ids, prompt = await asyncio.to_thread(
+                    lambda: self.llm_service.create_story_prompt(
+                        session_narrative_id,
+                        user_input,
+                        return_allowed_ids=True,
+                    )
+                )
+                await self.queue.put(
+                    LLMTask(
+                        user_input=user_input,
+                        prompt=prompt,
+                        response_model=StoryCreationResponse,
+                        error_history="",
+                        kwargs={"session_narrative_id": session_narrative_id},
+                        yield_response_type=None,
+                        validation_context=LLMService.allowed_id_config_generator(allowed_ids),
+                    )
+                )
+            except Exception:
+                self.status = LMSStatus.idle
+                self._idle_event.set()
+                raise
 
     async def schedule_character_update(
         self,
@@ -222,35 +277,51 @@ class LocalModelService:
             except Exception as e:
                 logger.exception(f"LLM task processing failed: {e}")
 
+                if task.response_model == StoryCreationResponse:
+                    await self.stream_queue.put(
+                        StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
+                    )
+
             finally:
                 self.queue.task_done()
 
-    async def process_task(self, task: LLMTask):
-        response = await asyncio.to_thread(
-            lambda: self.llm.create_chat_completion(
-                messages=[
-                    {
-                        "role": "user",
-                        "content": task.prompt + task.error_history,
-                    }
-                 ],
-                response_format={
-                    "type": "json_object",
-                    "schema": task.response_model.model_json_schema(),
-                 },
-                max_tokens=self.max_tokens,
-                 temperature=self.temperature,
-                 repeat_penalty=self.repeat_penalty,
-            )
-        )
-        response_text = response["choices"][0]["message"]["content"]
+                if self.queue.empty():
+                    self.status = LMSStatus.idle
+                    self._idle_event.set()
 
+    async def process_task(self, task: LLMTask):
         if task.response_model == StoryCreationResponse:
+            self.status = LMSStatus.creating_story
             try:
-                story_validated_data = StoryCreationResponse.model_validate_json(
-                    response_text,
-                    context=task.validation_context
-                )
+                parser = StreamJsonParser(task.validation_context)
+
+                loop = asyncio.get_running_loop()
+
+                def _run_stream():
+                    model_response = self.llm.create_chat_completion(
+                        messages=[{"role": "user", "content": task.prompt + task.error_history}],
+                        response_format={
+                            "type": "json_object",
+                            "schema": task.response_model.model_json_schema(),
+                        },
+                        max_tokens=self.max_tokens,
+                        temperature=self.temperature,
+                        repeat_penalty=self.repeat_penalty,
+                        stream=True,
+                    )
+                    for chunk in model_response:
+                        content = chunk["choices"][0]["delta"].get("content")
+                        if content is None:
+                            continue
+                        for item in parser.stream_in(content):
+                            queue_item = StreamQueueItem(
+                                type=StreamQueueItemType.content,
+                                content=item
+                            )
+                            loop.call_soon_threadsafe(self.stream_queue.put_nowait, queue_item)
+
+                await asyncio.to_thread(_run_stream)
+                story_validated_data = parser.finish()
 
                 if task.user_input is None:
                     raise InvalidOperationError(
@@ -268,23 +339,35 @@ class LocalModelService:
                     )
                 )
 
+                item_done = StreamQueueItem(type=StreamQueueItemType.done, content=story_pushed_data)
+                await self.stream_queue.put(item_done)
 
                 for character_id in story_validated_data.involved_character_ids:
                     await self.schedule_character_update(character_id, story_pushed_data.id)
 
-            except ValidationError as e:
-                error_summary = "; ".join(
-                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                    for err in e.errors()
-                )
+            except (ValidationError, InvalidModelResponseError) as e:
+                if isinstance(e, ValidationError):
+                    error_summary = "; ".join(
+                        f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
+                        for err in e.errors()
+                    )
+                else:
+                    error_summary = str(e)
                 feedback = (
                     "=====\n"
-                    "The previous JSON response failed schema validation.\n"
+                    "The previous JSON model_response failed schema validation.\n"
                     f"Validation errors: {error_summary}\n"
-                    "Correct the errors and regenerate the complete response.\n"
+                    "Correct the errors and regenerate the complete model_response.\n"
                     "Return a JSON object only."
                 )
+
                 if task.retry_count < task.max_retries:
+                    await self.stream_queue.put(
+                        StreamQueueItem(
+                            type=StreamQueueItemType.error_retry,
+                            content=None
+                        )
+                    )
 
                     await self.queue.put(
                         LLMTask(
@@ -301,10 +384,37 @@ class LocalModelService:
                     )
 
                 else:
+                    await self.stream_queue.put(
+                        StreamQueueItem(
+                            type=StreamQueueItemType.error_fail,
+                            content=None
+                        )
+                    )
                     logger.error("LLM validation retry limit exceeded")
 
         elif task.response_model == CharacterUpdateResponse:
+            self.status = LMSStatus.updating_character
             try:
+                response = await asyncio.to_thread(
+                    lambda: self.llm.create_chat_completion(
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": task.prompt + task.error_history,
+                            }
+                        ],
+                        response_format={
+                            "type": "json_object",
+                            "schema": task.response_model.model_json_schema(),
+                        },
+                        max_tokens=self.max_tokens,
+                        temperature=self.temperature,
+                        repeat_penalty=self.repeat_penalty,
+                    )
+                )
+
+                response_text = response["choices"][0]["message"]["content"]
+
                 character_validated_data = CharacterUpdateResponse.model_validate_json(
                     response_text,
                     context=task.validation_context
@@ -312,11 +422,11 @@ class LocalModelService:
 
                 if task.kwargs.get("session_character_id") is None:
                     raise InvalidOperationError(
-                        "session_character_id is None in story creation"
+                        "session_character_id is None in character update"
                     )
                 if task.kwargs.get("session_turn_id") is None:
                     raise InvalidOperationError(
-                        "session_turn_id is None in story creation"
+                        "session_turn_id is None in character update"
                     )
                 character_pushed_data = await asyncio.to_thread(
                     lambda: self.llm_service.push_character_update_result(
@@ -326,7 +436,6 @@ class LocalModelService:
                     )
                 )
 
-
             except ValidationError as e:
                 error_summary = "; ".join(
                     f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
@@ -334,9 +443,9 @@ class LocalModelService:
                 )
                 feedback = (
                     "=====\n"
-                    "The previous JSON response failed schema validation.\n"
+                    "The previous JSON model_response failed schema validation.\n"
                     f"Validation errors: {error_summary}\n"
-                    "Correct the errors and regenerate the complete response.\n"
+                    "Correct the errors and regenerate the complete model_response.\n"
                     "Return a JSON object only."
                 )
                 if task.retry_count < task.max_retries:
@@ -363,156 +472,12 @@ class LocalModelService:
                 f"Invalid task added to asyncio queue: {str(task.response_model)}"
             )
 
-    def get_chunk_response[T: BaseModel](
-        self,
-        user_input: str,
-        response_model: type[T],
-        validation_context: Any | None = None,
-        max_tokens: int = 128000,
-        temperature: float = 0.8,
-        repeat_penalty: float = 1.1,
-    ):
-        try:
-            response = self.llm.create_chat_completion(
-                messages=[
-                    {
-                        "role": "user",
-                        "content": user_input
-                    }
-                ],
-                response_format={
-                    "type": "json_object",
-                    "schema": response_model.model_json_schema(),
-                },
-                max_tokens=max_tokens,
-                temperature=temperature,
-                repeat_penalty=repeat_penalty,
-                stream=True,
-            )
+    async def pull_stream_output(self) -> AsyncIterator[StreamQueueItem]:
+        while True:
+            item = await self.stream_queue.get()
+            self.stream_queue.task_done()
 
-            parser = StreamJsonParser()
-            self.raw_response = list()
+            yield item
 
-            for chunk in response:
-                content = chunk["choices"][0]["delta"].get("content")
-
-                if content is None:
-                    continue
-
-                self.raw_response.append(content)
-                yield from parser.stream_in(
-                    content,
-                    validation_context,
-                )
-
-            parser.finish()
-
-        except NarrativeEngineError:
-            raise
-        except Exception as e:
-            raise ExternalServiceError(
-                f"The local model request failed: {e}"
-            ) from e
-
-    def get_validated_response[T: BaseModel](
-        self,
-        response_model: type[T],
-        validation_context: Any | None = None,
-    ) -> T:
-        if not self.raw_response:
-            raise InvalidOperationError(
-                "No streamed model response is available. Call get_chunk_response() first."
-            )
-
-        try:
-            return response_model.model_validate_json(
-                "".join(self.raw_response),
-                context=validation_context,
-            )
-        except ValidationError as e:
-            raise InvalidModelResponseError(
-                f"The streamed model response failed schema validation: {e}"
-            ) from e
-
-
-def generate_structured_response[T: BaseModel](
-    llm: Llama,
-    user_input: str,
-    response_model: type[T],
-    validation_context: Any | None = None,
-    max_retries: int = 3,
-    max_tokens: int = 128000,
-    temperature: float = 0.8,
-    repeat_penalty: float = 1.1,
-) -> T:
-    if max_retries < 0:
-        raise InvalidOperationError(
-            "max_retries must be a non-negative integer."
-        )
-
-    messages = [
-        {
-            "role": "user",
-            "content": user_input
-        }
-    ]
-
-    for attempt in range(1 + max_retries):
-        try:
-            response = llm.create_chat_completion(
-                messages=messages,
-                response_format={
-                    "type": "json_object",
-                    "schema": response_model.model_json_schema(),
-                },
-                max_tokens=max_tokens,
-                temperature=temperature,
-                repeat_penalty=repeat_penalty,
-            )
-        except Exception as e:
-            raise ExternalServiceError(
-                f"The local model request failed: {e}"
-            ) from e
-
-        output = response["choices"][0]["message"]["content"]
-
-        if not output:
-            raise InvalidModelResponseError(
-                "The local model returned an empty response."
-            )
-
-        try:
-            return response_model.model_validate_json(
-                output,
-                context=validation_context
-            )
-
-        except ValidationError as e:
-            error_summary = "; ".join(
-                f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                for err in e.errors()
-            )
-
-            if attempt == max_retries:
-                raise InvalidModelResponseError(
-                    f"The local model returned invalid JSON after "
-                    f"{max_retries + 1} attempts: {error_summary}"
-                ) from e
-
-            feedback = (
-                "The previous JSON response failed schema validation.\n"
-                f"Validation errors: {error_summary}\n"
-                "Correct the errors and regenerate the complete response.\n"
-                "Return a JSON object only."
-            )
-
-            messages.append(
-                {
-                    "role": "user",
-                    "content": feedback,
-                }
-            )
-
-    raise InvalidModelResponseError(
-        "The local model response retry loop ended without a valid response."
-    )
+            if item.type in {StreamQueueItemType.done, StreamQueueItemType.error_fail}:
+                break
