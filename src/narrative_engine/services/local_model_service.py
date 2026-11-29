@@ -163,6 +163,7 @@ class LMSStatus(str, Enum):
     idle = "idle"
     creating_story = "creating_story"
     updating_character = "updating_character"
+    updating_db = "updating_db"
 
 
 class LocalModelService:
@@ -238,32 +239,6 @@ class LocalModelService:
                 self._idle_event.set()
                 raise
 
-    async def schedule_character_update(
-        self,
-        session_character_id: int,
-        session_turn_id: int,
-    ):
-        allowed_ids, prompt = await asyncio.to_thread(
-            lambda: self.llm_service.create_character_update_prompt(
-                session_character_id,
-                return_allowed_ids=True
-            )
-        )
-        await self.queue.put(
-            LLMTask(
-                user_input=None,
-                prompt=prompt,
-                response_model=CharacterUpdateResponse,
-                error_history="",
-                kwargs={
-                    "session_turn_id": session_turn_id,
-                    "session_character_id": session_character_id,
-                },
-                yield_response_type=None,
-                validation_context=LLMService.allowed_id_config_generator(allowed_ids)
-            )
-        )
-
     async def schedule_worker(self):
         while True:
             task = await self.queue.get()
@@ -331,19 +306,30 @@ class LocalModelService:
                     raise InvalidOperationError(
                         "session narrative id is None in story creation"
                     )
+                character_updates: list[tuple[int, CharacterUpdateResponse]] = []
+                for character_id in story_validated_data.involved_character_ids:
+                    character_update = await self._create_character_update(
+                        character_id,
+                        story_validated_data,
+                    )
+                    character_updates.append((character_id, character_update))
+
+                self.status = LMSStatus.updating_db
                 story_pushed_data = await asyncio.to_thread(
-                    lambda: self.llm_service.push_story_creation_result(
+                    lambda: self.llm_service.push_story_and_character_updates(
                         task.kwargs["session_narrative_id"],
                         task.user_input,
-                        story_validated_data
+                        story_validated_data,
+                        character_updates,
                     )
                 )
 
-                item_done = StreamQueueItem(type=StreamQueueItemType.done, content=story_pushed_data)
-                await self.stream_queue.put(item_done)
-
-                for character_id in story_validated_data.involved_character_ids:
-                    await self.schedule_character_update(character_id, story_pushed_data.id)
+                await self.stream_queue.put(
+                    StreamQueueItem(
+                        type=StreamQueueItemType.done,
+                        content=story_pushed_data,
+                    )
+                )
 
             except (ValidationError, InvalidModelResponseError) as e:
                 if isinstance(e, ValidationError):
@@ -392,85 +378,76 @@ class LocalModelService:
                     )
                     logger.error("LLM validation retry limit exceeded")
 
-        elif task.response_model == CharacterUpdateResponse:
-            self.status = LMSStatus.updating_character
+        else:
+            raise InvalidOperationError(
+                f"Invalid task added to asyncio queue: {str(task.response_model)}"
+            )
+
+    async def _create_character_update(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+        max_retries: int = 3,
+    ) -> CharacterUpdateResponse:
+        self.status = LMSStatus.updating_character
+        allowed_ids, prompt = await asyncio.to_thread(
+            lambda: self.llm_service.create_character_update_prompt(
+                session_character_id,
+                story_result,
+                return_allowed_ids=True,
+            )
+        )
+        validation_context = LLMService.allowed_id_config_generator(allowed_ids)
+        error_history = ""
+
+        for retry_count in range(max_retries + 1):
+            response = await asyncio.to_thread(
+                lambda: self.llm.create_chat_completion(
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": prompt + error_history,
+                        }
+                    ],
+                    response_format={
+                        "type": "json_object",
+                        "schema": CharacterUpdateResponse.model_json_schema(),
+                    },
+                    max_tokens=self.max_tokens,
+                    temperature=self.temperature,
+                    repeat_penalty=self.repeat_penalty,
+                )
+            )
+            response_text = response["choices"][0]["message"]["content"]
+
             try:
-                response = await asyncio.to_thread(
-                    lambda: self.llm.create_chat_completion(
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": task.prompt + task.error_history,
-                            }
-                        ],
-                        response_format={
-                            "type": "json_object",
-                            "schema": task.response_model.model_json_schema(),
-                        },
-                        max_tokens=self.max_tokens,
-                        temperature=self.temperature,
-                        repeat_penalty=self.repeat_penalty,
-                    )
-                )
-
-                response_text = response["choices"][0]["message"]["content"]
-
-                character_validated_data = CharacterUpdateResponse.model_validate_json(
+                return CharacterUpdateResponse.model_validate_json(
                     response_text,
-                    context=task.validation_context
+                    context=validation_context,
                 )
-
-                if task.kwargs.get("session_character_id") is None:
-                    raise InvalidOperationError(
-                        "session_character_id is None in character update"
-                    )
-                if task.kwargs.get("session_turn_id") is None:
-                    raise InvalidOperationError(
-                        "session_turn_id is None in character update"
-                    )
-                character_pushed_data = await asyncio.to_thread(
-                    lambda: self.llm_service.push_character_update_result(
-                        task.kwargs["session_character_id"],
-                        task.kwargs["session_turn_id"],
-                        character_validated_data
-                    )
-                )
-
             except ValidationError as e:
                 error_summary = "; ".join(
                     f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
                     for err in e.errors()
                 )
-                feedback = (
+                if retry_count >= max_retries:
+                    logger.error(
+                        "Character update validation retry limit exceeded for character %s",
+                        session_character_id,
+                    )
+                    raise InvalidOperationError(
+                        "Character update validation retry limit exceeded."
+                    ) from e
+
+                error_history += (
                     "=====\n"
                     "The previous JSON model_response failed schema validation.\n"
                     f"Validation errors: {error_summary}\n"
                     "Correct the errors and regenerate the complete model_response.\n"
-                    "Return a JSON object only."
+                    "Return a JSON object only.\n"
                 )
-                if task.retry_count < task.max_retries:
 
-                    await self.queue.put(
-                        LLMTask(
-                            user_input=task.user_input,
-                            prompt=task.prompt,
-                            response_model=task.response_model,
-                            error_history=task.error_history + '\n' + feedback,
-                            kwargs=task.kwargs,
-                            yield_response_type=task.yield_response_type,
-                            validation_context=task.validation_context,
-                            retry_count=task.retry_count + 1,
-                            max_retries=task.max_retries,
-                        )
-                    )
-
-                else:
-                    logger.error("LLM validation retry limit exceeded")
-
-        else:
-            raise InvalidOperationError(
-                f"Invalid task added to asyncio queue: {str(task.response_model)}"
-            )
+        raise InvalidOperationError("Character update did not produce a response.")
 
     async def pull_stream_output(self) -> AsyncIterator[StreamQueueItem]:
         while True:
