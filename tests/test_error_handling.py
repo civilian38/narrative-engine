@@ -1,9 +1,11 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from narrative_engine.domain.models import DialogueType
+from narrative_engine.domain.schemas.llm_io import StoryCreationResponse, StreamQueueItemType
 from narrative_engine.domain.schemas.session_dialogue import SessionDialogueCreate
 from narrative_engine.exceptions import (
     ConfigurationError,
@@ -12,6 +14,7 @@ from narrative_engine.exceptions import (
     OuterAPIError,
 )
 from narrative_engine.services import gemini_service, local_model_service
+from narrative_engine.services.local_model_service import LLMTask
 
 
 class ExampleResponse(BaseModel):
@@ -87,35 +90,58 @@ def test_gemini_invalid_model_response_has_its_own_error_type(monkeypatch):
         )
 
 
-def test_local_model_request_failure_is_reported_as_external_service_error():
+def _run_local_story_task(monkeypatch, model, *, max_retries=0):
+    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: model)
+    service = local_model_service.LocalModelService(
+        database=None,
+        model_path="unused.gguf",
+        n_gpu_layers=0,
+        n_ctx=128,
+    )
+    task = LLMTask(
+        user_input="Continue the story.",
+        prompt="Return a story.",
+        response_model=StoryCreationResponse,
+        error_history="",
+        kwargs={"session_narrative_id": 1},
+        validation_context={"allowed_ids": set()},
+        max_retries=max_retries,
+    )
+
+    async def run():
+        worker = asyncio.create_task(service.schedule_worker())
+        await service.queue.put(task)
+        try:
+            return await asyncio.wait_for(service.stream_queue.get(), timeout=2)
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+
+    return asyncio.run(run())
+
+
+def test_local_model_request_failure_produces_stream_failure(monkeypatch):
     class FakeModel:
         @staticmethod
         def create_chat_completion(**kwargs):
             raise RuntimeError("server unavailable")
 
-    with pytest.raises(ExternalServiceError, match="The local model request failed: server unavailable"):
-        local_model_service.generate_structured_response(
-            llm=FakeModel(),
-            user_input="Return a value.",
-            response_model=ExampleResponse,
-            max_retries=0,
-        )
+    result = _run_local_story_task(monkeypatch, FakeModel())
+
+    assert result.type is StreamQueueItemType.error_fail
 
 
-def test_local_model_invalid_response_has_its_own_error_type():
+def test_local_model_invalid_response_produces_stream_failure(monkeypatch):
     class FakeModel:
         @staticmethod
         def create_chat_completion(**kwargs):
-            return {
-                "choices": [
-                    {"message": {"content": '{"value": "not-an-integer"}'}}
-                ]
-            }
+            return iter([
+                {"choices": [{"delta": {"content": "{"}}]},
+            ])
 
-    with pytest.raises(InvalidModelResponseError, match="invalid JSON after 1 attempts"):
-        local_model_service.generate_structured_response(
-            llm=FakeModel(),
-            user_input="Return a value.",
-            response_model=ExampleResponse,
-            max_retries=0,
-        )
+    result = _run_local_story_task(monkeypatch, FakeModel())
+
+    assert result.type is StreamQueueItemType.error_fail
