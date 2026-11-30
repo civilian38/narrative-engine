@@ -1,3 +1,4 @@
+import asyncio
 from types import TracebackType
 from llama_cpp import Llama
 
@@ -18,11 +19,14 @@ from narrative_engine.domain.schemas.llm_io import (
     CharacterUpdateResponse,
     StoryCreationResponse,
 )
-from narrative_engine.services.local_model_service import LocalModelService
+from narrative_engine.services.local_model_service import (
+    LocalModelService,
+    StreamQueueItem,
+)
 from narrative_engine.services.session_character_opinion_service import SessionCharacterOpinionService
 from narrative_engine.services.session_character_memory_service import SessionCharacterMemoryService
 from narrative_engine.services.session_character_service import SessionCharacterService
-from typing import Self
+from typing import AsyncIterator, Self
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.schemas.template_narrative import (
@@ -409,6 +413,48 @@ class NarrativeEngine:
             resource_id: int,
     ) -> None:
         self.session_turn_service.delete(resource_id)
+
+    # Story generation
+
+    async def stream_story_creation(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> AsyncIterator[StreamQueueItem]:
+        """Generate a story turn and yield its progress and terminal events.
+
+        The method starts a background worker, schedules the requested story,
+        and yields events from the local model service until it reports
+        completion or failure. A ``done`` event means the story and character
+        updates were committed together; an ``error_fail`` event means the
+        operation did not complete successfully. Consume the iterator through a
+        terminal event; closing it early cancels the worker created for this call.
+
+        Args:
+            session_narrative_id: Identifier of the narrative to continue.
+            user_input: Direction or event supplied for the next story turn.
+
+        Yields:
+            Stream events containing generated story content, retry notices, or
+            a terminal success or failure result.
+        """
+        service = self.local_model_service
+        worker = asyncio.create_task(service.schedule_worker())
+        try:
+            await service.schedule_story_creation(
+                session_narrative_id,
+                user_input,
+            )
+            async for event in service.pull_stream_output():
+                yield event
+
+            await service.queue.join()
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
 
     # Story dialogues
 
