@@ -16,10 +16,15 @@ def engine(tmp_path, monkeypatch):
         "narrative_engine.services.local_model_service.Llama",
         lambda **kwargs: None,
     )
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
     db_path = tmp_path / "test_narrative.db"
 
     narrative_engine = NarrativeEngine(
-        db_path=str(db_path)
+        db_path=str(db_path),
+        repo_id="test/model",
     )
 
     try:

@@ -212,7 +212,7 @@ class LocalModelService:
         n_gpu_layers: int,
         n_ctx: int,
         verbose: bool = False,
-        max_tokens: int = 128000,
+        max_tokens: int = 2048,
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
     ):

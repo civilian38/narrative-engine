@@ -1,6 +1,5 @@
 import asyncio
 from types import TracebackType
-from llama_cpp import Llama
 from pydantic import BaseModel
 from typing import Any, AsyncIterator, Self
 
@@ -17,10 +16,6 @@ from narrative_engine.domain.schemas.session_character_memory import (
 )
 from narrative_engine.domain.schemas.session_dialogue import SessionDialogueRetrieve, SessionDialogueList
 from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve, SessionTurnList
-from narrative_engine.domain.schemas.llm_io import (
-    CharacterUpdateResponse,
-    StoryCreationResponse,
-)
 from narrative_engine.services.local_model_service import (
     LocalModelService,
     StreamQueueItem,
@@ -53,17 +48,26 @@ from narrative_engine.services.session_narrative_service import (
 from narrative_engine.services.session_dialogue_service import (
     SessionDialogueService
 )
-from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.session_turn_service import (
     SessionTurnService
 )
-from narrative_engine.config import MODEL_PATH, N_CTX
+from narrative_engine.config import MAX_TOKENS, N_CTX
+from narrative_engine.model_download import resolve_model_path
 
 
 class NarrativeEngine:
     """Public facade for narrative engine operations."""
 
-    def __init__(self, db_path: str = "narrative.db") -> None:
+    def __init__(
+        self,
+        db_path: str = "narrative.db",
+        *,
+        repo_id: str,
+        model_filename: str | None = None,
+        model_revision: str = "main",
+        n_ctx: int | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
         self.database = Database(db_path)
         self.template_narrative_service = TemplateNarrativeService(self.database)
         self.template_character_service = TemplateCharacterService(self.database)
@@ -73,11 +77,17 @@ class NarrativeEngine:
         self.session_character_memory_service = SessionCharacterMemoryService(self.database)
         self.session_turn_service = SessionTurnService(self.database)
         self.session_dialogue_service = SessionDialogueService(self.database)
+        model_path = resolve_model_path(
+            repo_id=repo_id,
+            model_filename=model_filename,
+            revision=model_revision,
+        )
         self.local_model_service = LocalModelService(
             self.database,
-            model_path=MODEL_PATH,
+            model_path=model_path,
             n_gpu_layers=-1,
-            n_ctx=N_CTX,
+            n_ctx=N_CTX if n_ctx is None else n_ctx,
+            max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             verbose=False,
         )
 
