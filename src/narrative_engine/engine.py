@@ -65,6 +65,8 @@ class NarrativeEngine:
         repo_id: str,
         model_filename: str | None = None,
         model_revision: str = "main",
+        n_ctx: int | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         self.database = Database(db_path)
         self.template_narrative_service = TemplateNarrativeService(self.database)
@@ -84,8 +86,8 @@ class NarrativeEngine:
             self.database,
             model_path=model_path,
             n_gpu_layers=-1,
-            n_ctx=N_CTX,
-            max_tokens=MAX_TOKENS,
+            n_ctx=N_CTX if n_ctx is None else n_ctx,
+            max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             verbose=False,
         )
 
