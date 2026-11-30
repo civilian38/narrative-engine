@@ -1,4 +1,8 @@
+import asyncio
 from types import TracebackType
+from llama_cpp import Llama
+from pydantic import BaseModel
+from typing import Any, AsyncIterator, Self
 
 from narrative_engine.domain.models import SessionDialogue, DialogueType
 from narrative_engine.domain.schemas.session_character import (
@@ -17,11 +21,13 @@ from narrative_engine.domain.schemas.llm_io import (
     CharacterUpdateResponse,
     StoryCreationResponse,
 )
+from narrative_engine.services.local_model_service import (
+    LocalModelService,
+    StreamQueueItem,
+)
 from narrative_engine.services.session_character_opinion_service import SessionCharacterOpinionService
 from narrative_engine.services.session_character_memory_service import SessionCharacterMemoryService
 from narrative_engine.services.session_character_service import SessionCharacterService
-from typing import Self
-
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeRetrieve,
@@ -51,6 +57,7 @@ from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.session_turn_service import (
     SessionTurnService
 )
+from narrative_engine.config import MODEL_PATH, N_CTX
 
 
 class NarrativeEngine:
@@ -58,31 +65,21 @@ class NarrativeEngine:
 
     def __init__(self, db_path: str = "narrative.db") -> None:
         self.database = Database(db_path)
-        self.template_narrative_service = TemplateNarrativeService(
-            self.database
+        self.template_narrative_service = TemplateNarrativeService(self.database)
+        self.template_character_service = TemplateCharacterService(self.database)
+        self.session_narrative_service = SessionNarrativeService(self.database)
+        self.session_character_service = SessionCharacterService(self.database)
+        self.session_character_opinion_service = SessionCharacterOpinionService(self.database)
+        self.session_character_memory_service = SessionCharacterMemoryService(self.database)
+        self.session_turn_service = SessionTurnService(self.database)
+        self.session_dialogue_service = SessionDialogueService(self.database)
+        self.local_model_service = LocalModelService(
+            self.database,
+            model_path=MODEL_PATH,
+            n_gpu_layers=-1,
+            n_ctx=N_CTX,
+            verbose=False,
         )
-        self.template_character_service = TemplateCharacterService(
-            self.database
-        )
-        self.session_narrative_service = SessionNarrativeService(
-            self.database
-        )
-        self.session_character_service = SessionCharacterService(
-            self.database
-        )
-        self.session_character_opinion_service = (
-            SessionCharacterOpinionService(self.database)
-        )
-        self.session_character_memory_service = SessionCharacterMemoryService(
-            self.database
-        )
-        self.session_turn_service = SessionTurnService(
-            self.database
-        )
-        self.session_dialogue_service = SessionDialogueService(
-            self.database
-        )
-        self.llm_service = LLMService(self.database)
 
     def initialize(self) -> None:
         self.database.migrate()
@@ -417,6 +414,77 @@ class NarrativeEngine:
     ) -> None:
         self.session_turn_service.delete(resource_id)
 
+    # Story generation
+
+    async def stream_story_creation(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> AsyncIterator[StreamQueueItem]:
+        """Generate a story turn and yield its progress and terminal events.
+
+        The method starts a background worker, schedules the requested story,
+        and yields events from the local model service until it reports
+        completion or failure. A ``done`` event means the story and character
+        updates were committed together; an ``error_fail`` event means the
+        operation did not complete successfully. Consume the iterator through a
+        terminal event; closing it early cancels the worker created for this call.
+
+        Args:
+            session_narrative_id: Identifier of the narrative to continue.
+            user_input: Direction or event supplied for the next story turn.
+
+        Yields:
+            Stream events containing generated story content, retry notices, or
+            a terminal success or failure result.
+        """
+        service = self.local_model_service
+        worker = asyncio.create_task(service.schedule_worker())
+        try:
+            await service.schedule_story_creation(
+                session_narrative_id,
+                user_input,
+            )
+            async for event in service.pull_stream_output():
+                yield event
+
+            await service.queue.join()
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+
+    async def generate_structured_output[T: BaseModel](
+        self,
+        user_input: str,
+        response_model: type[T],
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        repeat_penalty: float | None = None,
+        max_retries: int = 3,
+        validation_context: Any | None = None,
+    ) -> T:
+        """Generate and validate a structured response with the local model.
+
+        The model call runs in a worker thread so it does not block the caller's
+        event loop. The response is validated against ``response_model`` and is
+        returned without being persisted.
+        """
+        return await asyncio.to_thread(
+            asyncio.run,
+            self.local_model_service.generate_structured_output(
+                user_input,
+                response_model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repeat_penalty=repeat_penalty,
+                max_retries=max_retries,
+                validation_context=validation_context,
+            ),
+        )
+
     # Story dialogues
 
     def create_session_dialogue(
@@ -475,47 +543,3 @@ class NarrativeEngine:
         resource_id: int,
     ) -> None:
         self.session_dialogue_service.delete(resource_id)
-
-    # LLM prompts and generated results
-
-    def create_story_prompt(
-        self,
-        session_narrative_id: int,
-        user_input: str,
-    ) -> str:
-        return self.llm_service.create_story_prompt(
-            session_story_id=session_narrative_id,
-            user_input=user_input,
-        )
-
-    def push_story_creation_result(
-        self,
-        session_narrative_id: int,
-        user_input: str,
-        creation_result: StoryCreationResponse,
-    ) -> SessionTurnRetrieve:
-        return self.llm_service.push_story_creation_result(
-            session_narrative_id=session_narrative_id,
-            user_input=user_input,
-            creation_result=creation_result,
-        )
-
-    def create_character_update_prompt(
-        self,
-        session_character_id: int,
-    ) -> str:
-        return self.llm_service.create_character_update_prompt(
-            session_character_id=session_character_id,
-        )
-
-    def push_character_update_result(
-        self,
-        session_character_id: int,
-        session_turn_id: int,
-        creation_result: CharacterUpdateResponse,
-    ) -> SessionCharacterRetrieve:
-        return self.llm_service.push_character_update_result(
-            session_character_id=session_character_id,
-            session_turn_id=session_turn_id,
-            creation_result=creation_result,
-        )

@@ -1,4 +1,5 @@
 from typing import Annotated, Literal
+from enum import Enum
 
 from pydantic import (
     AfterValidator,
@@ -9,13 +10,14 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
 from narrative_engine.exceptions import InvalidOperationError
 
 
 def _extract_allowed_ids(info: ValidationInfo) -> set[int]:
     """Extract allowed_ids from the validation context."""
     if not info.context or "allowed_ids" not in info.context:
-        raise InvalidOperationError("검증 컨텍스트에 'allowed_ids'가 필요합니다.")
+        raise InvalidOperationError("The validation context must include 'allowed_ids'.")
     return set(info.context["allowed_ids"])
 
 
@@ -25,7 +27,7 @@ def _validate_single_allowed_id(v: int, info: ValidationInfo) -> int:
     if v not in allowed_ids:
         field_name = info.field_name or "id"
         raise ValueError(
-            f"허용되지 않은 {field_name}({v})입니다. 허용된 ID: {sorted(allowed_ids)}"
+            f"Invalid {field_name} {v}. Allowed IDs: {sorted(allowed_ids)}."
         )
     return v
 
@@ -100,7 +102,9 @@ class OpinionAlter(BaseModel):
     def validate_opinion_length(cls, v: str) -> str:
         # Validate length at the application level regardless of API JSON Schema maxLength support
         if len(v) > 150:
-            raise ValueError(f"new_opinion은 150자 이내여야 합니다. (현재 {len(v)}자)")
+            raise ValueError(
+                f"new_opinion must be at most 150 characters; received {len(v)}."
+            )
         return v
 
 
@@ -118,3 +122,31 @@ class CharacterUpdateResponse(BaseModel):
     opinion_alter: OpinionAlterList = Field(
         description="다른 인물들에 대한 의견 변경 목록. 의견을 변경할 필요가 있는 인물들에 대해서만 목록을 작성하라."
     )
+
+# ==========================================
+# 3. model services
+# ==========================================
+
+class StreamQueueItemType(str, Enum):
+    """Kinds of events delivered to consumers of the model output stream."""
+
+    content = "content"
+    done = "done"
+    error_retry = "error_retry"
+    error_fail = "error_fail"
+
+
+class StreamQueueItem(BaseModel):
+    """Represent one content, completion, or failure event in the output stream."""
+
+    type: StreamQueueItemType
+    content: StoryContentItem | SessionTurnRetrieve | None
+
+
+class LMSStatus(str, Enum):
+    """Represent the current phase of local story generation and persistence."""
+
+    idle = "idle"
+    creating_story = "creating_story"
+    updating_character = "updating_character"
+    updating_db = "updating_db"
