@@ -159,3 +159,4 @@ $RECYCLE.BIN/
 *.db
 .env
 *.gguf
+src/.narrative_engine_model.json
