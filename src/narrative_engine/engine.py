@@ -1,6 +1,8 @@
 import asyncio
 from types import TracebackType
 from llama_cpp import Llama
+from pydantic import BaseModel
+from typing import Any, AsyncIterator, Self
 
 from narrative_engine.domain.models import SessionDialogue, DialogueType
 from narrative_engine.domain.schemas.session_character import (
@@ -26,8 +28,6 @@ from narrative_engine.services.local_model_service import (
 from narrative_engine.services.session_character_opinion_service import SessionCharacterOpinionService
 from narrative_engine.services.session_character_memory_service import SessionCharacterMemoryService
 from narrative_engine.services.session_character_service import SessionCharacterService
-from typing import AsyncIterator, Self
-
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeRetrieve,
@@ -455,6 +455,35 @@ class NarrativeEngine:
                 await worker
             except asyncio.CancelledError:
                 pass
+
+    async def generate_structured_output[T: BaseModel](
+        self,
+        user_input: str,
+        response_model: type[T],
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        repeat_penalty: float | None = None,
+        max_retries: int = 3,
+        validation_context: Any | None = None,
+    ) -> T:
+        """Generate and validate a structured response with the local model.
+
+        The model call runs in a worker thread so it does not block the caller's
+        event loop. The response is validated against ``response_model`` and is
+        returned without being persisted.
+        """
+        return await asyncio.to_thread(
+            asyncio.run,
+            self.local_model_service.generate_structured_output(
+                user_input,
+                response_model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repeat_penalty=repeat_penalty,
+                max_retries=max_retries,
+                validation_context=validation_context,
+            ),
+        )
 
     # Story dialogues
 

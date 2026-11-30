@@ -497,56 +497,15 @@ class LocalModelService:
             )
         )
         validation_context = LLMService.allowed_id_config_generator(allowed_ids)
-        error_history = ""
-
-        for retry_count in range(max_retries + 1):
-            response = await asyncio.to_thread(
-                lambda: self.llm.create_chat_completion(
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": prompt + error_history,
-                        }
-                    ],
-                    response_format={
-                        "type": "json_object",
-                        "schema": CharacterUpdateResponse.model_json_schema(),
-                    },
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                    repeat_penalty=self.repeat_penalty,
-                )
-            )
-            response_text = response["choices"][0]["message"]["content"]
-
-            try:
-                return CharacterUpdateResponse.model_validate_json(
-                    response_text,
-                    context=validation_context,
-                )
-            except ValidationError as e:
-                error_summary = "; ".join(
-                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                    for err in e.errors()
-                )
-                if retry_count >= max_retries:
-                    logger.error(
-                        "Character update validation retry limit exceeded for character %s",
-                        session_character_id,
-                    )
-                    raise InvalidOperationError(
-                        "Character update validation retry limit exceeded."
-                    ) from e
-
-                error_history += (
-                    "=====\n"
-                    "The previous JSON model_response failed schema validation.\n"
-                    f"Validation errors: {error_summary}\n"
-                    "Correct the errors and regenerate the complete model_response.\n"
-                    "Return a JSON object only.\n"
-                )
-
-        raise InvalidOperationError("Character update did not produce a response.")
+        return await asyncio.to_thread(
+            asyncio.run,
+            self.generate_structured_output(
+                prompt,
+                CharacterUpdateResponse,
+                max_retries=max_retries,
+                validation_context=validation_context,
+            ),
+        )
 
     async def pull_stream_output(self) -> AsyncIterator[StreamQueueItem]:
         """Consume the active generation's events until it succeeds or fails.
@@ -589,3 +548,50 @@ class LocalModelService:
 
             if item.type in {StreamQueueItemType.done, StreamQueueItemType.error_fail}:
                 break
+
+    async def generate_structured_output[T: BaseModel](
+        self,
+        user_input: str,
+        response_model: type[T],
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        repeat_penalty: float | None = None,
+        max_retries: int = 3,
+        validation_context: Any | None = None,
+    ) -> T:
+        error_history = ""
+        for retry_count in range(max_retries + 1):
+            response = self.llm.create_chat_completion(
+                messages=[{"role": "user", "content": user_input + error_history}],
+                response_format={
+                    "type": "json_object",
+                    "schema": response_model.model_json_schema()
+                },
+                max_tokens = self.max_tokens if max_tokens is None else max_tokens,
+                temperature = self.temperature if temperature is None else temperature,
+                repeat_penalty = self.repeat_penalty if repeat_penalty is None else repeat_penalty,
+            )
+            response_text = response["choices"][0]["message"]["content"]
+
+            try:
+                return response_model.model_validate_json(
+                    response_text,
+                    context=validation_context,
+                )
+            except ValidationError as e:
+                error_summary = "; ".join(
+                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
+                    for err in e.errors()
+                )
+                if retry_count >= max_retries:
+                    raise InvalidOperationError(
+                        "Structured Generation validation retry limit exceeded."
+                    ) from e
+
+                error_history += (
+                    "=====\n"
+                    "The previous JSON model_response failed schema validation.\n"
+                    f"Validation errors: {error_summary}\n"
+                    "Correct the errors and regenerate the complete model_response.\n"
+                    "Return a JSON object only.\n"
+                )
