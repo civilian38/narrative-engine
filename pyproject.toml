@@ -1,7 +1,7 @@
 [project]
 name = "narrative-engine"
 version = "0.1.0"
-description = "Add your description here"
+description = "A stateful, character-driven interactive narrative engine powered by local GGUF LLMs and SQLite."
 readme = "README.md"
 authors = [
     { name = "civilian38", email = "gyk23953@gmail.com" }

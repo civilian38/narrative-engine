@@ -1,8 +1,188 @@
 # Narrative Engine
 
-`NarrativeEngine` downloads a GGUF model from Hugging Face on first use and
-stores the selected file directly under `src/LLMs/`. The next initialization
-reuses that file. `src/LLMs/` is intended to contain only one GGUF at a time.
+A Python library for building stateful, character-driven interactive narratives powered by local GGUF language models (`llama-cpp-python`) and SQLite persistence.
+
+Developers define reusable world and character templates, instantiate playable sessions from them, and feed user events into the engine. For each turn, `NarrativeEngine` streams structured narration and dialogue from a local LLM, updates the world situation, and derives each involved character's new status, turn memory, and changed opinions toward other characters—committing all state updates atomically for the next turn.
+
+## Key Features
+
+- **Template / Session Separation**: Author reusable worldbuilding blueprints (`TemplateNarrative`, `TemplateCharacter`) and snapshot them into independent playable sessions (`SessionNarrative`, `SessionCharacter`).
+- **Real-Time Streamed Story Generation**: `stream_story_creation()` parses and validates JSON narration and dialogue items incrementally as the local LLM generates them, letting host applications render lines immediately.
+- **Perspective-Isolated Character Updates**: After generating a turn, each involved character updates their own status, subjective memory of the turn, and directed opinions toward other characters using only information visible from their perspective.
+- **Atomic Persistence & Automatic Retries**: Schema and character-ID validation errors trigger automatic retries with feedback. The new story turn, dialogues, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
+- **Managed Local GGUF Models**: Automatically verifies, downloads, caches, and safely switches a single GGUF model from Hugging Face Hub.
+- **Ad-Hoc Structured Generation**: Expose `generate_structured_output()` to run schema-constrained local LLM calls against any Pydantic `BaseModel` without persisting to the database.
+
+## Core Concepts & Data Model
+
+Narrative Engine separates static authoring data (**Templates**) from mutable runtime state (**Sessions**):
+
+```text
+TemplateNarrative (world_description, initial_situation)
+ └── TemplateCharacter (background_description, initial_status)
+       │
+       │  create_session_narrative() snapshots world & clones characters
+       ▼
+SessionNarrative (title, world_description, situation)
+ ├── SessionCharacter (name, background_description, status)
+ │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
+ │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
+ └── SessionTurn (turn_index, user_input)
+      └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id)
+```
+
+### Important Domain Rules
+
+- **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or `InvalidOperationError` will be raised.
+- **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
+- **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
+
+## How Story Generation Works
+
+Calling `stream_story_creation(session_narrative_id, user_input)` runs a background pipeline and yields `StreamQueueItem` events with the following `StreamQueueItemType` values:
+
+1. **`content`** (`StoryContentItem`: `NarrationOutput` or `DialogueOutput`) — Emitted incrementally as each complete narration or dialogue item is parsed and validated from the model stream. These items are **provisional** until a `done` event arrives.
+2. **`error_retry`** (`content=None`) — Emitted if the story response failed schema/ID validation and the engine automatically queued a retry with error feedback. Keep consuming the iterator.
+3. **`done`** (`SessionTurnRetrieve`) — Terminal success event. Story generation and all involved character updates succeeded, and the entire turn + state update committed atomically to SQLite.
+4. **`error_fail`** (`content=None`) — Terminal failure event. Either story generation, a character update, or persistence failed; nothing was committed to the database.
+
+Always consume the async iterator until `done` or `error_fail`. Closing it early cancels the background worker created for that call.
+
+> **Prompt Language Note**: The built-in prompt templates in `LLMService` are currently authored in Korean. Korean worldbuilding, character profiles, and user inputs work out of the box.
+
+## Requirements & Installation
+
+- **Python**: `>= 3.13`
+- **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended)
+- **Inference runtime**: `llama-cpp-python` (installed automatically; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU when `llama-cpp-python` is built with GPU support)
+
+Clone the repository and install dependencies with `uv`:
+
+```bash
+git clone https://github.com/civilian38/narrative-engine.git
+cd narrative-engine
+uv sync
+```
+
+## Quick Start
+
+### 1. Define a World, Start a Session, and Stream a Story Turn
+
+```python
+import asyncio
+
+from narrative_engine.domain.schemas.llm_io import StreamQueueItemType
+from narrative_engine.engine import NarrativeEngine
+
+
+async def run() -> None:
+    with NarrativeEngine(
+        db_path="narrative.db",  # Or ":memory:" for an ephemeral SQLite DB
+        repo_id="unsloth/gemma-4-E4B-it-GGUF",
+        model_filename="gemma-4-E4B-it-Q8_0.gguf",
+        model_revision="main",
+    ) as engine:
+        # Apply Alembic migrations before any database operation.
+        engine.initialize()
+
+        # 1. Author reusable templates.
+        template = engine.create_template_narrative(
+            name="Mist Harbor",
+            world_description="A northern port city where magic is fading.",
+            initial_situation="The lighthouse has been dark for three days.",
+        )
+        engine.create_template_character(
+            template_narrative_id=template.id,
+            name="Mira",
+            background_description="A local cartographer tracing lost sea routes.",
+            initial_status="Holding an old brass key found beneath the lighthouse.",
+        )
+        engine.create_template_character(
+            template_narrative_id=template.id,
+            name="Doyoon",
+            background_description="A royal guard investigating harbor smugglers.",
+            initial_status="Watching an unmarked ship moored at the pier.",
+        )
+
+        # 2. Create a playable session snapshot from the template.
+        story = engine.create_session_narrative(template.id)
+        mira, doyoon = engine.list_session_characters(session_narrative_id=story.id)
+
+        # 3. Define initial directed opinions between characters in the session.
+        engine.create_session_character_opinion(
+            session_narrative_id=story.id,
+            from_character_id=mira.id,
+            to_character_id=doyoon.id,
+            opinion="Cautious, yet trustworthy enough to watch my back.",
+        )
+        engine.create_session_character_opinion(
+            session_narrative_id=story.id,
+            from_character_id=doyoon.id,
+            to_character_id=mira.id,
+            opinion="Resourceful, though prone to taking unnecessary risks.",
+        )
+
+        # 4. Stream a turn from user input.
+        async for event in engine.stream_story_creation(
+            session_narrative_id=story.id,
+            user_input="Mira tries the brass key on the sealed lighthouse door as footsteps approach.",
+        ):
+            if event.type == StreamQueueItemType.content:
+                print(event.content.model_dump())
+            elif event.type == StreamQueueItemType.error_retry:
+                print("Validation failed; retrying generation...")
+            elif event.type == StreamQueueItemType.done:
+                turn = event.content
+                print(f"Committed turn #{turn.turn_index} (id={turn.id})")
+            elif event.type == StreamQueueItemType.error_fail:
+                print("Generation failed; no changes were persisted.")
+
+        # 5. Inspect updated world and character state.
+        updated_story = engine.get_session_narrative(story.id)
+        updated_mira = engine.get_session_character(mira.id)
+        mira_memories = engine.list_session_character_memories_for_character(mira.id)
+        print("New situation:", updated_story.situation)
+        print("Mira status:", updated_mira.status)
+        print("Mira memories:", [m.memory for m in mira_memories])
+
+
+asyncio.run(run())
+```
+
+### 2. Ad-Hoc Structured Output (Without Database Persistence)
+
+```python
+import asyncio
+from pydantic import BaseModel
+
+from narrative_engine.engine import NarrativeEngine
+
+
+class SceneSummary(BaseModel):
+    mood: str
+    key_location: str
+
+
+async def main() -> None:
+    with NarrativeEngine(
+        ":memory:",
+        repo_id="unsloth/gemma-4-E4B-it-GGUF",
+        model_filename="gemma-4-E4B-it-Q8_0.gguf",
+    ) as engine:
+        result = await engine.generate_structured_output(
+            user_input="Summarize a tense midnight meeting inside an abandoned lighthouse.",
+            response_model=SceneSummary,
+            temperature=0.3,
+        )
+        print(result)
+
+
+asyncio.run(main())
+```
+
+## Model Management (Hugging Face GGUF)
+
+`NarrativeEngine` downloads a GGUF model from Hugging Face on first use and stores the selected file directly under `src/LLMs/` (with active model metadata tracked in `src/.narrative_engine_model.json`). Subsequent initializations reuse that cached file. `src/LLMs/` is intended to hold only one GGUF file at a time.
 
 ```python
 from narrative_engine.engine import NarrativeEngine
@@ -13,18 +193,83 @@ engine = NarrativeEngine(
     model_filename="model.Q4_K_M.gguf",
     # Pin a commit hash for reproducible deployments.
     model_revision="<commit-hash>",
+    # Optional runtime overrides (defaults: n_ctx=8192, max_tokens=2048).
+    n_ctx=8192,
+    max_tokens=2048,
 )
 ```
 
-If the repository contains exactly one GGUF, `model_filename` can be omitted.
-If it contains multiple GGUF files, select one explicitly to avoid downloading
-the wrong or unnecessarily large variant. Public repositories can be downloaded
-without authentication. For gated or private repositories, authenticate with a
-Hugging Face token in the environment before creating the engine.
+- **Selecting a GGUF file**: If the repository contains exactly one `.gguf` file, `model_filename` can be omitted. If it contains multiple GGUF files, specify `model_filename` explicitly to avoid ambiguity.
+- **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before creating `NarrativeEngine`.
+- **Safe Model Switching**: When switching to a different model, the engine first performs a dry-run availability check on Hugging Face Hub. If that check fails, the existing local model is kept intact. Only after the remote file is confirmed accessible does it delete the previous GGUF and download the new one.
+- **Logging**: Model availability, deletion, and download events are emitted through the `narrative_engine.model_download` logger. Configure Python `logging` in your host application to route these records to the console or a log file.
 
-When switching models, the package first checks that the selected Hub file is
-accessible. It keeps the current model if that check fails. After a successful
-check, it deletes the current GGUF and downloads the selected one. Model
-availability, deletion, and download events are emitted through the
-`narrative_engine.model_download` logger. Configure Python logging in the host
-application to send these records to the console or a log file.
+## API Overview
+
+`NarrativeEngine` is the primary public facade and exposes CRUD operations across all domain resources alongside LLM generation methods:
+
+| Category | Methods |
+| --- | --- |
+| **Lifecycle** | `initialize()`, `close()`, context manager (`with NarrativeEngine(...) as engine:`) |
+| **Narrative Templates** | `create_template_narrative`, `get_template_narrative`, `list_template_narratives`, `update_template_narrative`, `delete_template_narrative` |
+| **Character Templates** | `create_template_character`, `get_template_character`, `list_template_characters`, `update_template_character`, `delete_template_character` |
+| **Session Narratives** | `create_session_narrative`, `get_session_narrative`, `list_session_narratives`, `update_session_narrative`, `delete_session_narrative` |
+| **Session Characters** | `create_session_character`, `get_session_character`, `list_session_characters`, `update_session_character`, `delete_session_character` |
+| **Character Opinions** | `create_session_character_opinion`, `get_session_character_opinion`, `list_session_character_opinions`, `update_session_character_opinion`, `delete_session_character_opinion` |
+| **Character Memories** | `create_session_character_memory`, `get_session_character_memory`, `list_session_character_memories_for_character`, `list_session_character_memories_for_turn`, `update_session_character_memory`, `delete_session_character_memory` |
+| **Story Turns** | `create_session_turn`, `get_session_turn`, `list_session_turns`, `update_session_turn`, `delete_session_turn` |
+| **Story Dialogues** | `create_session_dialogue`, `get_session_dialogue`, `list_session_dialogues_for_turn`, `list_session_dialogues_for_session_narrative`, `update_session_dialogue`, `delete_session_dialogue` |
+| **LLM Generation** | `stream_story_creation()`, `generate_structured_output()` |
+
+### Error Handling
+
+Domain and service errors inherit from `NarrativeEngineError` in `narrative_engine.exceptions`:
+
+- `ResourceNotFoundError` — Requested record ID does not exist.
+- `InvalidOperationError` — Operation violates a domain invariant (e.g. duplicate or self-directed opinion, cross-session reference, deleting a character referenced by dialogue, missing opinions during prompt construction, or retry limit exceeded).
+- `InvalidModelResponseError` — Model output is malformed or fails validation.
+- `ExternalServiceError` / `ConfigurationError` — External service failure or missing configuration.
+
+Schema input violations on create/update methods raise `pydantic.ValidationError`.
+
+## Project Structure
+
+```text
+narrative_engine/
+├── main.py                                  # End-to-end local-LLM diagnostic example
+├── pyproject.toml                           # Package metadata and dependencies
+├── src/narrative_engine/
+│   ├── engine.py                            # NarrativeEngine public facade
+│   ├── config.py                            # Default model paths and token limits
+│   ├── model_download.py                    # Hugging Face GGUF resolution & caching
+│   ├── exceptions.py                        # Domain and service exception hierarchy
+│   ├── alembic.ini                          # Alembic migration configuration
+│   ├── domain/
+│   │   ├── database.py                      # SQLite engine, foreign keys, migrations
+│   │   ├── models.py                        # SQLAlchemy ORM models & prompt builders
+│   │   └── schemas/                         # Pydantic CRUD & LLM I/O schemas
+│   ├── services/
+│   │   ├── local_model_service.py           # Stream parser, worker queue, llama-cpp calls
+│   │   ├── llm_service.py                   # Prompt assembly & atomic DB persistence
+│   │   └── *_service.py                     # Domain CRUD services
+│   └── migrations/                          # Alembic schema migration scripts
+└── tests/                                   # Unit tests (CRUD, constraints, error handling, LLM)
+```
+
+## Running the Example & Tests
+
+### Run the Diagnostic Example
+
+`main.py` creates an in-memory database, seeds a sample story and characters, streams one full turn through a local GGUF model, and prints timing metrics and resulting database records:
+
+```bash
+uv run python main.py
+```
+
+### Run the Test Suite
+
+The test suite mocks the native `Llama` model and model downloads, so it runs quickly without downloading a GGUF file:
+
+```bash
+uv run python -m pytest tests/ -v
+```
