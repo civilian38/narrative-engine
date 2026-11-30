@@ -19,6 +19,7 @@ from narrative_engine.domain.schemas.llm_io import (
     LMSStatus
 )
 from narrative_engine.domain.database import Database
+from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 from narrative_engine.services.llm_service import LLMService
 
 
@@ -215,6 +216,8 @@ class LocalModelService:
         max_tokens: int = 2048,
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
+        language: str | None = None,
+        prompt_pack: PromptPack | None = None,
     ):
         """Create the local model service and initialize its work queues.
 
@@ -227,7 +230,15 @@ class LocalModelService:
             max_tokens: Maximum number of tokens requested per generation.
             temperature: Sampling temperature used for model generation.
             repeat_penalty: Penalty applied to repeated tokens.
+            language: Optional built-in prompt language code (e.g. ``"en"``,
+                ``"ko"``). Ignored when ``prompt_pack`` is provided.
+            prompt_pack: Optional custom :class:`PromptPack` overriding
+                ``language``.
         """
+        self.prompt_pack = resolve_prompt_pack(
+            language=language,
+            prompt_pack=prompt_pack,
+        )
         self.database = database
         self.llm = Llama(
             model_path=model_path,
@@ -238,7 +249,7 @@ class LocalModelService:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty
-        self.llm_service = LLMService(database)
+        self.llm_service = LLMService(database, prompt_pack=self.prompt_pack)
         self.status = LMSStatus.idle
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -421,11 +432,9 @@ class LocalModelService:
                 else:
                     error_summary = str(e)
                 feedback = (
-                    "=====\n"
-                    "The previous JSON model_response failed schema validation.\n"
-                    f"Validation errors: {error_summary}\n"
-                    "Correct the errors and regenerate the complete model_response.\n"
-                    "Return a JSON object only."
+                    self.llm_service.prompt_builder.build_validation_retry_feedback(
+                        error_summary
+                    )
                 )
 
                 if task.retry_count < task.max_retries:
@@ -589,9 +598,9 @@ class LocalModelService:
                     ) from e
 
                 error_history += (
-                    "=====\n"
-                    "The previous JSON model_response failed schema validation.\n"
-                    f"Validation errors: {error_summary}\n"
-                    "Correct the errors and regenerate the complete model_response.\n"
-                    "Return a JSON object only.\n"
+                    "\n"
+                    + self.llm_service.prompt_builder.build_validation_retry_feedback(
+                        error_summary
+                    )
+                    + "\n"
                 )

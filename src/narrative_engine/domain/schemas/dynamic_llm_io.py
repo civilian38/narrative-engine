@@ -10,6 +10,11 @@ from pydantic import (
     create_model,
 )
 
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
 from narrative_engine.exceptions import InvalidOperationError
 
 
@@ -17,7 +22,7 @@ class NarrationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["Narration"]
-    content: str = Field(description="서술 내용")
+    content: str = Field(description="Narration text.")
 
 
 def get_dialogue_output_model(
@@ -49,12 +54,12 @@ def get_dialogue_output_model(
         "DialogueOutput",
         __config__=ConfigDict(extra="forbid"),
         kind=(Literal["Dialogue"], ...),
-        speaker_name=(str, Field(description="발화한 인물의 이름")),
+        speaker_name=(str, Field(description="Speaking character's name.")),
         speaker_id=(
             SpeakerID,
-            Field(description=f"발화한 인물의 ID. 허용 값: {sorted(allowed_id_set)}"),
+            Field(description=f"Speaking character's ID (allowed: {sorted(allowed_id_set)})."),
         ),
-        content=(str, Field(description="대사 내용")),
+        content=(str, Field(description="Spoken dialogue text.")),
     )
 
 
@@ -73,12 +78,17 @@ def get_story_creation_response_model(
         __config__=ConfigDict(extra="forbid"),
         contents=(
             list[dialogue_output_item],
-            Field(description="순서대로 배열된 서술과 대사. 주의: 허용된 ID값을 가진 인물 외의 대사는 서술(Narration)으로 처리할것"),
+            Field(
+                description="Ordered narration and dialogue items (use Narration for non-allowed speakers)."
+            ),
         ),
         new_world_situation=(
             str,
-            Field(description="이번 사건 이후 세계관의 상황")
-        )
+            Field(
+                max_length=MAX_WORLD_SITUATION_LENGTH,
+                description=f"World state after this turn for the next turn (max {MAX_WORLD_SITUATION_LENGTH} chars).",
+            ),
+        ),
     )
 
 
@@ -112,17 +122,18 @@ def get_opinion_alter_model(
         __config__=ConfigDict(extra="forbid"),
         target_character_name=(
             str,
-            Field(description="변경 대상 인물의 이름."),
+            Field(description="Target character's name."),
         ),
         target_character_id=(
             TargetID,
-            Field(description=f"변경 대상 인물 ID. 허용 값: {sorted(allowed_id_set)}"),
+            Field(description=f"Target character's ID (allowed: {sorted(allowed_id_set)})."),
         ),
         new_opinion=(
             str,
             Field(
-                max_length=150,
-                description="대상 인물에 대해 새로 형성된 의견 (공백 포함 150자 이내)",
+                min_length=1,
+                max_length=MAX_OPINION_LENGTH,
+                description=f"Updated opinion toward the target character (1-{MAX_OPINION_LENGTH} chars).",
             ),
         ),
     )
@@ -138,7 +149,7 @@ def get_opinion_alter_list_model(
         __config__=ConfigDict(extra="forbid"),
         alter_data=(
             list[opinion_alter_item],
-            Field(description="변경할 인물 의견 목록"),
+            Field(description="Changed opinions toward other characters."),
         ),
     )
 
@@ -155,10 +166,16 @@ def get_character_change_response_model(
         __config__=ConfigDict(extra="forbid"),
         new_status=(
             str,
-            Field(description="인물의 새 상태"),
+            Field(
+                max_length=MAX_CHARACTER_STATUS_LENGTH,
+                description=(
+                    f"Post-turn state directing next-turn mood, tone, and behavior "
+                    f"(max {MAX_CHARACTER_STATUS_LENGTH} chars)."
+                ),
+            ),
         ),
         opinion_alter=(
             opinion_alter_list,
-            Field(description="다른 인물들에 대한 의견 변경 목록. 의견을 변경할 필요가 있는 인물들에 대해서만 목록을 작성하라."),
+            Field(description="Only opinions that changed this turn; empty list if unchanged."),
         ),
     )

@@ -10,6 +10,12 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
 from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
 from narrative_engine.exceptions import InvalidOperationError
 
@@ -44,18 +50,16 @@ class NarrationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["Narration"]
-    content: str = Field(description="서술 내용")
+    content: str = Field(description="Narration text.")
 
 
 class DialogueOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["Dialogue"]
-    speaker_name: str = Field(description="발화한 인물의 이름")
-    speaker_id: AllowedId = Field(
-        description="발화한 인물의 ID (프롬프트에 명시된 허용 ID만 사용)"
-    )
-    content: str = Field(description="대사 내용")
+    speaker_name: str = Field(description="Speaking character's name.")
+    speaker_id: AllowedId = Field(description="Speaking character's ID (allowed IDs only).")
+    content: str = Field(description="Spoken dialogue text.")
 
 
 StoryContentItem = Annotated[
@@ -68,12 +72,24 @@ class StoryCreationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     contents: list[StoryContentItem] = Field(
-        description="순서대로 배열된 서술과 대사. 주의: 허용된 ID값을 가진 인물 외의 대사는 서술(Narration)로 처리할 것"
+        description="Ordered narration and dialogue items (use Narration for non-allowed speakers)."
     )
-    new_world_situation: str = Field(description="이번 사건 이후 세계관의 상황")
+    new_world_situation: str = Field(
+        description=f"World state after this turn for the next turn (max {MAX_WORLD_SITUATION_LENGTH} chars)."
+    )
     involved_character_ids: list[AllowedId] = Field(
-        description="이번 이야기에 연관된 인물들의 ID (중복 없이, 프롬프트에 명시된 허용 ID만 사용)"
+        description="Unique allowed IDs of characters involved in this turn."
     )
+
+    @field_validator("new_world_situation")
+    @classmethod
+    def validate_world_situation_length(cls, v: str) -> str:
+        if len(v) > MAX_WORLD_SITUATION_LENGTH:
+            raise ValueError(
+                f"new_world_situation must be at most {MAX_WORLD_SITUATION_LENGTH} characters; "
+                f"received {len(v)}."
+            )
+        return v
 
     @field_validator("involved_character_ids")
     @classmethod
@@ -89,21 +105,21 @@ class StoryCreationResponse(BaseModel):
 class OpinionAlter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    target_character_name: str = Field(description="변경 대상 인물의 이름.")
-    target_character_id: AllowedId = Field(
-        description="변경 대상 인물 ID (프롬프트에 명시된 허용 ID만 사용)"
-    )
+    target_character_name: str = Field(description="Target character's name.")
+    target_character_id: AllowedId = Field(description="Target character's ID (allowed IDs only).")
     new_opinion: str = Field(
-        description="대상 인물에 대해 새로 형성된 의견 (공백 포함 150자 이내)"
+        description=f"Updated opinion toward the target character (1-{MAX_OPINION_LENGTH} chars)."
     )
 
     @field_validator("new_opinion")
     @classmethod
     def validate_opinion_length(cls, v: str) -> str:
         # Validate length at the application level regardless of API JSON Schema maxLength support
-        if len(v) > 150:
+        if len(v) == 0:
+            raise ValueError("new_opinion must not be empty.")
+        if len(v) > MAX_OPINION_LENGTH:
             raise ValueError(
-                f"new_opinion must be at most 150 characters; received {len(v)}."
+                f"new_opinion must be at most {MAX_OPINION_LENGTH} characters; received {len(v)}."
             )
         return v
 
@@ -111,17 +127,46 @@ class OpinionAlter(BaseModel):
 class OpinionAlterList(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    alter_data: list[OpinionAlter] = Field(description="변경할 인물 의견 목록")
+    alter_data: list[OpinionAlter] = Field(description="Changed opinions toward other characters.")
 
 
 class CharacterUpdateResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    new_status: str = Field(description="인물의 새 상태")
-    new_memory: str = Field(description="이번 사건을 이 인물이 어떻게 기억할지에 대한 텍스트")
-    opinion_alter: OpinionAlterList = Field(
-        description="다른 인물들에 대한 의견 변경 목록. 의견을 변경할 필요가 있는 인물들에 대해서만 목록을 작성하라."
+    new_status: str = Field(
+        description=(
+            f"Post-turn state directing next-turn mood, tone, and behavior "
+            f"(max {MAX_CHARACTER_STATUS_LENGTH} chars)."
+        )
     )
+    new_memory: str = Field(
+        description=f"Character's subjective memory of this turn (1-{MAX_MEMORY_LENGTH} chars)."
+    )
+    opinion_alter: OpinionAlterList = Field(
+        description="Only opinions that changed this turn; empty list if unchanged."
+    )
+
+    @field_validator("new_status")
+    @classmethod
+    def validate_status_length(cls, v: str) -> str:
+        if len(v) > MAX_CHARACTER_STATUS_LENGTH:
+            raise ValueError(
+                f"new_status must be at most {MAX_CHARACTER_STATUS_LENGTH} characters; "
+                f"received {len(v)}."
+            )
+        return v
+
+    @field_validator("new_memory")
+    @classmethod
+    def validate_memory_length(cls, v: str) -> str:
+        if len(v) == 0:
+            raise ValueError("new_memory must not be empty.")
+        if len(v) > MAX_MEMORY_LENGTH:
+            raise ValueError(
+                f"new_memory must be at most {MAX_MEMORY_LENGTH} characters; "
+                f"received {len(v)}."
+            )
+        return v
 
 # ==========================================
 # 3. model services

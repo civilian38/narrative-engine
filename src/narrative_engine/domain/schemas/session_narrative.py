@@ -5,13 +5,14 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_WORLD_SITUATION_LENGTH
 from .session_character import SessionCharacterList
 
 
 class SessionNarrativeBase(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     world_description: str
-    situation: str
+    situation: str = Field(max_length=MAX_WORLD_SITUATION_LENGTH)
 
 
 class SessionNarrativeCreate(SessionNarrativeBase):
@@ -27,7 +28,10 @@ class SessionNarrativeUpdate(BaseModel):
         max_length=100,
     )
     world_description: str | None = None
-    situation: str | None = None
+    situation: str | None = Field(
+        default=None,
+        max_length=MAX_WORLD_SITUATION_LENGTH,
+    )
 
     @field_validator(
         "title",

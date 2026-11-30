@@ -11,7 +11,12 @@ from sqlalchemy.orm import (
     relationship
 )
 
-from narrative_engine.exceptions import InvalidOperationError
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
 
 
 class Base(DeclarativeBase):
@@ -20,6 +25,13 @@ class Base(DeclarativeBase):
 
 class TemplateNarrative(Base):
     __tablename__ = "template_narrative"
+
+    __table_args__ = (
+        CheckConstraint(
+            f"length(initial_situation) <= {MAX_WORLD_SITUATION_LENGTH}",
+            name="ck_template_narrative_initial_situation_length",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True
@@ -41,7 +53,7 @@ class TemplateNarrative(Base):
     )
 
     initial_situation: Mapped[str] = mapped_column(
-        Text,
+        String(MAX_WORLD_SITUATION_LENGTH),
         nullable=False
     )
 
@@ -60,6 +72,13 @@ class TemplateNarrative(Base):
 class TemplateCharacter(Base):
     __tablename__ = "template_character"
 
+    __table_args__ = (
+        CheckConstraint(
+            f"length(initial_status) <= {MAX_CHARACTER_STATUS_LENGTH}",
+            name="ck_template_character_initial_status_length",
+        ),
+    )
+
     id: Mapped[int] = mapped_column(
         primary_key=True
     )
@@ -75,7 +94,7 @@ class TemplateCharacter(Base):
     )
 
     initial_status: Mapped[str] = mapped_column(
-        Text,
+        String(MAX_CHARACTER_STATUS_LENGTH),
         nullable=False
     )
 
@@ -92,6 +111,13 @@ class TemplateCharacter(Base):
 class SessionNarrative(Base):
     __tablename__ = "session_narrative"
 
+    __table_args__ = (
+        CheckConstraint(
+            f"length(situation) <= {MAX_WORLD_SITUATION_LENGTH}",
+            name="ck_session_narrative_situation_length",
+        ),
+    )
+
     id: Mapped[int] = mapped_column(
         primary_key=True
     )
@@ -107,7 +133,7 @@ class SessionNarrative(Base):
     )
 
     situation: Mapped[str] = mapped_column(
-        Text,
+        String(MAX_WORLD_SITUATION_LENGTH),
         nullable=False
     )
 
@@ -142,24 +168,6 @@ class SessionNarrative(Base):
         order_by="SessionTurn.turn_index"
     )
 
-    def to_prompt_text(self) -> str:
-        return "\n".join(
-            [
-                f"===세계관 [{self.title}] 정보===",
-                f"세계관 설정: {self.world_description}",
-                f"현재 상황: {self.situation}"
-            ]
-        )
-
-    def get_character_name_id_pairs(self, exclude_ids: list[int] | None = None) -> list[str]:
-        if exclude_ids:
-            return [
-                f'{character.name_id_text()}'
-                for character in self.session_characters
-                if character.id not in exclude_ids
-            ]
-        return [f'{character.name_id_text()}' for character in self.session_characters]
-
 
 class SessionCharacter(Base):
     __tablename__ = "session_character"
@@ -169,6 +177,10 @@ class SessionCharacter(Base):
             "session_narrative_id",
             "id",
             name="uq_session_character_narrative_id"
+        ),
+        CheckConstraint(
+            f"length(status) <= {MAX_CHARACTER_STATUS_LENGTH}",
+            name="ck_session_character_status_length",
         ),
     )
 
@@ -187,7 +199,7 @@ class SessionCharacter(Base):
     )
 
     status: Mapped[str] = mapped_column(
-        Text,
+        String(MAX_CHARACTER_STATUS_LENGTH),
         nullable=False
     )
 
@@ -236,62 +248,6 @@ class SessionCharacter(Base):
         passive_deletes="all",
     )
 
-    def name_id_text(self) -> str:
-        return f"{self.name}(id:{self.id})"
-
-    def to_prompt_text(
-        self,
-        opinion_to_ids: List[int] | None = None,
-        opinion_from_ids: List[int] | None = None,
-        enable_history: bool = False,
-        max_memory_length: int = -1,
-    ) -> str:
-        result = [
-            f"===등장인물 {self.name_id_text()} 정보===",
-            f"배경설정: {self.background_description}",
-            f"현재 상황: {self.status}"
-        ]
-
-        if opinion_to_ids is not None:
-            to_ids_set = set(opinion_to_ids)
-            opinion_to_result = ["==다른 인물들에 대한 의견==",]
-            for opinion in self.opinions_to_others:
-                if opinion.to_character_id in to_ids_set:
-                    opinion_to_result.append(opinion.opinion_to_someone_prompt_text())
-
-            if len(opinion_to_result) < len(to_ids_set) + 1:
-                raise InvalidOperationError(
-                    f"Character {self.name!r} (id={self.id}) is missing one or more "
-                    "opinions required to build its prompt."
-                )
-
-            result += opinion_to_result
-
-        if opinion_from_ids is not None:
-            from_ids_set = set(opinion_from_ids)
-            opinion_from_result = ["==이 인물에 대한 다른 인물들의 의견==",]
-            for opinion in self.opinions_from_others:
-                if opinion.from_character_id in from_ids_set:
-                    opinion_from_result.append(opinion.opinion_from_someone_prompt_text())
-
-            if len(opinion_from_result) < len(from_ids_set) + 1:
-                raise InvalidOperationError(
-                    f"Character {self.name!r} (id={self.id}) is missing one or more "
-                    "incoming opinions required to build its prompt."
-                )
-
-            result += opinion_from_result
-
-        if enable_history and max_memory_length != 0:
-            memories = self.session_character_memories
-            if max_memory_length > 0:
-                memories = memories[-max_memory_length:]
-
-            if memories:
-                result.append("현재까지의 기억:")
-                result.extend(memory.to_prompt_text() for memory in memories)
-
-        return "\n".join(result)
 
 class SessionCharacterMemory(Base):
     __tablename__ = "session_character_memory"
@@ -302,6 +258,10 @@ class SessionCharacterMemory(Base):
             "session_turn_id",
             name="uq_character_turn_pair"
         ),
+        CheckConstraint(
+            f"length(memory) <= {MAX_MEMORY_LENGTH}",
+            name="ck_session_character_memory_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -309,7 +269,7 @@ class SessionCharacterMemory(Base):
     )
 
     memory: Mapped[str] = mapped_column(
-        Text,
+        String(MAX_MEMORY_LENGTH),
         nullable=False
     )
 
@@ -331,9 +291,6 @@ class SessionCharacterMemory(Base):
         back_populates="session_character_memories"
     )
 
-    def to_prompt_text(self) -> str:
-        return f"Turn {self.session_turn.turn_index}: {self.memory}"
-
 
 class SessionCharacterOpinion(Base):
     __tablename__ = "session_character_opinion"
@@ -347,6 +304,10 @@ class SessionCharacterOpinion(Base):
         CheckConstraint(
             "from_character_id != to_character_id",
             name="ck_session_character_opinion_no_self"
+        ),
+        CheckConstraint(
+            f"length(opinion) <= {MAX_OPINION_LENGTH}",
+            name="ck_session_character_opinion_length",
         ),
         ForeignKeyConstraint(
             ["session_narrative_id", "from_character_id"],
@@ -367,7 +328,7 @@ class SessionCharacterOpinion(Base):
     )
 
     opinion: Mapped[str] = mapped_column(
-        String(150),
+        String(MAX_OPINION_LENGTH),
         nullable=False
     )
 
@@ -399,12 +360,6 @@ class SessionCharacterOpinion(Base):
         back_populates="opinions_from_others",
         foreign_keys=[to_character_id],
     )
-
-    def opinion_to_someone_prompt_text(self) -> str:
-        return f"{self.to_character.name_id_text()}에 대한 의견: {self.opinion}"
-
-    def opinion_from_someone_prompt_text(self) -> str:
-        return f"{self.from_character.name_id_text()}의 의견: {self.opinion}"
 
 
 class SessionTurn(Base):
@@ -457,17 +412,6 @@ class SessionTurn(Base):
         passive_deletes=True,
         order_by="SessionDialogue.position"
     )
-
-    def to_prompt_text(self, include_user_input: bool = False) -> str:
-        result = [f"===Turn {self.turn_index}===",]
-
-        if include_user_input:
-            result.append(self.user_input)
-
-        for dialogue in self.session_dialogues:
-            result.append(dialogue.to_prompt_text())
-
-        return "\n".join(result)
 
 
 class DialogueType(str, Enum):
@@ -551,10 +495,3 @@ class SessionDialogue(Base):
     session_turn: Mapped["SessionTurn"] = relationship(
         back_populates="session_dialogues",
     )
-
-    def to_prompt_text(self) -> str:
-        if self.kind == DialogueType.Narration:
-            return f"[{self.content}]"
-        else:
-            assert self.speaker is not None
-            return f"[{self.speaker.name_id_text()}] {self.content}"

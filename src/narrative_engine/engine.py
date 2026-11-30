@@ -58,8 +58,9 @@ from narrative_engine.services.session_dialogue_service import (
 from narrative_engine.services.session_turn_service import (
     SessionTurnService
 )
-from narrative_engine.config import MAX_TOKENS, N_CTX
+from narrative_engine.config import DEFAULT_LANGUAGE, MAX_TOKENS, N_CTX
 from narrative_engine.model_download import resolve_model_path
+from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 
 
 class NarrativeEngine:
@@ -90,6 +91,9 @@ class NarrativeEngine:
             operations.
         local_model_service: Local LLM runtime coordinating structured output
             and streamed story generation.
+        prompt_pack: Active :class:`PromptPack` used to assemble localized
+            prompts and validation retry feedback.
+        language: Language identifier of the active prompt pack.
     """
 
     def __init__(
@@ -101,13 +105,16 @@ class NarrativeEngine:
         model_revision: str = "main",
         n_ctx: int | None = None,
         max_tokens: int | None = None,
+        language: str = DEFAULT_LANGUAGE,
+        prompt_pack: PromptPack | None = None,
     ) -> None:
         """Initialize the narrative engine, services, and local GGUF model.
 
-        Resolves the requested Hugging Face GGUF model (downloading it on first
-        use or replacing the cached local model when switching models) and loads
-        it into the local model service. Database migrations are not run
-        automatically; call :meth:`initialize` before querying a new database.
+        Resolves the active prompt pack first (failing fast on invalid language
+        configuration before downloading or loading any model), then resolves
+        the requested Hugging Face GGUF model and loads it into the local model
+        service. Database migrations are not run automatically; call
+        :meth:`initialize` before querying a new database.
 
         Args:
             db_path: Filesystem path to the SQLite database file, or
@@ -123,14 +130,26 @@ class NarrativeEngine:
                 ``config.N_CTX`` when ``None``.
             max_tokens: Maximum tokens generated per model call. Defaults to
                 ``config.MAX_TOKENS`` when ``None``.
+            language: Built-in prompt language code (e.g. ``"en"``, ``"ko"``).
+                Defaults to ``config.DEFAULT_LANGUAGE`` (``"en"``). Ignored
+                when ``prompt_pack`` is provided.
+            prompt_pack: Optional custom :class:`PromptPack` overriding
+                ``language``.
 
         Raises:
+            ConfigurationError: If ``language`` is unsupported or
+                ``prompt_pack`` is invalid.
             ValueError: If ``repo_id`` or ``model_filename`` is invalid, or if
                 ``model_filename`` is omitted and the repository contains zero
                 or multiple GGUF files.
             Exception: If inspecting or downloading the model from Hugging Face
                 Hub fails, or if loading the GGUF model fails.
         """
+        self.prompt_pack = resolve_prompt_pack(
+            language=language,
+            prompt_pack=prompt_pack,
+        )
+        self.language = self.prompt_pack.language
         self.database = Database(db_path)
         self.template_narrative_service = TemplateNarrativeService(self.database)
         self.template_character_service = TemplateCharacterService(self.database)
@@ -152,6 +171,7 @@ class NarrativeEngine:
             n_ctx=N_CTX if n_ctx is None else n_ctx,
             max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             verbose=False,
+            prompt_pack=self.prompt_pack,
         )
 
     def initialize(self) -> None:
@@ -661,7 +681,7 @@ class NarrativeEngine:
                 characters.
             from_character_id: Positive ID of the character holding the opinion.
             to_character_id: Positive ID of the target character.
-            opinion: Opinion text (1 to 150 characters).
+            opinion: Opinion text (1 to 300 characters).
 
         Returns:
             The newly created character opinion.
@@ -742,7 +762,7 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the character opinion to update.
             **kwargs: Fields to modify. The only accepted key is ``opinion``
-                (``str``, 1 to 150 characters, cannot be ``None``); unknown
+                (``str``, 1 to 300 characters, cannot be ``None``); unknown
                 keys are rejected.
 
         Returns:
@@ -793,8 +813,8 @@ class NarrativeEngine:
         Args:
             session_character_id: Positive ID of the session character.
             session_turn_id: Positive ID of the story turn being remembered.
-            memory: Non-empty text describing the turn from the character's
-                perspective.
+            memory: Non-empty text (1 to 300 characters) describing the turn
+                from the character's perspective.
 
         Returns:
             The newly created character memory.
@@ -887,8 +907,8 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the character memory to update.
             **kwargs: Fields to modify. The only accepted key is ``memory``
-                (non-empty ``str``, cannot be ``None``); unknown keys are
-                rejected.
+                (``str``, 1 to 300 characters, cannot be ``None``); unknown
+                keys are rejected.
 
         Returns:
             The updated character memory.

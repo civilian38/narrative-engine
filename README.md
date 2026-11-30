@@ -11,6 +11,7 @@ Developers define reusable world and character templates, instantiate playable s
 - **Perspective-Isolated Character Updates**: After generating a turn, each involved character updates their own status, subjective memory of the turn, and directed opinions toward other characters using only information visible from their perspective.
 - **Atomic Persistence & Automatic Retries**: Schema and character-ID validation errors trigger automatic retries with feedback. The new story turn, dialogues, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
 - **Managed Local GGUF Models**: Automatically verifies, downloads, caches, and safely switches a single GGUF model from Hugging Face Hub.
+- **Localized & Customizable Prompt Packs**: Built-in English (`"en"`, default) and Korean (`"ko"`) prompt packs via `PromptPack` and `PromptBuilder`, with support for injecting custom `PromptPack` instances for additional languages or narrative styles.
 - **Ad-Hoc Structured Generation**: Expose `generate_structured_output()` to run schema-constrained local LLM calls against any Pydantic `BaseModel` without persisting to the database.
 
 ## Core Concepts & Data Model
@@ -36,6 +37,11 @@ SessionNarrative (title, world_description, situation)
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or `InvalidOperationError` will be raised.
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
+- **Text Length Constraints**: State and relationship fields enforce consistent character limits across SQLite `CHECK` constraints, Pydantic CRUD schemas, and LLM structured-output validation:
+  - World `situation` / `initial_situation`: up to **1,000** characters (summarizes the active world state for the next turn).
+  - Character `status` / `initial_status`: up to **500** characters (directs the character's next-turn mood, speech tone, and behavioral pattern/intentions).
+  - Character `opinion`: **1–300** characters.
+  - Character `memory`: **1–300** characters.
 
 ## How Story Generation Works
 
@@ -48,7 +54,38 @@ Calling `stream_story_creation(session_narrative_id, user_input)` runs a backgro
 
 Always consume the async iterator until `done` or `error_fail`. Closing it early cancels the background worker created for that call.
 
-> **Prompt Language Note**: The built-in prompt templates in `LLMService` are currently authored in Korean. Korean worldbuilding, character profiles, and user inputs work out of the box.
+## Prompt Languages & Custom Prompt Packs
+
+Prompt assembly is decoupled from the ORM models into `narrative_engine.prompts` (`PromptPack` and `PromptBuilder`). Configure the language globally when creating `NarrativeEngine`:
+
+- **Built-in languages**: `"en"` (default) and `"ko"`. Regional tags sharing a supported primary language subtag (such as `"en-US"` or `"ko-KR"`) are resolved automatically.
+- **Fail-fast validation**: Unsupported language codes or invalid `prompt_pack` values raise `ConfigurationError` immediately before resolving or downloading a GGUF model.
+- **Batch-friendly character update ordering**: Character-update prompts place turn-wide shared context (instructions, world state, story history, current turn, and output rules) before character-specific data (profile, status, opinions, memories, and allowed IDs) to maximize shared-prefix KV-cache reuse.
+- **Custom languages or styles**: Pass a custom `PromptPack` (for example, derived from `EN_PROMPT_PACK` or `KO_PROMPT_PACK` with `dataclasses.replace`) via `prompt_pack=...` to override the built-in templates:
+
+```python
+from dataclasses import replace
+
+from narrative_engine.engine import NarrativeEngine
+from narrative_engine.prompts import EN_PROMPT_PACK
+
+# Use a built-in language pack ("en" is the default; use "ko" for Korean)
+engine = NarrativeEngine(
+    db_path="narrative.db",
+    repo_id="unsloth/gemma-4-E4B-it-GGUF",
+    model_filename="gemma-4-E4B-it-Q8_0.gguf",
+    language="ko",
+)
+
+# Or supply a custom PromptPack
+custom_pack = replace(EN_PROMPT_PACK, language="en-noir")
+custom_engine = NarrativeEngine(
+    db_path="narrative.db",
+    repo_id="unsloth/gemma-4-E4B-it-GGUF",
+    model_filename="gemma-4-E4B-it-Q8_0.gguf",
+    prompt_pack=custom_pack,
+)
+```
 
 ## Requirements & Installation
 
@@ -81,6 +118,7 @@ async def run() -> None:
         repo_id="unsloth/gemma-4-E4B-it-GGUF",
         model_filename="gemma-4-E4B-it-Q8_0.gguf",
         model_revision="main",
+        language="en",  # Default: "en" (built-in options: "en", "ko")
     ) as engine:
         # Apply Alembic migrations before any database operation.
         engine.initialize()
@@ -240,17 +278,22 @@ narrative_engine/
 ├── pyproject.toml                           # Package metadata and dependencies
 ├── src/narrative_engine/
 │   ├── engine.py                            # NarrativeEngine public facade
-│   ├── config.py                            # Default model paths and token limits
+│   ├── config.py                            # Default model paths, language, token & length limits
 │   ├── model_download.py                    # Hugging Face GGUF resolution & caching
 │   ├── exceptions.py                        # Domain and service exception hierarchy
 │   ├── alembic.ini                          # Alembic migration configuration
 │   ├── domain/
 │   │   ├── database.py                      # SQLite engine, foreign keys, migrations
-│   │   ├── models.py                        # SQLAlchemy ORM models & prompt builders
+│   │   ├── models.py                        # SQLAlchemy ORM models & table constraints
 │   │   └── schemas/                         # Pydantic CRUD & LLM I/O schemas
+│   ├── prompts/
+│   │   ├── base.py                          # Immutable PromptPack schema
+│   │   ├── builder.py                       # Localized prompt assembly (PromptBuilder)
+│   │   ├── registry.py                      # Language code resolution & PromptPack lookup
+│   │   └── locales/                         # Built-in locale packs (en.py, ko.py)
 │   ├── services/
 │   │   ├── local_model_service.py           # Stream parser, worker queue, llama-cpp calls
-│   │   ├── llm_service.py                   # Prompt assembly & atomic DB persistence
+│   │   ├── llm_service.py                   # Prompt delegation & atomic DB persistence
 │   │   └── *_service.py                     # Domain CRUD services
 │   └── migrations/                          # Alembic schema migration scripts
 └── tests/                                   # Unit tests (CRUD, constraints, error handling, LLM)

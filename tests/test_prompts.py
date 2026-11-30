@@ -1,0 +1,420 @@
+import asyncio
+from dataclasses import replace
+import json
+import re
+
+import pytest
+
+from narrative_engine.config import (
+    DEFAULT_LANGUAGE,
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
+from narrative_engine.domain.models import (
+    DialogueType,
+    SessionCharacter,
+    SessionCharacterMemory,
+    SessionCharacterOpinion,
+    SessionDialogue,
+    SessionNarrative,
+    SessionTurn,
+)
+from narrative_engine.domain.schemas.llm_io import (
+    CharacterUpdateResponse,
+    StoryCreationResponse,
+    StreamQueueItemType,
+)
+from narrative_engine.engine import NarrativeEngine
+from narrative_engine.exceptions import ConfigurationError, InvalidOperationError
+from narrative_engine.prompts import (
+    EN_PROMPT_PACK,
+    KO_PROMPT_PACK,
+    PromptPack,
+    list_supported_languages,
+)
+from narrative_engine.services.llm_service import LLMService
+
+
+def _create_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
+    monkeypatch.setattr(
+        "narrative_engine.services.local_model_service.Llama",
+        lambda **_: None,
+    )
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **_: str(tmp_path / "test-model.gguf"),
+    )
+    engine = NarrativeEngine(
+        db_path=str(tmp_path / "test_narrative.db"),
+        repo_id="test/model",
+        **kwargs,
+    )
+    engine.initialize()
+    return engine
+
+
+def _seed_two_character_session(engine: NarrativeEngine):
+    template = engine.create_template_narrative(
+        "Mist Harbor",
+        "A foggy northern port city.",
+        "The lighthouse has been dark for three days.",
+    )
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(
+        story.id,
+        "Alice",
+        "A cautious cartographer.",
+        "Anxious and speaking in clipped sentences while guarding the brass key.",
+    )
+    bob = engine.create_session_character(
+        story.id,
+        "Bob",
+        "A royal harbor guard.",
+        "Calm on the surface, secretly watching for smugglers.",
+    )
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious trust")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Too reckless")
+    turn = engine.create_session_turn(story.id, "Check the harbor", [])
+    engine.create_session_dialogue(
+        turn.id,
+        "The fog thickened around the pier.",
+        0,
+        DialogueType.Narration,
+    )
+    engine.create_session_character_memory(
+        alice.id,
+        turn.id,
+        "Alice found wet footprints near the lighthouse steps.",
+    )
+    engine.create_session_character_memory(
+        bob.id,
+        turn.id,
+        "Bob spotted an unmarked ship slipping past the breakwater.",
+    )
+    return story, alice, bob
+
+
+def test_narrative_engine_defaults_to_english_prompt_pack(engine):
+    assert DEFAULT_LANGUAGE == "en"
+    assert list_supported_languages() == ("en", "ko")
+    assert engine.language == "en"
+    assert engine.prompt_pack is EN_PROMPT_PACK
+    assert engine.local_model_service.prompt_pack is EN_PROMPT_PACK
+    assert engine.local_model_service.llm_service.prompt_pack is EN_PROMPT_PACK
+
+
+@pytest.mark.parametrize(
+    ("language_input", "expected_pack"),
+    [
+        ("en", EN_PROMPT_PACK),
+        ("EN-US", EN_PROMPT_PACK),
+        ("en_GB", EN_PROMPT_PACK),
+        ("ko", KO_PROMPT_PACK),
+        ("ko-KR", KO_PROMPT_PACK),
+    ],
+)
+def test_narrative_engine_resolves_supported_language_codes(
+    tmp_path,
+    monkeypatch,
+    language_input,
+    expected_pack,
+):
+    engine = _create_engine(tmp_path, monkeypatch, language=language_input)
+    try:
+        assert engine.language == expected_pack.language
+        assert engine.prompt_pack is expected_pack
+        assert engine.local_model_service.llm_service.prompt_pack is expected_pack
+    finally:
+        engine.close()
+
+
+def test_narrative_engine_rejects_unsupported_language_before_model_resolution(
+    tmp_path,
+    monkeypatch,
+):
+    resolve_called = False
+
+    def fail_if_called(**kwargs):
+        nonlocal resolve_called
+        resolve_called = True
+        raise AssertionError("resolve_model_path should not run for invalid language")
+
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        fail_if_called,
+    )
+
+    with pytest.raises(ConfigurationError, match="Unsupported language"):
+        NarrativeEngine(
+            db_path=str(tmp_path / "unused.db"),
+            repo_id="test/model",
+            language="fr",
+        )
+
+    assert not resolve_called
+
+
+def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
+    tmp_path,
+    monkeypatch,
+):
+    custom_pack = replace(
+        EN_PROMPT_PACK,
+        language="custom-en",
+        story_intro="CUSTOM STORY INTRO",
+    )
+    engine = _create_engine(
+        tmp_path,
+        monkeypatch,
+        language="ko",
+        prompt_pack=custom_pack,
+    )
+    try:
+        assert engine.language == "custom-en"
+        assert engine.prompt_pack is custom_pack
+        story, _, _ = _seed_two_character_session(engine)
+        prompt = engine.local_model_service.llm_service.create_story_prompt(
+            story.id,
+            "Open the door.",
+        )
+        assert isinstance(prompt, str)
+        assert prompt.startswith("CUSTOM STORY INTRO")
+    finally:
+        engine.close()
+
+    with pytest.raises(ConfigurationError, match="PromptPack"):
+        NarrativeEngine(
+            db_path=str(tmp_path / "bad_pack.db"),
+            repo_id="test/model",
+            prompt_pack="not-a-pack",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("language", "expected_snippets"),
+    [
+        (
+            "en",
+            [
+                "===World [Mist Harbor]===",
+                "===Characters' Current States===",
+                "===Previous Story===",
+                "===User Input===",
+                "speech tone",
+                str(MAX_WORLD_SITUATION_LENGTH),
+                "Allowed IDs:",
+            ],
+        ),
+        (
+            "ko",
+            [
+                "===세계관 [Mist Harbor] 정보===",
+                "===등장인물 현재 상태===",
+                "===이전 이야기===",
+                "===사용자 입력===",
+                "말투",
+                str(MAX_WORLD_SITUATION_LENGTH),
+                "사용할 수 있는 ID 목록:",
+            ],
+        ),
+    ],
+)
+def test_story_prompt_localized_with_guidance_and_limits(
+    engine,
+    language,
+    expected_snippets,
+):
+    story, alice, bob = _seed_two_character_session(engine)
+    service = LLMService(engine.database, language=language)
+
+    allowed_ids, prompt = service.create_story_prompt(
+        story.id,
+        "Alice tries the brass key.",
+        return_allowed_ids=True,
+    )
+
+    assert allowed_ids == [alice.id, bob.id]
+    for snippet in expected_snippets:
+        assert snippet in prompt
+    if language == "en":
+        assert re.search(r"[\uAC00-\uD7A3]", prompt) is None
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_character_update_prompt_orders_shared_context_before_character_data(
+    engine,
+    language,
+):
+    story, alice, bob = _seed_two_character_session(engine)
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [
+                {"kind": "Narration", "content": "The rusted lock clicks open."},
+                {
+                    "kind": "Dialogue",
+                    "speaker_name": "Alice",
+                    "speaker_id": alice.id,
+                    "content": "Someone was here recently.",
+                },
+            ],
+            "new_world_situation": "The lighthouse door is now unlocked.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+
+    alice_allowed, alice_prompt = service.create_character_update_prompt(
+        alice.id,
+        story_result,
+        return_allowed_ids=True,
+    )
+    bob_allowed, bob_prompt = service.create_character_update_prompt(
+        bob.id,
+        story_result,
+        return_allowed_ids=True,
+    )
+
+    assert alice_allowed == [bob.id]
+    assert bob_allowed == [alice.id]
+
+    # Shared context must appear strictly before the target character section.
+    world_pos = alice_prompt.index("Mist Harbor")
+    history_pos = alice_prompt.index(pack.character_update_history_header)
+    current_turn_pos = alice_prompt.index(pack.character_update_current_turn_header)
+    target_pos = alice_prompt.index(pack.character_update_target_header)
+    allowed_ids_pos = alice_prompt.index(pack.allowed_ids_label)
+
+    assert world_pos < history_pos < current_turn_pos < target_pos < allowed_ids_pos
+
+    # Everything up to the target character header must be an identical prefix
+    # across characters in the same turn (enabling KV-cache prefix reuse).
+    alice_shared_prefix = alice_prompt[:target_pos]
+    bob_shared_prefix = bob_prompt[: bob_prompt.index(pack.character_update_target_header)]
+    assert alice_shared_prefix == bob_shared_prefix
+
+    # Verify length limits and perspective isolation.
+    for limit in (
+        MAX_CHARACTER_STATUS_LENGTH,
+        MAX_MEMORY_LENGTH,
+        MAX_OPINION_LENGTH,
+    ):
+        assert str(limit) in alice_prompt
+
+    assert "Cautious trust" in alice_prompt
+    assert "wet footprints" in alice_prompt
+    assert "Too reckless" not in alice_prompt
+    assert "unmarked ship" not in alice_prompt
+
+
+def test_character_update_prompt_raises_when_required_opinion_missing(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+
+    service = LLMService(engine.database, language="en")
+    with pytest.raises(InvalidOperationError, match="missing one or more opinions"):
+        service.create_story_prompt(story.id, "Go forward.")
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Rain begins."}],
+            "new_world_situation": "It is raining.",
+            "involved_character_ids": [alice.id],
+        },
+        context={"allowed_ids": {alice.id}},
+    )
+    with pytest.raises(InvalidOperationError, match="missing one or more opinions"):
+        service.create_character_update_prompt(alice.id, story_result)
+
+
+def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatch):
+    engine = _create_engine(tmp_path, monkeypatch, language="ko")
+    try:
+        story, alice, bob = _seed_two_character_session(engine)
+        captured_prompts: list[str] = []
+
+        class RetryFakeLlama:
+            def __init__(self):
+                self.story_calls = 0
+
+            def create_chat_completion(self, **kwargs):
+                captured_prompts.append(kwargs["messages"][0]["content"])
+                if kwargs.get("stream"):
+                    self.story_calls += 1
+                    if self.story_calls == 1:
+                        # Trigger validation error via invalid speaker_id
+                        payload = json.dumps(
+                            {
+                                "contents": [
+                                    {
+                                        "kind": "Dialogue",
+                                        "speaker_name": "Unknown",
+                                        "speaker_id": 99999,
+                                        "content": "Invalid speaker",
+                                    }
+                                ],
+                                "new_world_situation": "Updated",
+                                "involved_character_ids": [alice.id],
+                            }
+                        )
+                    else:
+                        payload = json.dumps(
+                            {
+                                "contents": [
+                                    {"kind": "Narration", "content": "문이 열렸다."}
+                                ],
+                                "new_world_situation": "등대 문이 열렸다.",
+                                "involved_character_ids": [alice.id],
+                            }
+                        )
+                    return iter([{"choices": [{"delta": {"content": payload}}]}])
+
+                character_payload = json.dumps(
+                    {
+                        "new_status": "긴장한 채 안으로 들어선다.",
+                        "new_memory": "등대 문이 열리는 순간을 지켜봤다.",
+                        "opinion_alter": {"alter_data": []},
+                    }
+                )
+                return {"choices": [{"message": {"content": character_payload}}]}
+
+        engine.local_model_service.llm = RetryFakeLlama()
+
+        async def collect():
+            return [
+                event
+                async for event in engine.stream_story_creation(
+                    story.id,
+                    "등대 문을 연다.",
+                )
+            ]
+
+        events = asyncio.run(collect())
+        assert any(e.type == StreamQueueItemType.error_retry for e in events)
+        assert events[-1].type == StreamQueueItemType.done
+        # Second story call must include Korean retry feedback.
+        assert "이전 JSON 응답이 스키마 검증에 실패했다." in captured_prompts[1]
+    finally:
+        engine.close()
+
+
+def test_orm_models_removed_legacy_prompt_methods():
+    for model_cls in (
+        SessionNarrative,
+        SessionCharacter,
+        SessionCharacterMemory,
+        SessionCharacterOpinion,
+        SessionTurn,
+        SessionDialogue,
+    ):
+        assert not hasattr(model_cls, "to_prompt_text")
+    assert not hasattr(SessionNarrative, "get_character_name_id_pairs")
+    assert not hasattr(SessionCharacter, "name_id_text")
+    assert not hasattr(SessionCharacterOpinion, "opinion_to_someone_prompt_text")
+    assert not hasattr(SessionCharacterOpinion, "opinion_from_someone_prompt_text")

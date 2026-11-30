@@ -6,6 +6,7 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_CHARACTER_STATUS_LENGTH
 from .session_character_memory import SessionCharacterMemoryCharacterList
 from .session_character_opinion import (
     SessionCharacterOpinionToOthers,
@@ -16,7 +17,7 @@ from .session_character_opinion import (
 class SessionCharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     background_description: str
-    status: str
+    status: str = Field(max_length=MAX_CHARACTER_STATUS_LENGTH)
 
 
 class SessionCharacterCreate(SessionCharacterBase):
@@ -32,7 +33,10 @@ class SessionCharacterUpdate(BaseModel):
         max_length=100,
     )
     background_description: str | None = None
-    status: str | None = None
+    status: str | None = Field(
+        default=None,
+        max_length=MAX_CHARACTER_STATUS_LENGTH,
+    )
 
     @field_validator(
         "name",

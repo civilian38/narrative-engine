@@ -1,0 +1,55 @@
+"""Core PromptPack definition for localized prompt templates."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class PromptPack:
+    """Immutable bundle of localized prompt templates and structural labels.
+
+    All built-in and custom language packs provide the same set of fields so
+    :class:`PromptBuilder` can assemble story-generation prompts, character-
+    update prompts, and validation retry feedback consistently across locales.
+    """
+
+    language: str
+
+    # World / narrative formatting
+    world_header_template: str
+    world_description_label: str
+    world_situation_label: str
+
+    # Character formatting
+    character_header_template: str
+    character_background_label: str
+    character_status_label: str
+    opinions_to_others_header: str
+    opinions_from_others_header: str
+    opinion_to_someone_template: str
+    opinion_from_someone_template: str
+    memories_header: str
+    memory_entry_template: str
+
+    # Story turn / dialogue formatting
+    turn_header_template: str
+    narration_entry_template: str
+    dialogue_entry_template: str
+    no_previous_story: str
+
+    # Story creation prompt
+    story_intro: str
+    story_characters_header: str
+    story_history_header: str
+    story_user_input_header: str
+    story_output_instructions_template: str
+
+    # Character update prompt (ordered: shared context first, character-specific data last)
+    character_update_intro: str
+    character_update_history_header: str
+    character_update_current_turn_header: str
+    character_update_rules_and_output_instructions_template: str
+    character_update_target_header: str
+
+    # Shared labels & retry feedback
+    allowed_ids_label: str
+    validation_retry_feedback_template: str

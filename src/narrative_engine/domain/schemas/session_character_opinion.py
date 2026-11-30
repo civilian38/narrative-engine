@@ -5,8 +5,11 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_OPINION_LENGTH
+
+
 class SessionCharacterOpinionBase(BaseModel):
-    opinion: str = Field(min_length=1, max_length=150)
+    opinion: str = Field(min_length=1, max_length=MAX_OPINION_LENGTH)
 
 
 class SessionCharacterOpinionCreate(SessionCharacterOpinionBase):
@@ -28,7 +31,7 @@ class SessionCharacterOpinionUpdate(BaseModel):
     opinion: str | None = Field(
         default=None,
         min_length=1,
-        max_length=150,
+        max_length=MAX_OPINION_LENGTH,
     )
 
     @field_validator("opinion")

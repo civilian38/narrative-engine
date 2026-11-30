@@ -1,0 +1,73 @@
+"""Registry and resolution utilities for built-in and custom prompt packs."""
+
+from narrative_engine.config import DEFAULT_LANGUAGE
+from narrative_engine.exceptions import ConfigurationError
+from narrative_engine.prompts.base import PromptPack
+from narrative_engine.prompts.locales.en import EN_PROMPT_PACK
+from narrative_engine.prompts.locales.ko import KO_PROMPT_PACK
+
+BUILTIN_PROMPT_PACKS: dict[str, PromptPack] = {
+    "en": EN_PROMPT_PACK,
+    "ko": KO_PROMPT_PACK,
+}
+
+
+def list_supported_languages() -> tuple[str, ...]:
+    """Return the sorted tuple of built-in supported language codes."""
+    return tuple(sorted(BUILTIN_PROMPT_PACKS.keys()))
+
+
+def normalize_language_code(language: str) -> str:
+    """Normalize a user-provided language tag to lowercase hyphen-separated form."""
+    if not isinstance(language, str) or not language.strip():
+        raise ConfigurationError("Language code must be a non-empty string.")
+    return language.strip().lower().replace("_", "-")
+
+
+def get_prompt_pack(language: str) -> PromptPack:
+    """Look up a built-in :class:`PromptPack` by language code.
+
+    Supports exact codes (e.g. ``"en"``, ``"ko"``) as well as regional tags
+    sharing a supported primary language subtag (e.g. ``"en-US"``, ``"ko-KR"``).
+
+    Raises:
+        ConfigurationError: If ``language`` is empty or not supported.
+    """
+    normalized = normalize_language_code(language)
+    if normalized in BUILTIN_PROMPT_PACKS:
+        return BUILTIN_PROMPT_PACKS[normalized]
+
+    primary = normalized.split("-", maxsplit=1)[0]
+    if primary in BUILTIN_PROMPT_PACKS:
+        return BUILTIN_PROMPT_PACKS[primary]
+
+    supported = ", ".join(list_supported_languages())
+    raise ConfigurationError(
+        f"Unsupported language {language!r}. Supported built-in languages: {supported}. "
+        "Pass a custom PromptPack via `prompt_pack` to use another language."
+    )
+
+
+def resolve_prompt_pack(
+    *,
+    language: str | None = None,
+    prompt_pack: PromptPack | None = None,
+) -> PromptPack:
+    """Resolve the active :class:`PromptPack` from ``prompt_pack`` or ``language``.
+
+    When ``prompt_pack`` is provided, it takes precedence over ``language``.
+    When both are omitted, :data:`narrative_engine.config.DEFAULT_LANGUAGE` is used.
+
+    Raises:
+        ConfigurationError: If ``prompt_pack`` is not a :class:`PromptPack`
+            instance or if ``language`` is unsupported.
+    """
+    if prompt_pack is not None:
+        if not isinstance(prompt_pack, PromptPack):
+            raise ConfigurationError(
+                f"prompt_pack must be a PromptPack instance; received {type(prompt_pack).__name__}."
+            )
+        return prompt_pack
+
+    target_language = DEFAULT_LANGUAGE if language is None else language
+    return get_prompt_pack(target_language)

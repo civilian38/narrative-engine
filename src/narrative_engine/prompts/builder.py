@@ -1,0 +1,308 @@
+"""Prompt assembly built from domain ORM entities and a PromptPack."""
+
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
+from narrative_engine.domain.models import (
+    DialogueType,
+    SessionCharacter,
+    SessionCharacterMemory,
+    SessionCharacterOpinion,
+    SessionDialogue,
+    SessionNarrative,
+    SessionTurn,
+)
+from narrative_engine.domain.schemas.llm_io import (
+    DialogueOutput,
+    NarrationOutput,
+    StoryContentItem,
+    StoryCreationResponse,
+)
+from narrative_engine.exceptions import InvalidOperationError
+from narrative_engine.prompts.base import PromptPack
+
+
+class PromptBuilder:
+    """Assemble localized story, character-update, and retry prompts."""
+
+    def __init__(self, prompt_pack: PromptPack):
+        self.prompt_pack = prompt_pack
+
+    @staticmethod
+    def format_name_id(name: str, character_id: int) -> str:
+        """Format a character name and identifier consistently across prompts."""
+        return f"{name}(id:{character_id})"
+
+    @classmethod
+    def format_character_name_id_pairs(
+        cls,
+        session_narrative: SessionNarrative,
+        *,
+        exclude_ids: list[int] | None = None,
+    ) -> list[str]:
+        """Format all character ``name(id:N)`` pairs for a session narrative."""
+        excluded = set(exclude_ids or ())
+        return [
+            cls.format_name_id(character.name, character.id)
+            for character in session_narrative.session_characters
+            if character.id not in excluded
+        ]
+
+    def format_narrative(self, session_narrative: SessionNarrative) -> str:
+        """Render the world title, world setting, and current situation."""
+        pack = self.prompt_pack
+        return "\n".join(
+            [
+                pack.world_header_template.format(title=session_narrative.title),
+                f"{pack.world_description_label}: {session_narrative.world_description}",
+                f"{pack.world_situation_label}: {session_narrative.situation}",
+            ]
+        )
+
+    def format_opinion_to_someone(self, opinion: SessionCharacterOpinion) -> str:
+        """Render an outgoing opinion from a character toward another character."""
+        name_id = self.format_name_id(opinion.to_character.name, opinion.to_character.id)
+        return self.prompt_pack.opinion_to_someone_template.format(
+            name_id=name_id,
+            opinion=opinion.opinion,
+        )
+
+    def format_opinion_from_someone(self, opinion: SessionCharacterOpinion) -> str:
+        """Render an incoming opinion from another character toward this character."""
+        name_id = self.format_name_id(opinion.from_character.name, opinion.from_character.id)
+        return self.prompt_pack.opinion_from_someone_template.format(
+            name_id=name_id,
+            opinion=opinion.opinion,
+        )
+
+    def format_memory(self, memory: SessionCharacterMemory) -> str:
+        """Render a single turn memory entry for a character."""
+        return self.prompt_pack.memory_entry_template.format(
+            turn_index=memory.session_turn.turn_index,
+            memory=memory.memory,
+        )
+
+    def format_character(
+        self,
+        character: SessionCharacter,
+        *,
+        opinion_to_ids: list[int] | None = None,
+        opinion_from_ids: list[int] | None = None,
+        enable_history: bool = False,
+        max_memory_length: int = -1,
+    ) -> str:
+        """Render one character's profile, status, opinions, and optional memories."""
+        pack = self.prompt_pack
+        name_id = self.format_name_id(character.name, character.id)
+        result = [
+            pack.character_header_template.format(name_id=name_id),
+            f"{pack.character_background_label}: {character.background_description}",
+            f"{pack.character_status_label}: {character.status}",
+        ]
+
+        if opinion_to_ids is not None:
+            to_ids_set = set(opinion_to_ids)
+            opinion_to_result = [pack.opinions_to_others_header]
+            for opinion in character.opinions_to_others:
+                if opinion.to_character_id in to_ids_set:
+                    opinion_to_result.append(self.format_opinion_to_someone(opinion))
+
+            if len(opinion_to_result) < len(to_ids_set) + 1:
+                raise InvalidOperationError(
+                    f"Character {character.name!r} (id={character.id}) is missing one or more "
+                    "opinions required to build its prompt."
+                )
+
+            result += opinion_to_result
+
+        if opinion_from_ids is not None:
+            from_ids_set = set(opinion_from_ids)
+            opinion_from_result = [pack.opinions_from_others_header]
+            for opinion in character.opinions_from_others:
+                if opinion.from_character_id in from_ids_set:
+                    opinion_from_result.append(self.format_opinion_from_someone(opinion))
+
+            if len(opinion_from_result) < len(from_ids_set) + 1:
+                raise InvalidOperationError(
+                    f"Character {character.name!r} (id={character.id}) is missing one or more "
+                    "incoming opinions required to build its prompt."
+                )
+
+            result += opinion_from_result
+
+        if enable_history and max_memory_length != 0:
+            memories = character.session_character_memories
+            if max_memory_length > 0:
+                memories = memories[-max_memory_length:]
+
+            if memories:
+                result.append(pack.memories_header)
+                result.extend(self.format_memory(memory) for memory in memories)
+
+        return "\n".join(result)
+
+    def format_dialogue(self, dialogue: SessionDialogue) -> str:
+        """Render a persisted narration or dialogue entry."""
+        pack = self.prompt_pack
+        if dialogue.kind == DialogueType.Narration:
+            return pack.narration_entry_template.format(content=dialogue.content)
+
+        assert dialogue.speaker is not None
+        name_id = self.format_name_id(dialogue.speaker.name, dialogue.speaker.id)
+        return pack.dialogue_entry_template.format(
+            name_id=name_id,
+            content=dialogue.content,
+        )
+
+    def format_story_content_item(self, item: StoryContentItem) -> str:
+        """Render an unpersisted streamed narration or dialogue output item."""
+        pack = self.prompt_pack
+        if isinstance(item, DialogueOutput):
+            name_id = self.format_name_id(item.speaker_name, item.speaker_id)
+            return pack.dialogue_entry_template.format(
+                name_id=name_id,
+                content=item.content,
+            )
+        if isinstance(item, NarrationOutput):
+            return pack.narration_entry_template.format(content=item.content)
+        raise InvalidOperationError(
+            f"Unsupported story content type: {type(item).__name__}"
+        )
+
+    def format_turn(self, turn: SessionTurn, *, include_user_input: bool = False) -> str:
+        """Render one persisted story turn and its ordered dialogue items."""
+        pack = self.prompt_pack
+        result = [pack.turn_header_template.format(turn_index=turn.turn_index)]
+
+        if include_user_input:
+            result.append(turn.user_input)
+
+        for dialogue in turn.session_dialogues:
+            result.append(self.format_dialogue(dialogue))
+
+        return "\n".join(result)
+
+    def build_story_prompt(
+        self,
+        session_narrative: SessionNarrative,
+        user_input: str,
+    ) -> tuple[list[int], str]:
+        """Build the story-generation prompt and return ``(allowed_ids, prompt)``."""
+        pack = self.prompt_pack
+        character_ids = [
+            character.id for character in session_narrative.session_characters
+        ]
+        character_text = "\n\n".join(
+            self.format_character(
+                character,
+                opinion_to_ids=[
+                    character_id
+                    for character_id in character_ids
+                    if character_id != character.id
+                ],
+            )
+            for character in session_narrative.session_characters
+        )
+        history_text = "\n\n".join(
+            self.format_turn(turn, include_user_input=False)
+            for turn in session_narrative.session_turns
+        )
+        allowed_id_pair = "|".join(
+            self.format_character_name_id_pairs(session_narrative)
+        )
+
+        output_instructions = pack.story_output_instructions_template.format(
+            max_world_situation_length=MAX_WORLD_SITUATION_LENGTH,
+        )
+
+        sections = [
+            pack.story_intro,
+            self.format_narrative(session_narrative),
+            f"{pack.story_characters_header}\n{character_text}",
+            f"{pack.story_history_header}\n{history_text or pack.no_previous_story}",
+            f"{pack.story_user_input_header}\n{user_input}",
+            output_instructions,
+            f"{pack.allowed_ids_label}: {allowed_id_pair}",
+        ]
+        return character_ids, "\n\n".join(sections)
+
+    def build_character_update_prompt(
+        self,
+        character: SessionCharacter,
+        story_result: StoryCreationResponse,
+    ) -> tuple[list[int], str]:
+        """Build a perspective-isolated character-update prompt.
+
+        Sections shared across all characters in the same turn (instructions,
+        world state, story history, current turn, and output rules) are placed
+        first so future batched character updates can maximize shared-prefix
+        KV-cache reuse. Character-specific data (profile, status, opinions,
+        memories, and allowed target IDs) follows at the end.
+        """
+        pack = self.prompt_pack
+        story = character.session_narrative
+        other_character_ids = [
+            other.id
+            for other in story.session_characters
+            if other.id != character.id
+        ]
+
+        turns = story.session_turns
+        history_parts = [
+            self.format_turn(turn, include_user_input=False)
+            for turn in turns
+        ]
+        next_turn_index = max(
+            (turn.turn_index for turn in turns),
+            default=-1,
+        ) + 1
+        current_turn_lines = [
+            pack.turn_header_template.format(turn_index=next_turn_index)
+        ]
+        for content in story_result.contents:
+            current_turn_lines.append(self.format_story_content_item(content))
+
+        history_parts.append(
+            f"{pack.character_update_current_turn_header}\n"
+            + "\n".join(current_turn_lines)
+        )
+        history_text = "\n\n".join(history_parts) or pack.no_previous_story
+
+        rules_and_instructions = (
+            pack.character_update_rules_and_output_instructions_template.format(
+                max_character_status_length=MAX_CHARACTER_STATUS_LENGTH,
+                max_memory_length=MAX_MEMORY_LENGTH,
+                max_opinion_length=MAX_OPINION_LENGTH,
+            )
+        )
+
+        character_text = self.format_character(
+            character,
+            opinion_to_ids=other_character_ids,
+            opinion_from_ids=None,
+            enable_history=True,
+        )
+        allowed_id_pair = "|".join(
+            self.format_character_name_id_pairs(story, exclude_ids=[character.id])
+        )
+
+        sections = [
+            # Shared across all characters updated in this turn
+            pack.character_update_intro,
+            self.format_narrative(story),
+            f"{pack.character_update_history_header}\n{history_text}",
+            rules_and_instructions,
+            # Character-specific data
+            f"{pack.character_update_target_header}\n{character_text}",
+            f"{pack.allowed_ids_label}: {allowed_id_pair}",
+        ]
+        return other_character_ids, "\n\n".join(sections)
+
+    def build_validation_retry_feedback(self, error_summary: str) -> str:
+        """Render localized schema-validation feedback appended on retries."""
+        return self.prompt_pack.validation_retry_feedback_template.format(
+            error_summary=error_summary
+        )

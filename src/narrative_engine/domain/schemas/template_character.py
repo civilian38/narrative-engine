@@ -6,10 +6,13 @@ from pydantic import (
 )
 
 
+from narrative_engine.config import MAX_CHARACTER_STATUS_LENGTH
+
+
 class TemplateCharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     background_description: str
-    initial_status: str
+    initial_status: str = Field(max_length=MAX_CHARACTER_STATUS_LENGTH)
 
 
 class TemplateCharacterCreate(TemplateCharacterBase):
@@ -25,7 +28,10 @@ class TemplateCharacterUpdate(BaseModel):
         max_length=100,
     )
     background_description: str | None = None
-    initial_status: str | None = None
+    initial_status: str | None = Field(
+        default=None,
+        max_length=MAX_CHARACTER_STATUS_LENGTH,
+    )
 
     @field_validator(
         "name",

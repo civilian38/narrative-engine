@@ -237,6 +237,41 @@ def print_database_results(
         )
 
 
+def attach_prompt_printer(engine: NarrativeEngine) -> None:
+    """Wrap the local LLM call so every prompt sent to the model is printed."""
+    llm = engine.local_model_service.llm
+    original_create_chat_completion = llm.create_chat_completion
+    call_count = 0
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        messages = kwargs.get("messages")
+        if messages is None and args:
+            messages = args[0]
+
+        response_format = kwargs.get("response_format") or {}
+        schema = response_format.get("schema") if isinstance(response_format, dict) else None
+        schema_title = (
+            schema.get("title", "Unknown")
+            if isinstance(schema, dict)
+            else "Unknown"
+        )
+
+        print(
+            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title}] =========="
+        )
+        for message in messages or []:
+            role = message.get("role", "unknown")
+            content = message.get("content", "")
+            print(f"[role={role}]\n{content}")
+        print("=" * 64)
+
+        return original_create_chat_completion(*args, **kwargs)
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+
+
 def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
@@ -248,8 +283,11 @@ def main(
         repo_id=repo_id,
         model_filename=model_filename,
         model_revision=model_revision,
+        language="ko",
     ) as engine:
         engine.initialize()
+        # attach_prompt_printer(engine)
+        # uncomment to see prompt
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
