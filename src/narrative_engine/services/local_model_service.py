@@ -5,16 +5,19 @@ import logging
 from llama_cpp import Llama
 from typing import Any, Iterator, AsyncIterator
 from pydantic import TypeAdapter, BaseModel, ValidationError
-from enum import Enum
 
-from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
 from narrative_engine.exceptions import (
-    ExternalServiceError,
     InvalidModelResponseError,
     InvalidOperationError,
-    NarrativeEngineError,
 )
-from narrative_engine.domain.schemas.llm_io import StoryContentItem, StoryCreationResponse, CharacterUpdateResponse
+from narrative_engine.domain.schemas.llm_io import (
+    StoryContentItem,
+    StoryCreationResponse,
+    CharacterUpdateResponse,
+    StreamQueueItemType,
+    StreamQueueItem,
+    LMSStatus
+)
 from narrative_engine.domain.database import Database
 from narrative_engine.services.llm_service import LLMService
 
@@ -23,10 +26,22 @@ logger = logging.getLogger(__name__)
 
 
 class StreamJsonParser:
+    """Parse streamed story JSON and emit validated content items as they complete.
+
+    The parser retains the complete response so :meth:`finish` can validate the
+    final document after its individual content items have been streamed.
+    """
+
     def __init__(
         self,
         validation_context: Any | None = None,
     ):
+        """Initialize the parser with an optional Pydantic validation context.
+
+        Args:
+            validation_context: Context passed to Pydantic when validating story
+                content and the completed story response.
+        """
         self.stack: list[str] = []
         self.raw_response: list[str] = []
         self.in_string = False
@@ -39,6 +54,18 @@ class StreamJsonParser:
         self,
         chunk: str,
     ) -> Iterator[StoryContentItem]:
+        """Consume a response chunk and yield each complete story content item.
+
+        Args:
+            chunk: The next text fragment from the model's streamed response.
+
+        Yields:
+            Validated narration or dialogue items completed by this chunk.
+
+        Raises:
+            InvalidModelResponseError: If the chunk completes malformed JSON or
+                an invalid story content item.
+        """
         self.raw_response.append(chunk)
 
         for c in chunk:
@@ -119,6 +146,14 @@ class StreamJsonParser:
                 self.stack[-1] += c
 
     def finish(self) -> StoryCreationResponse:
+        """Validate and return the complete story response.
+
+        Raises:
+            InvalidModelResponseError: If the response is incomplete.
+            InvalidOperationError: If no response chunks were received.
+            pydantic.ValidationError: If the complete JSON document does not
+                match the story response schema.
+        """
         if self.stack or self.in_string:
             raise InvalidModelResponseError(
                 "The model response ended before the JSON document was complete."
@@ -136,6 +171,21 @@ class StreamJsonParser:
 
 @dataclass
 class LLMTask:
+    """Describe a prompt and validation settings for one model-generation task.
+
+    Attributes:
+        user_input: User-provided input associated with the task, if any.
+        prompt: Prompt sent to the language model.
+        response_model: Pydantic model used to validate the response.
+        error_history: Validation feedback appended to a retry prompt.
+        kwargs: Task-specific values consumed when processing the result.
+        yield_response_type: Optional response types intended for incremental
+            output handling.
+        validation_context: Context supplied to Pydantic validators.
+        retry_count: Number of retries already attempted.
+        max_retries: Maximum number of retries allowed for the task.
+    """
+
     user_input: str | None
     prompt: str
     response_model: type[BaseModel]
@@ -147,26 +197,14 @@ class LLMTask:
     max_retries: int = 3
 
 
-class StreamQueueItemType(str, Enum):
-    content = "content"
-    done = "done"
-    error_retry = "error_retry"
-    error_fail = "error_fail"
-
-
-class StreamQueueItem(BaseModel):
-    type: StreamQueueItemType
-    content: StoryContentItem | SessionTurnRetrieve | None
-
-
-class LMSStatus(str, Enum):
-    idle = "idle"
-    creating_story = "creating_story"
-    updating_character = "updating_character"
-    updating_db = "updating_db"
-
-
 class LocalModelService:
+    """Coordinate local model calls, streamed output, and atomic story updates.
+
+    Story content is streamed as it is generated. Character updates are collected
+    in memory and persisted together with the story after all required model
+    responses have been validated.
+    """
+
     def __init__(
         self,
         database: Database,
@@ -178,6 +216,18 @@ class LocalModelService:
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
     ):
+        """Create the local model service and initialize its work queues.
+
+        Args:
+            database: Database used to build prompts and persist generated data.
+            model_path: Filesystem path to the local language model.
+            n_gpu_layers: Number of model layers to place on the GPU.
+            n_ctx: Context window size configured for the model.
+            verbose: Whether the model runtime should emit verbose logs.
+            max_tokens: Maximum number of tokens requested per generation.
+            temperature: Sampling temperature used for model generation.
+            repeat_penalty: Penalty applied to repeated tokens.
+        """
         self.database = database
         self.llm = Llama(
             model_path=model_path,
@@ -201,6 +251,18 @@ class LocalModelService:
             session_narrative_id: int,
             user_input: str,
     ):
+        """Build and enqueue a story-generation task for a session narrative.
+
+        This method waits until the service is idle, clears stale stream events,
+        and creates a prompt before adding the task to the worker queue.
+
+        Args:
+            session_narrative_id: Identifier of the narrative to continue.
+            user_input: Direction or event supplied for the next story turn.
+
+        Prompt-building errors are propagated after the service state is restored
+        to idle.
+        """
         async with self._schedule_lock:
             await self._idle_event.wait()
             self._idle_event.clear()
@@ -240,6 +302,11 @@ class LocalModelService:
                 raise
 
     async def schedule_worker(self):
+        """Continuously process queued tasks until the worker is cancelled.
+
+        Task failures are logged and reported through the stream queue. The
+        worker marks each task complete and signals when the service becomes idle.
+        """
         while True:
             task = await self.queue.get()
 
@@ -265,6 +332,20 @@ class LocalModelService:
                     self._idle_event.set()
 
     async def process_task(self, task: LLMTask):
+        """Generate a story, collect character updates, and persist them atomically.
+
+        Story content is streamed while the model generates it. Once the complete
+        response validates, character update responses are generated and retained
+        in memory. The story and all character updates are written in one database
+        transaction only after every required response succeeds.
+
+        Args:
+            task: Story-generation task to process.
+
+        Raises:
+            InvalidOperationError: If required task data is missing or the task
+                uses an unsupported response model.
+        """
         if task.response_model == StoryCreationResponse:
             self.status = LMSStatus.creating_story
             try:
@@ -389,6 +470,24 @@ class LocalModelService:
         story_result: StoryCreationResponse,
         max_retries: int = 3,
     ) -> CharacterUpdateResponse:
+        """Generate and validate one character's response to a new story turn.
+
+        The prompt includes the unpersisted story result after the narrative's
+        stored turns. Schema validation failures are retried with feedback; other
+        model or prompt errors are propagated to abort the pending batch write.
+
+        Args:
+            session_character_id: Identifier of the character to update.
+            story_result: Newly generated story data used as the latest turn.
+            max_retries: Maximum number of validation retries.
+
+        Returns:
+            The validated character status, memory, and opinion changes.
+
+        Raises:
+            InvalidOperationError: If all validation attempts fail or no response
+                is produced.
+        """
         self.status = LMSStatus.updating_character
         allowed_ids, prompt = await asyncio.to_thread(
             lambda: self.llm_service.create_character_update_prompt(
@@ -450,6 +549,38 @@ class LocalModelService:
         raise InvalidOperationError("Character update did not produce a response.")
 
     async def pull_stream_output(self) -> AsyncIterator[StreamQueueItem]:
+        """Consume the active generation's events until it succeeds or fails.
+
+        Call this after scheduling a story-generation task. Each yielded item is
+        identified by :attr:`StreamQueueItem.type`:
+
+        * ``content``: A complete, validated narration or dialogue item has just
+          been produced. ``content`` contains a ``StoryContentItem`` that can be
+          rendered or accumulated. It is streamed before persistence, so it is
+          provisional until a later ``done`` event arrives.
+        * ``error_retry``: The story response failed validation and the service
+          has queued a regenerated story attempt. ``content`` is ``None``. Keep
+          consuming the iterator to receive that attempt's output and eventual
+          terminal event. Character-response validation retries happen inside
+          the character update step and are not exposed as stream events.
+        * ``done``: Story generation and all required character updates succeeded,
+          and their database transaction committed. ``content`` contains the
+          resulting ``SessionTurnRetrieve``. This is the success signal for the
+          whole operation.
+        * ``error_fail``: The operation could not complete, including its
+          character updates or database write. ``content`` is ``None`` and the
+          story and character changes were not committed. Any earlier ``content``
+          events were provisional.
+
+        The iterator ends after ``done`` or ``error_fail``. In a consumer, handle
+        ``content`` for incremental display, continue after ``error_retry``, and
+        treat only ``done`` as successful completion. The method waits until an
+        event is available, so a producer must be active and eventually emit a
+        terminal event for iteration to finish.
+
+        Yields:
+            The next content, retry, completion, or failure event from the worker.
+        """
         while True:
             item = await self.stream_queue.get()
             self.stream_queue.task_done()

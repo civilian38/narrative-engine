@@ -1,4 +1,5 @@
 from typing import Annotated, Literal
+from enum import Enum
 
 from pydantic import (
     AfterValidator,
@@ -9,6 +10,7 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
 from narrative_engine.exceptions import InvalidOperationError
 
 
@@ -120,3 +122,31 @@ class CharacterUpdateResponse(BaseModel):
     opinion_alter: OpinionAlterList = Field(
         description="다른 인물들에 대한 의견 변경 목록. 의견을 변경할 필요가 있는 인물들에 대해서만 목록을 작성하라."
     )
+
+# ==========================================
+# 3. model services
+# ==========================================
+
+class StreamQueueItemType(str, Enum):
+    """Kinds of events delivered to consumers of the model output stream."""
+
+    content = "content"
+    done = "done"
+    error_retry = "error_retry"
+    error_fail = "error_fail"
+
+
+class StreamQueueItem(BaseModel):
+    """Represent one content, completion, or failure event in the output stream."""
+
+    type: StreamQueueItemType
+    content: StoryContentItem | SessionTurnRetrieve | None
+
+
+class LMSStatus(str, Enum):
+    """Represent the current phase of local story generation and persistence."""
+
+    idle = "idle"
+    creating_story = "creating_story"
+    updating_character = "updating_character"
+    updating_db = "updating_db"
