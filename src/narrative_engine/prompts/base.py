@@ -2,6 +2,14 @@
 
 from dataclasses import dataclass
 
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class PromptPack:
@@ -57,3 +65,10 @@ class PromptPack:
     # Shared labels & retry feedback
     allowed_ids_label: str
     validation_retry_feedback_template: str
+
+    # Per-language LLM output character limits (must not exceed global DB hard bounds)
+    max_world_situation_length: int = MAX_WORLD_SITUATION_LENGTH
+    max_character_status_length: int = MAX_CHARACTER_STATUS_LENGTH
+    max_opinion_length: int = MAX_OPINION_LENGTH
+    max_turn_event_summary_length: int = MAX_TURN_EVENT_SUMMARY_LENGTH
+    max_memory_length: int = MAX_MEMORY_LENGTH

@@ -96,4 +96,10 @@ KO_PROMPT_PACK = PromptPack(
         "오류를 수정하여 전체 응답을 다시 생성하라.\n"
         "반드시 JSON 객체만 반환하라."
     ),
+    # Per-language LLM output character limits (tighter for Korean token density)
+    max_world_situation_length=600,
+    max_character_status_length=300,
+    max_opinion_length=150,
+    max_turn_event_summary_length=200,
+    max_memory_length=250,
 )

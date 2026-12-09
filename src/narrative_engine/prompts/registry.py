@@ -1,6 +1,13 @@
 """Registry and resolution utilities for built-in and custom prompt packs."""
 
-from narrative_engine.config import DEFAULT_LANGUAGE
+from narrative_engine.config import (
+    DEFAULT_LANGUAGE,
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_LENGTH,
+    MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
+    MAX_WORLD_SITUATION_LENGTH,
+)
 from narrative_engine.exceptions import ConfigurationError
 from narrative_engine.prompts.base import PromptPack
 from narrative_engine.prompts.locales.en import EN_PROMPT_PACK
@@ -10,6 +17,29 @@ BUILTIN_PROMPT_PACKS: dict[str, PromptPack] = {
     "en": EN_PROMPT_PACK,
     "ko": KO_PROMPT_PACK,
 }
+
+_PROMPT_PACK_LENGTH_HARD_BOUNDS: tuple[tuple[str, int], ...] = (
+    ("max_world_situation_length", MAX_WORLD_SITUATION_LENGTH),
+    ("max_character_status_length", MAX_CHARACTER_STATUS_LENGTH),
+    ("max_opinion_length", MAX_OPINION_LENGTH),
+    ("max_turn_event_summary_length", MAX_TURN_EVENT_SUMMARY_LENGTH),
+    ("max_memory_length", MAX_MEMORY_LENGTH),
+)
+
+
+def validate_prompt_pack(prompt_pack: PromptPack) -> PromptPack:
+    """Validate that a :class:`PromptPack` respects global DB length hard bounds."""
+    for field_name, hard_max in _PROMPT_PACK_LENGTH_HARD_BOUNDS:
+        value = getattr(prompt_pack, field_name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigurationError(
+                f"PromptPack.{field_name} must be an integer; received {type(value).__name__}."
+            )
+        if value < 1 or value > hard_max:
+            raise ConfigurationError(
+                f"PromptPack.{field_name} must be between 1 and {hard_max}; received {value}."
+            )
+    return prompt_pack
 
 
 def list_supported_languages() -> tuple[str, ...]:
@@ -60,14 +90,15 @@ def resolve_prompt_pack(
 
     Raises:
         ConfigurationError: If ``prompt_pack`` is not a :class:`PromptPack`
-            instance or if ``language`` is unsupported.
+            instance, violates global DB length hard bounds, or if ``language``
+            is unsupported.
     """
     if prompt_pack is not None:
         if not isinstance(prompt_pack, PromptPack):
             raise ConfigurationError(
                 f"prompt_pack must be a PromptPack instance; received {type(prompt_pack).__name__}."
             )
-        return prompt_pack
+        return validate_prompt_pack(prompt_pack)
 
     target_language = DEFAULT_LANGUAGE if language is None else language
-    return get_prompt_pack(target_language)
+    return validate_prompt_pack(get_prompt_pack(target_language))

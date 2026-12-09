@@ -43,14 +43,35 @@ class LLMService:
 
     @staticmethod
     def allowed_id_config_generator(
-            allowed_ids: list[int] | None = None,
-    ):
-        if allowed_ids is None:
+        allowed_ids: list[int] | None = None,
+        prompt_pack: PromptPack | None = None,
+    ) -> dict[str, object] | None:
+        if allowed_ids is None and prompt_pack is None:
             return None
 
-        id_set = set(allowed_ids)
-        return (
-            {"allowed_ids": id_set}
+        context: dict[str, object] = {}
+        if allowed_ids is not None:
+            context["allowed_ids"] = set(allowed_ids)
+        if prompt_pack is not None:
+            context.update(
+                {
+                    "max_world_situation_length": prompt_pack.max_world_situation_length,
+                    "max_character_status_length": prompt_pack.max_character_status_length,
+                    "max_opinion_length": prompt_pack.max_opinion_length,
+                    "max_turn_event_summary_length": prompt_pack.max_turn_event_summary_length,
+                    "max_memory_length": prompt_pack.max_memory_length,
+                }
+            )
+        return context
+
+    def build_validation_context(
+        self,
+        allowed_ids: list[int] | None = None,
+    ) -> dict[str, object] | None:
+        """Build Pydantic validation context with allowed IDs and active locale length limits."""
+        return self.allowed_id_config_generator(
+            allowed_ids,
+            prompt_pack=self.prompt_pack,
         )
 
     def create_story_prompt(

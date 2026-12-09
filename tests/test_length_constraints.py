@@ -32,6 +32,8 @@ from narrative_engine.domain.schemas.llm_io import (
     OpinionAlter,
     StoryCreationResponse,
 )
+from narrative_engine.prompts import EN_PROMPT_PACK, KO_PROMPT_PACK
+from narrative_engine.services.llm_service import LLMService
 
 
 def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine):
@@ -296,6 +298,72 @@ def test_llm_io_schema_length_validators_and_english_descriptions():
             },
             context={"allowed_ids": {2}},
         )
+
+
+def test_llm_io_schema_enforces_per_language_prompt_pack_limits():
+    ko_context = LLMService.allowed_id_config_generator([1, 2], prompt_pack=KO_PROMPT_PACK)
+    en_context = LLMService.allowed_id_config_generator([1, 2], prompt_pack=EN_PROMPT_PACK)
+
+    # Korean exact boundaries pass.
+    valid_ko_story = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "종이 울렸다."}],
+            "event_summary": "e" * KO_PROMPT_PACK.max_turn_event_summary_length,
+            "new_world_situation": "w" * KO_PROMPT_PACK.max_world_situation_length,
+            "involved_character_ids": [1],
+        },
+        context=ko_context,
+    )
+    assert len(valid_ko_story.event_summary) == 200
+    assert len(valid_ko_story.new_world_situation) == 600
+
+    # Values exceeding KO limits fail under KO context but pass under EN context.
+    over_ko_story_payload = {
+        "contents": [{"kind": "Narration", "content": "Bell."}],
+        "event_summary": "e" * (KO_PROMPT_PACK.max_turn_event_summary_length + 1),
+        "new_world_situation": "w" * (KO_PROMPT_PACK.max_world_situation_length + 1),
+        "involved_character_ids": [1],
+    }
+    with pytest.raises(ValidationError, match="200"):
+        StoryCreationResponse.model_validate(over_ko_story_payload, context=ko_context)
+    assert StoryCreationResponse.model_validate(over_ko_story_payload, context=en_context)
+
+    valid_ko_update = CharacterUpdateResponse.model_validate(
+        {
+            "new_status": "c" * KO_PROMPT_PACK.max_character_status_length,
+            "new_memory": "m" * KO_PROMPT_PACK.max_memory_length,
+            "opinion_alter": {
+                "alter_data": [
+                    {
+                        "target_character_name": "Bob",
+                        "target_character_id": 2,
+                        "new_opinion": "o" * KO_PROMPT_PACK.max_opinion_length,
+                    }
+                ]
+            },
+        },
+        context=ko_context,
+    )
+    assert len(valid_ko_update.new_status) == 300
+    assert len(valid_ko_update.new_memory) == 250
+    assert len(valid_ko_update.opinion_alter.alter_data[0].new_opinion) == 150
+
+    over_ko_update_payload = {
+        "new_status": "c" * (KO_PROMPT_PACK.max_character_status_length + 1),
+        "new_memory": "m" * (KO_PROMPT_PACK.max_memory_length + 1),
+        "opinion_alter": {
+            "alter_data": [
+                {
+                    "target_character_name": "Bob",
+                    "target_character_id": 2,
+                    "new_opinion": "o" * (KO_PROMPT_PACK.max_opinion_length + 1),
+                }
+            ]
+        },
+    }
+    with pytest.raises(ValidationError, match="250"):
+        CharacterUpdateResponse.model_validate(over_ko_update_payload, context=ko_context)
+    assert CharacterUpdateResponse.model_validate(over_ko_update_payload, context=en_context)
 
 
 def test_sqlite_check_constraints_enforce_text_lengths(engine):

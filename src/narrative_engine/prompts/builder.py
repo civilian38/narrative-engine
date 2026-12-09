@@ -1,13 +1,6 @@
 """Prompt assembly built from domain ORM entities and a PromptPack."""
 
-from narrative_engine.config import (
-    MAX_CHARACTER_STATUS_LENGTH,
-    MAX_MEMORY_LENGTH,
-    MAX_OPINION_LENGTH,
-    MAX_TURN_EVENT_SUMMARY_LENGTH,
-    MAX_WORLD_SITUATION_LENGTH,
-    RECENT_FULL_TURNS_COUNT,
-)
+from narrative_engine.config import RECENT_FULL_TURNS_COUNT
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
@@ -291,8 +284,8 @@ class PromptBuilder:
         )
 
         output_instructions = pack.story_output_instructions_template.format(
-            max_turn_event_summary_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
-            max_world_situation_length=MAX_WORLD_SITUATION_LENGTH,
+            max_turn_event_summary_length=pack.max_turn_event_summary_length,
+            max_world_situation_length=pack.max_world_situation_length,
         )
 
         sections = [
@@ -358,9 +351,9 @@ class PromptBuilder:
 
         rules_and_instructions = (
             pack.character_update_rules_and_output_instructions_template.format(
-                max_character_status_length=MAX_CHARACTER_STATUS_LENGTH,
-                max_memory_length=MAX_MEMORY_LENGTH,
-                max_opinion_length=MAX_OPINION_LENGTH,
+                max_character_status_length=pack.max_character_status_length,
+                max_memory_length=pack.max_memory_length,
+                max_opinion_length=pack.max_opinion_length,
             )
         )
 

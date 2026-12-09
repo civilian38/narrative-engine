@@ -208,8 +208,8 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
                 "===User Input===",
                 "speech tone",
                 "event_summary",
-                str(MAX_TURN_EVENT_SUMMARY_LENGTH),
-                str(MAX_WORLD_SITUATION_LENGTH),
+                str(EN_PROMPT_PACK.max_turn_event_summary_length),
+                str(EN_PROMPT_PACK.max_world_situation_length),
                 "Allowed IDs:",
             ],
         ),
@@ -222,8 +222,8 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
                 "===사용자 입력===",
                 "말투",
                 "event_summary",
-                str(MAX_TURN_EVENT_SUMMARY_LENGTH),
-                str(MAX_WORLD_SITUATION_LENGTH),
+                str(KO_PROMPT_PACK.max_turn_event_summary_length),
+                str(KO_PROMPT_PACK.max_world_situation_length),
                 "사용할 수 있는 ID 목록:",
             ],
         ),
@@ -324,11 +324,11 @@ def test_character_update_prompt_orders_shared_context_before_character_data(
     bob_shared_prefix = bob_prompt[: bob_prompt.index(pack.character_update_target_header)]
     assert alice_shared_prefix == bob_shared_prefix
 
-    # Verify length limits and perspective isolation.
+    # Verify per-language length limits and perspective isolation.
     for limit in (
-        MAX_CHARACTER_STATUS_LENGTH,
-        MAX_MEMORY_LENGTH,
-        MAX_OPINION_LENGTH,
+        pack.max_character_status_length,
+        pack.max_memory_length,
+        pack.max_opinion_length,
     ):
         assert str(limit) in alice_prompt
 
@@ -659,3 +659,96 @@ def test_user_note_included_in_story_and_character_update_shared_prefix(
 
     # Shared prefix including user_note must be identical across characters for KV-cache reuse.
     assert alice_prompt[:target_pos] == bob_prompt[: bob_prompt.index(pack.character_update_target_header)]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("max_world_situation_length", 0),
+        ("max_world_situation_length", MAX_WORLD_SITUATION_LENGTH + 1),
+        ("max_character_status_length", -1),
+        ("max_character_status_length", MAX_CHARACTER_STATUS_LENGTH + 1),
+        ("max_opinion_length", MAX_OPINION_LENGTH + 1),
+        ("max_turn_event_summary_length", MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
+        ("max_memory_length", MAX_MEMORY_LENGTH + 1),
+        ("max_memory_length", True),
+    ],
+)
+def test_custom_prompt_pack_rejects_invalid_length_limits_fail_fast(
+    tmp_path,
+    monkeypatch,
+    field_name,
+    bad_value,
+):
+    bad_pack = replace(EN_PROMPT_PACK, **{field_name: bad_value})
+    with pytest.raises(ConfigurationError, match=field_name):
+        _create_engine(tmp_path, monkeypatch, prompt_pack=bad_pack)
+
+
+def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path, monkeypatch):
+    engine = _create_engine(tmp_path, monkeypatch, language="ko")
+    try:
+        story, alice, _ = _seed_two_character_session(engine)
+        captured_prompts: list[str] = []
+
+        class KoLengthFakeLlama:
+            def __init__(self):
+                self.story_calls = 0
+                self.char_calls = 0
+
+            def create_chat_completion(self, **kwargs):
+                captured_prompts.append(kwargs["messages"][0]["content"])
+                if kwargs.get("stream"):
+                    self.story_calls += 1
+                    # First attempt exceeds KO limit (200) while staying within global DB hard bound (400).
+                    summary = (
+                        "요" * (KO_PROMPT_PACK.max_turn_event_summary_length + 1)
+                        if self.story_calls == 1
+                        else "등대 문이 열렸다."
+                    )
+                    payload = json.dumps(
+                        {
+                            "contents": [{"kind": "Narration", "content": "문이 열렸다."}],
+                            "event_summary": summary,
+                            "new_world_situation": "등대 문이 열렸다.",
+                            "involved_character_ids": [alice.id],
+                        }
+                    )
+                    return iter([{"choices": [{"delta": {"content": payload}}]}])
+
+                self.char_calls += 1
+                # First character update exceeds KO memory limit (250) while within global bound (500).
+                memory = (
+                    "기" * (KO_PROMPT_PACK.max_memory_length + 1)
+                    if self.char_calls == 1
+                    else "등대 문이 열리는 순간을 지켜봤다."
+                )
+                character_payload = json.dumps(
+                    {
+                        "new_status": "긴장한 채 안으로 들어선다.",
+                        "new_memory": memory,
+                        "opinion_alter": {"alter_data": []},
+                    }
+                )
+                return {"choices": [{"message": {"content": character_payload}}]}
+
+        engine.local_model_service.llm = KoLengthFakeLlama()
+
+        async def collect():
+            return [
+                event
+                async for event in engine.stream_story_creation(
+                    story.id,
+                    "등대 문을 연다.",
+                )
+            ]
+
+        events = asyncio.run(collect())
+        assert any(e.type == StreamQueueItemType.error_retry for e in events)
+        assert events[-1].type == StreamQueueItemType.done
+        # Story retry feedback must cite Korean limit (200).
+        assert f"at most {KO_PROMPT_PACK.max_turn_event_summary_length} characters" in captured_prompts[1]
+        # Character update retry feedback must cite Korean memory limit (250).
+        assert f"at most {KO_PROMPT_PACK.max_memory_length} characters" in captured_prompts[3]
+    finally:
+        engine.close()

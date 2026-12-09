@@ -39,6 +39,13 @@ def _validate_single_allowed_id(v: int, info: ValidationInfo) -> int:
     return v
 
 
+def _resolve_max_length(info: ValidationInfo, key: str, default: int) -> int:
+    """Resolve an optional per-language max length from validation context."""
+    if info.context and key in info.context:
+        return int(info.context[key])
+    return default
+
+
 # Reusable type with built-in allowed ID validation
 AllowedId = Annotated[int, AfterValidator(_validate_single_allowed_id)]
 
@@ -90,22 +97,32 @@ class StoryCreationResponse(BaseModel):
 
     @field_validator("event_summary")
     @classmethod
-    def validate_event_summary_length(cls, v: str) -> str:
+    def validate_event_summary_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_turn_event_summary_length",
+            MAX_TURN_EVENT_SUMMARY_LENGTH,
+        )
         if len(v) == 0:
             raise ValueError("event_summary must not be empty.")
-        if len(v) > MAX_TURN_EVENT_SUMMARY_LENGTH:
+        if len(v) > max_length:
             raise ValueError(
-                f"event_summary must be at most {MAX_TURN_EVENT_SUMMARY_LENGTH} characters; "
+                f"event_summary must be at most {max_length} characters; "
                 f"received {len(v)}."
             )
         return v
 
     @field_validator("new_world_situation")
     @classmethod
-    def validate_world_situation_length(cls, v: str) -> str:
-        if len(v) > MAX_WORLD_SITUATION_LENGTH:
+    def validate_world_situation_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_world_situation_length",
+            MAX_WORLD_SITUATION_LENGTH,
+        )
+        if len(v) > max_length:
             raise ValueError(
-                f"new_world_situation must be at most {MAX_WORLD_SITUATION_LENGTH} characters; "
+                f"new_world_situation must be at most {max_length} characters; "
                 f"received {len(v)}."
             )
         return v
@@ -132,13 +149,18 @@ class OpinionAlter(BaseModel):
 
     @field_validator("new_opinion")
     @classmethod
-    def validate_opinion_length(cls, v: str) -> str:
+    def validate_opinion_length(cls, v: str, info: ValidationInfo) -> str:
         # Validate length at the application level regardless of API JSON Schema maxLength support
+        max_length = _resolve_max_length(
+            info,
+            "max_opinion_length",
+            MAX_OPINION_LENGTH,
+        )
         if len(v) == 0:
             raise ValueError("new_opinion must not be empty.")
-        if len(v) > MAX_OPINION_LENGTH:
+        if len(v) > max_length:
             raise ValueError(
-                f"new_opinion must be at most {MAX_OPINION_LENGTH} characters; received {len(v)}."
+                f"new_opinion must be at most {max_length} characters; received {len(v)}."
             )
         return v
 
@@ -170,22 +192,32 @@ class CharacterUpdateResponse(BaseModel):
 
     @field_validator("new_memory")
     @classmethod
-    def validate_memory_length(cls, v: str) -> str:
+    def validate_memory_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_memory_length",
+            MAX_MEMORY_LENGTH,
+        )
         if len(v) == 0:
             raise ValueError("new_memory must not be empty.")
-        if len(v) > MAX_MEMORY_LENGTH:
+        if len(v) > max_length:
             raise ValueError(
-                f"new_memory must be at most {MAX_MEMORY_LENGTH} characters; "
+                f"new_memory must be at most {max_length} characters; "
                 f"received {len(v)}."
             )
         return v
 
     @field_validator("new_status")
     @classmethod
-    def validate_status_length(cls, v: str) -> str:
-        if len(v) > MAX_CHARACTER_STATUS_LENGTH:
+    def validate_status_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_character_status_length",
+            MAX_CHARACTER_STATUS_LENGTH,
+        )
+        if len(v) > max_length:
             raise ValueError(
-                f"new_status must be at most {MAX_CHARACTER_STATUS_LENGTH} characters; "
+                f"new_status must be at most {max_length} characters; "
                 f"received {len(v)}."
             )
         return v

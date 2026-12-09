@@ -305,7 +305,7 @@ class LocalModelService:
                         error_history="",
                         kwargs={"session_narrative_id": session_narrative_id},
                         yield_response_type=None,
-                        validation_context=LLMService.allowed_id_config_generator(allowed_ids),
+                        validation_context=self.llm_service.build_validation_context(allowed_ids),
                     )
                 )
             except Exception:
@@ -506,7 +506,7 @@ class LocalModelService:
                 return_allowed_ids=True,
             )
         )
-        validation_context = LLMService.allowed_id_config_generator(allowed_ids)
+        validation_context = self.llm_service.build_validation_context(allowed_ids)
         return await asyncio.to_thread(
             asyncio.run,
             self.generate_structured_output(

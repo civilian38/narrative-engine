@@ -37,12 +37,12 @@ SessionNarrative (title, world_description, situation, user_note)
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or `InvalidOperationError` will be raised.
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
-- **Text Length Constraints**: State, summary, and relationship fields enforce consistent character limits across SQLite `CHECK` constraints, Pydantic CRUD schemas, and LLM structured-output validation:
-  - World `situation` / `initial_situation`: up to **1,000** characters (summarizes the active world state for the next turn).
-  - Character `status` / `initial_status`: up to **500** characters (directs the character's next-turn mood, speech tone, and behavioral pattern/intentions as the result of their accumulated memories).
-  - Character `memory`: **1–500** characters (the character's subjective interpretation, emotional reaction, and internal shift from a turn).
-  - Turn `event_summary`: up to **400** characters (`1–400` in LLM story output; dry, objective factual log of a turn used in character-update prompts to compress older turns beyond the 2 most recent verbatim turns).
-  - Character `opinion`: **1–300** characters.
+- **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
+  - World `situation` / `initial_situation`: up to **1,000** chars (`"en"` / DB hard bound), **600** chars (`"ko"` LLM output).
+  - Character `status` / `initial_status`: up to **500** chars (`"en"` / DB hard bound), **300** chars (`"ko"` LLM output).
+  - Character `memory`: **1–500** chars (`"en"` / DB hard bound), **1–250** chars (`"ko"` LLM output).
+  - Turn `event_summary`: up to **400** chars (`"en"` / DB hard bound; `1–400` in `"en"` LLM output, `1–200` in `"ko"` LLM output).
+  - Character `opinion`: **1–300** chars (`"en"` / DB hard bound), **1–150** chars (`"ko"` LLM output).
 
 ## How Story Generation Works
 
@@ -317,3 +317,12 @@ The test suite mocks the native `Llama` model and model downloads, so it runs qu
 ```bash
 uv run python -m pytest tests/ -v
 ```
+
+## Planned Features
+
+The following context-management and summarization features are planned for upcoming releases (baseline constants and ratios are pre-documented in `src/narrative_engine/config.py`):
+
+- **Story History Cutoff & Block Summarization**: Introduce a verbatim-turn cutoff in story-creation prompts so recent turns stay verbatim (preserving at least `STORY_MIN_VERBATIM_TURNS`) while older turns before the cutoff are summarized by the LLM into reusable summary blocks (up to `1,200` chars for `"en"` / `700` chars planned for `"ko"` per block). When accumulated story summary blocks exceed `STORY_SUMMARY_MAX_BUDGET_RATIO` (`25%` of usable input budget), the oldest summary blocks will be hierarchically merged.
+- **Character Memory Cutoff & Block Summarization**: Apply the same verbatim cutoff and LLM block summarization to per-character memories in character-update prompts (preserving at least `CHARACTER_MIN_VERBATIM_MEMORIES` verbatim memories; up to `900` chars for `"en"` / `500` chars planned for `"ko"` per block, capped at `MEMORY_SUMMARY_MAX_BUDGET_RATIO` = `15%` of usable input budget). Character updates will also reuse story summary blocks in `Story So Far` to keep the shared KV-cache prefix bounded over long sessions.
+- **`N_CTX`-Aware Dynamic Context Budgeting**: Measure prompt token counts directly against the configured `n_ctx` using the loaded model's tokenizer, factoring in `output_reserve`, retry/template `safety_margin`, and projected next-turn token deltas (`PROJECTED_STORY_USER_INPUT_TOKENS`, `PROJECTED_CHARACTER_NEXT_TURN_TOKENS`). Compaction triggers at `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%` of `n_ctx`) and compresses down to `SUMMARY_TARGET_CONTEXT_RATIO` (`60%` of `n_ctx`) for hysteresis, with an independent memory-section budget trigger (`30%` → `20%` of usable input budget) and a recommended output cap (`CHARACTER_UPDATE_MAX_TOKENS_CAP`) for character updates.
+- **Post-Turn Proactive Compaction Timing**: Run context checks and summarization proactively after a turn and its character updates commit (`done`), before the next user input arrives—executing story history compaction first and per-character memory compaction second so shared prefixes shrink before memory checks—with a pre-generation fallback check in case an unusually large input or manual edit pushes the prompt over budget.

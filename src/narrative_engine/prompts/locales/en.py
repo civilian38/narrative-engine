@@ -101,4 +101,10 @@ EN_PROMPT_PACK = PromptPack(
         "Correct the errors and regenerate the complete response.\n"
         "Return a JSON object only."
     ),
+    # Per-language LLM output character limits
+    max_world_situation_length=1000,
+    max_character_status_length=500,
+    max_opinion_length=300,
+    max_turn_event_summary_length=400,
+    max_memory_length=500,
 )
