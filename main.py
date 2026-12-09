@@ -227,11 +227,18 @@ def print_database_results(
     if not updated_character_ids:
         print("이번 턴의 캐릭터 기억 저장 결과가 없습니다.")
     else:
+        accumulated_memories_by_character = {
+            character_id: len(
+                engine.list_session_character_memories_for_character(character_id)
+            )
+            for character_id in sorted(updated_character_ids)
+        }
         print_json_block(
             "캐릭터 업데이트 DB 저장 요약",
             {
                 "updated_character_count": len(updated_character_ids),
                 "memory_rows_for_this_turn": len(memories),
+                "accumulated_memory_counts_by_character_id": accumulated_memories_by_character,
                 "new_or_changed_opinion_count": changed_opinion_count,
             },
         )
@@ -286,7 +293,9 @@ def main(
         language="ko",
     ) as engine:
         engine.initialize()
-        attach_prompt_printer(engine)
+
+        #uncomment to see prompt
+        # attach_prompt_printer(engine)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -342,7 +351,7 @@ def main(
         )
 
         # Add a short prior turn so the generated turn has story context.
-        engine.create_session_turn(
+        prior_turn = engine.create_session_turn(
             session_narrative_id=story.id,
             user_input="등대 안에서 누군가의 흔적을 발견한다.",
             session_dialogues=[
@@ -358,6 +367,25 @@ def main(
                     kind=DialogueType.Narration,
                 ),
             ],
+        )
+
+        # Seed subjective per-character memories for the prior turn so both
+        # story-generation and character-update prompts exercise memory injection.
+        engine.create_session_character_memory(
+            session_character_id=mira.id,
+            session_turn_id=prior_turn.id,
+            memory=(
+                "등대 앞에서 황동 열쇠 이야기를 꺼냈을 때 도윤이 젖은 발자국을 꼼꼼히 "
+                "살펴주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 느꼈다."
+            ),
+        )
+        engine.create_session_character_memory(
+            session_character_id=doyoon.id,
+            session_turn_id=prior_turn.id,
+            memory=(
+                "미라가 등대 문에 맞을 황동 열쇠를 가지고 있음을 확인했다. "
+                "젖은 발자국을 살피는 척하며 지하 수로의 선원들에게 보낼 신호 시점을 계산했다."
+            ),
         )
 
         user_input = (

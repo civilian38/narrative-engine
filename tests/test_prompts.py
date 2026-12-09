@@ -202,6 +202,9 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
             [
                 "===World [Mist Harbor]===",
                 "===Characters' Current States===",
+                "Memories So Far:",
+                "Turn 0: Alice found wet footprints near the lighthouse steps.",
+                "Turn 0: Bob spotted an unmarked ship slipping past the breakwater.",
                 "===Previous Story===",
                 "===User Input===",
                 "speech tone",
@@ -214,6 +217,9 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
             [
                 "===세계관 [Mist Harbor] 정보===",
                 "===등장인물 현재 상태===",
+                "현재까지의 기억:",
+                "Turn 0: Alice found wet footprints near the lighthouse steps.",
+                "Turn 0: Bob spotted an unmarked ship slipping past the breakwater.",
                 "===이전 이야기===",
                 "===사용자 입력===",
                 "말투",
@@ -240,8 +246,25 @@ def test_story_prompt_localized_with_guidance_and_limits(
     assert allowed_ids == [alice.id, bob.id]
     for snippet in expected_snippets:
         assert snippet in prompt
+    assert (
+        prompt.index("Alice found wet footprints near the lighthouse steps.")
+        < prompt.index(service.prompt_pack.story_history_header)
+    )
     if language == "en":
         assert re.search(r"[\uAC00-\uD7A3]", prompt) is None
+
+
+def test_story_prompt_omits_memories_header_when_characters_have_no_memories(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
+
+    service = LLMService(engine.database, language="en")
+    prompt = service.create_story_prompt(story.id, "Look around.")
+    assert service.prompt_pack.memories_header not in prompt
 
 
 @pytest.mark.parametrize("language", ["en", "ko"])
@@ -311,6 +334,12 @@ def test_character_update_prompt_orders_shared_context_before_character_data(
     assert "wet footprints" in alice_prompt
     assert "Too reckless" not in alice_prompt
     assert "unmarked ship" not in alice_prompt
+    assert alice_prompt.index(pack.memories_header) > target_pos
+    assert bob_prompt.index(pack.memories_header) > bob_prompt.index(
+        pack.character_update_target_header
+    )
+    assert "unmarked ship" in bob_prompt
+    assert "wet footprints" not in bob_prompt
 
 
 def test_character_update_prompt_raises_when_required_opinion_missing(engine):

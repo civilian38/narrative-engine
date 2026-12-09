@@ -13,23 +13,24 @@ KO_PROMPT_PACK = PromptPack(
     character_header_template="===등장인물 {name_id} 정보===",
     character_background_label="배경설정",
     character_status_label="현재 상태",
-    opinions_to_others_header="==다른 인물들에 대한 의견==",
-    opinions_from_others_header="==이 인물에 대한 다른 인물들의 의견==",
+    opinions_to_others_header="===다른 인물들에 대한 의견===",
+    opinions_from_others_header="===이 인물에 대한 다른 인물들의 의견===",
     opinion_to_someone_template="{name_id}에 대한 의견: {opinion}",
     opinion_from_someone_template="{name_id}의 의견: {opinion}",
-    memories_header="현재까지의 기억:",
+    memories_header="===현재까지의 기억===",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
-    turn_header_template="===Turn {turn_index}===",
+    turn_header_template="==Turn {turn_index}==",
     narration_entry_template="[{content}]",
     dialogue_entry_template="[{name_id}] {content}",
     no_previous_story="(이전 이야기 없음)",
     # Story creation prompt
     story_intro=(
-        "아래 세계관의 현재 상태와 등장인물 정보, 이전 이야기를 바탕으로 이야기를 이어서 생성하라.\n"
+        "아래 세계관의 현재 상태와 등장인물 정보, 각 인물의 기억, 이전 이야기를 바탕으로 이야기를 이어서 생성하라.\n"
         "세계관의 '현재 상황'은 이전 턴 이후 다음 이야기를 만들 때 참고해야 할 세계의 상태이며, "
         "각 등장인물의 '현재 상태'는 해당 인물의 현재 기분, 말투, 다음 행동 양식 등 "
-        "이번 턴에서 인물이 어떻게 행동할지를 강하게 디렉팅하는 지침으로 반영하라.\n"
+        "이번 턴에서 인물이 어떻게 행동할지를 강하게 디렉팅하는 지침으로 반영하고, "
+        "각 등장인물의 '현재까지의 기억'은 해당 인물이 이전 턴들을 자신의 관점에서 어떻게 기억하고 있는지 반영하라.\n"
         "유저 노트가 제공된 경우, 해당 지침과 방향을 함께 반영하라."
     ),
     story_characters_header="===등장인물 현재 상태===",

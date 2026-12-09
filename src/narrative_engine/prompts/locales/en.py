@@ -13,25 +13,26 @@ EN_PROMPT_PACK = PromptPack(
     character_header_template="===Character {name_id}===",
     character_background_label="Background",
     character_status_label="Current Status",
-    opinions_to_others_header="==Opinions Toward Other Characters==",
-    opinions_from_others_header="==Other Characters' Opinions Toward This Character==",
+    opinions_to_others_header="===Opinions Toward Other Characters===",
+    opinions_from_others_header="===Other Characters' Opinions Toward This Character===",
     opinion_to_someone_template="Opinion of {name_id}: {opinion}",
     opinion_from_someone_template="Opinion from {name_id}: {opinion}",
-    memories_header="Memories So Far:",
+    memories_header="===Memories So Far===",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
-    turn_header_template="===Turn {turn_index}===",
+    turn_header_template="==Turn {turn_index}==",
     narration_entry_template="[{content}]",
     dialogue_entry_template="[{name_id}] {content}",
     no_previous_story="(No previous story)",
     # Story creation prompt
     story_intro=(
         "Continue the story based on the world setting, current world situation, "
-        "character profiles, and previous events below.\n"
+        "character profiles, character memories, and previous events below.\n"
         "Treat each element's current state as key guidance for this turn: "
         "the world's Current Situation summarizes the active circumstances after the previous turn, "
-        "and each character's Current Status strongly directs how that character behaves in this turn "
-        "(including their current mood, speech tone, and upcoming behavioral pattern or intentions).\n"
+        "each character's Current Status strongly directs how that character behaves in this turn "
+        "(including their current mood, speech tone, and upcoming behavioral pattern or intentions), "
+        "and each character's Memories So Far capture how they subjectively remember past turns.\n"
         "If a User Note is provided, follow its instructions and guidelines."
     ),
     story_characters_header="===Characters' Current States===",

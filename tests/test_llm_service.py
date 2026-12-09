@@ -18,6 +18,8 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
     engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
     turn = engine.create_session_turn(story.id, "Find shelter", [])
     engine.create_session_dialogue(turn.id, "The inn is open.", 0, DialogueType.Narration)
+    engine.create_session_character_memory(alice.id, turn.id, "Alice noticed warm lantern light from the inn.")
+    engine.create_session_character_memory(bob.id, turn.id, "Bob checked that the storm shutters were latched.")
 
     allowed_ids, prompt = LLMService(engine.database).create_story_prompt(
         story.id,
@@ -28,6 +30,8 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
     assert allowed_ids == [alice.id, bob.id]
     assert "A mountain town" in prompt
     assert "Alice" in prompt and "Bob" in prompt
+    assert "Turn 0: Alice noticed warm lantern light from the inn." in prompt
+    assert "Turn 0: Bob checked that the storm shutters were latched." in prompt
     assert "The inn is open." in prompt
     assert "Find shelter" not in prompt
     assert "Let's go inside." in prompt

@@ -65,8 +65,11 @@ class LLMService:
                 SessionNarrative,
                 session_narrative_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters).selectinload(
-                        SessionCharacter.opinions_to_others
+                    selectinload(SessionNarrative.session_characters).options(
+                        selectinload(SessionCharacter.opinions_to_others),
+                        selectinload(
+                            SessionCharacter.session_character_memories
+                        ).selectinload(SessionCharacterMemory.session_turn),
                     ),
                     selectinload(SessionNarrative.session_turns)
                     .selectinload(SessionTurn.session_dialogues),
@@ -188,7 +191,9 @@ class LLMService:
                 session_character_id,
                 options=[
                     selectinload(SessionCharacter.opinions_to_others),
-                    selectinload(SessionCharacter.session_character_memories),
+                    selectinload(
+                        SessionCharacter.session_character_memories
+                    ).selectinload(SessionCharacterMemory.session_turn),
                     selectinload(SessionCharacter.session_narrative).selectinload(
                         SessionNarrative.session_turns
                     ).selectinload(SessionTurn.session_dialogues),

@@ -110,6 +110,15 @@ class PromptBuilder:
             f"{pack.character_status_label}: {character.status}",
         ]
 
+        if enable_history and max_memory_length != 0:
+            memories = character.session_character_memories
+            if max_memory_length > 0:
+                memories = memories[-max_memory_length:]
+
+            if memories:
+                result.append(pack.memories_header)
+                result.extend(self.format_memory(memory) for memory in memories)
+
         if opinion_to_ids is not None:
             to_ids_set = set(opinion_to_ids)
             opinion_to_result = [pack.opinions_to_others_header]
@@ -139,15 +148,6 @@ class PromptBuilder:
                 )
 
             result += opinion_from_result
-
-        if enable_history and max_memory_length != 0:
-            memories = character.session_character_memories
-            if max_memory_length > 0:
-                memories = memories[-max_memory_length:]
-
-            if memories:
-                result.append(pack.memories_header)
-                result.extend(self.format_memory(memory) for memory in memories)
 
         return "\n".join(result)
 
@@ -210,6 +210,7 @@ class PromptBuilder:
                     for character_id in character_ids
                     if character_id != character.id
                 ],
+                enable_history=True,
             )
             for character in session_narrative.session_characters
         )
