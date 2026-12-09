@@ -8,6 +8,7 @@ KO_PROMPT_PACK = PromptPack(
     world_header_template="===세계관 [{title}] 정보===",
     world_description_label="세계관 설정",
     world_situation_label="현재 상황",
+    user_note_header="===유저 노트===",
     # Character formatting
     character_header_template="===등장인물 {name_id} 정보===",
     character_background_label="배경설정",
@@ -28,7 +29,8 @@ KO_PROMPT_PACK = PromptPack(
         "아래 세계관의 현재 상태와 등장인물 정보, 이전 이야기를 바탕으로 이야기를 이어서 생성하라.\n"
         "세계관의 '현재 상황'은 이전 턴 이후 다음 이야기를 만들 때 참고해야 할 세계의 상태이며, "
         "각 등장인물의 '현재 상태'는 해당 인물의 현재 기분, 말투, 다음 행동 양식 등 "
-        "이번 턴에서 인물이 어떻게 행동할지를 강하게 디렉팅하는 지침으로 반영하라."
+        "이번 턴에서 인물이 어떻게 행동할지를 강하게 디렉팅하는 지침으로 반영하라.\n"
+        "유저 노트가 제공된 경우, 해당 지침과 방향을 함께 반영하라."
     ),
     story_characters_header="===등장인물 현재 상태===",
     story_history_header="===이전 이야기===",
@@ -48,7 +50,8 @@ KO_PROMPT_PACK = PromptPack(
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
         "아래 세계관과 이야기의 흐름을 고려하여, 지정된 인물의 관점에서 현재 상태를 갱신하고 "
-        "이번 사건을 이 인물이 어떻게 기억할지를 기록하라."
+        "이번 사건을 이 인물이 어떻게 기억할지를 기록하라.\n"
+        "유저 노트가 제공된 경우, 해당 지침과 방향을 함께 반영하라."
     ),
     character_update_history_header="===지금까지의 이야기===",
     character_update_current_turn_header="===이 시점을 기준으로 캐릭터의 상태를 변경하라===",

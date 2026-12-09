@@ -13,6 +13,7 @@ class SessionNarrativeBase(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     world_description: str
     situation: str = Field(max_length=MAX_WORLD_SITUATION_LENGTH)
+    user_note: str | None = None
 
 
 class SessionNarrativeCreate(SessionNarrativeBase):
@@ -32,6 +33,7 @@ class SessionNarrativeUpdate(BaseModel):
         default=None,
         max_length=MAX_WORLD_SITUATION_LENGTH,
     )
+    user_note: str | None = None
 
     @field_validator(
         "title",

@@ -62,6 +62,13 @@ class PromptBuilder:
             ]
         )
 
+    def format_user_note(self, session_narrative: SessionNarrative) -> str | None:
+        """Render the optional user-authored note when non-empty."""
+        note = session_narrative.user_note
+        if not note or not note.strip():
+            return None
+        return f"{self.prompt_pack.user_note_header}\n{note.strip()}"
+
     def format_opinion_to_someone(self, opinion: SessionCharacterOpinion) -> str:
         """Render an outgoing opinion from a character toward another character."""
         name_id = self.format_name_id(opinion.to_character.name, opinion.to_character.id)
@@ -221,12 +228,19 @@ class PromptBuilder:
         sections = [
             pack.story_intro,
             self.format_narrative(session_narrative),
-            f"{pack.story_characters_header}\n{character_text}",
-            f"{pack.story_history_header}\n{history_text or pack.no_previous_story}",
-            f"{pack.story_user_input_header}\n{user_input}",
-            output_instructions,
-            f"{pack.allowed_ids_label}: {allowed_id_pair}",
         ]
+        user_note_section = self.format_user_note(session_narrative)
+        if user_note_section is not None:
+            sections.append(user_note_section)
+        sections.extend(
+            [
+                f"{pack.story_characters_header}\n{character_text}",
+                f"{pack.story_history_header}\n{history_text or pack.no_previous_story}",
+                f"{pack.story_user_input_header}\n{user_input}",
+                output_instructions,
+                f"{pack.allowed_ids_label}: {allowed_id_pair}",
+            ]
+        )
         return character_ids, "\n\n".join(sections)
 
     def build_character_update_prompt(
@@ -237,10 +251,11 @@ class PromptBuilder:
         """Build a perspective-isolated character-update prompt.
 
         Sections shared across all characters in the same turn (instructions,
-        world state, story history, current turn, and output rules) are placed
-        first so future batched character updates can maximize shared-prefix
-        KV-cache reuse. Character-specific data (profile, status, opinions,
-        memories, and allowed target IDs) follows at the end.
+        world state, optional user note, story history, current turn, and
+        output rules) are placed first so future batched character updates can
+        maximize shared-prefix KV-cache reuse. Character-specific data
+        (profile, status, opinions, memories, and allowed target IDs) follows
+        at the end.
         """
         pack = self.prompt_pack
         story = character.session_narrative
@@ -293,12 +308,19 @@ class PromptBuilder:
             # Shared across all characters updated in this turn
             pack.character_update_intro,
             self.format_narrative(story),
-            f"{pack.character_update_history_header}\n{history_text}",
-            rules_and_instructions,
-            # Character-specific data
-            f"{pack.character_update_target_header}\n{character_text}",
-            f"{pack.allowed_ids_label}: {allowed_id_pair}",
         ]
+        user_note_section = self.format_user_note(story)
+        if user_note_section is not None:
+            sections.append(user_note_section)
+        sections.extend(
+            [
+                f"{pack.character_update_history_header}\n{history_text}",
+                rules_and_instructions,
+                # Character-specific data
+                f"{pack.character_update_target_header}\n{character_text}",
+                f"{pack.allowed_ids_label}: {allowed_id_pair}",
+            ]
+        )
         return other_character_ids, "\n\n".join(sections)
 
     def build_validation_retry_feedback(self, error_summary: str) -> str:

@@ -338,26 +338,31 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                     template_narrative_id=template.id,
                 )
             )
-            story = SessionNarrative(
-                title="Harbor Run",
-                world_description="Old port",
-                situation="Foggy night",
-                template_narrative_id=template.id,
-            )
-            session.add(story)
-            session.flush()
+            story_id = session.execute(
+                text(
+                    "INSERT INTO session_narrative "
+                    "(title, world_description, situation, template_narrative_id) "
+                    "VALUES (:title, :world_description, :situation, :template_narrative_id)"
+                ),
+                {
+                    "title": "Harbor Run",
+                    "world_description": "Old port",
+                    "situation": "Foggy night",
+                    "template_narrative_id": template.id,
+                },
+            ).lastrowid
 
             alice = SessionCharacter(
                 name="Alice",
                 background_description="Scout",
                 status="Calm",
-                session_narrative_id=story.id,
+                session_narrative_id=story_id,
             )
             bob = SessionCharacter(
                 name="Bob",
                 background_description="Guard",
                 status="Watchful",
-                session_narrative_id=story.id,
+                session_narrative_id=story_id,
             )
             session.add_all([alice, bob])
             session.flush()
@@ -365,7 +370,7 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             session.add(
                 SessionCharacterOpinion(
                     opinion="Trustworthy",
-                    session_narrative_id=story.id,
+                    session_narrative_id=story_id,
                     from_character_id=alice.id,
                     to_character_id=bob.id,
                 )
@@ -373,7 +378,7 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             turn = SessionTurn(
                 turn_index=0,
                 user_input="Begin",
-                session_narrative_id=story.id,
+                session_narrative_id=story_id,
             )
             session.add(turn)
             session.flush()
@@ -414,6 +419,11 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             # Confirm 300-char opinion is now accepted.
             opinion = session.query(SessionCharacterOpinion).one()
             opinion.opinion = "a" * MAX_OPINION_LENGTH
+
+            # Confirm user_note column was added with NULL default and accepts Text.
+            migrated_story = session.query(SessionNarrative).one()
+            assert migrated_story.user_note is None
+            migrated_story.user_note = "Keep the tone tense and atmospheric."
 
         # 5. Confirm downgrade back to previous revision succeeds cleanly.
         with database.engine.connect().execution_options(

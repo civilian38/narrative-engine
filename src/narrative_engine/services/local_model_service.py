@@ -6,6 +6,7 @@ from llama_cpp import Llama
 from typing import Any, Iterator, AsyncIterator
 from pydantic import TypeAdapter, BaseModel, ValidationError
 
+from narrative_engine.config import MAX_TOKENS
 from narrative_engine.exceptions import (
     InvalidModelResponseError,
     InvalidOperationError,
@@ -213,7 +214,7 @@ class LocalModelService:
         n_gpu_layers: int,
         n_ctx: int,
         verbose: bool = False,
-        max_tokens: int = 2048,
+        max_tokens: int = MAX_TOKENS,
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
         language: str | None = None,

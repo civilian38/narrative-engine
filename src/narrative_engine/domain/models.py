@@ -137,6 +137,11 @@ class SessionNarrative(Base):
         nullable=False
     )
 
+    user_note: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True
+    )
+
     template_narrative_id: Mapped[int | None] = mapped_column(
         ForeignKey(
             "template_narrative.id",

@@ -8,6 +8,7 @@ EN_PROMPT_PACK = PromptPack(
     world_header_template="===World [{title}]===",
     world_description_label="World Setting",
     world_situation_label="Current Situation",
+    user_note_header="===User Note===",
     # Character formatting
     character_header_template="===Character {name_id}===",
     character_background_label="Background",
@@ -30,7 +31,8 @@ EN_PROMPT_PACK = PromptPack(
         "Treat each element's current state as key guidance for this turn: "
         "the world's Current Situation summarizes the active circumstances after the previous turn, "
         "and each character's Current Status strongly directs how that character behaves in this turn "
-        "(including their current mood, speech tone, and upcoming behavioral pattern or intentions)."
+        "(including their current mood, speech tone, and upcoming behavioral pattern or intentions).\n"
+        "If a User Note is provided, follow its instructions and guidelines."
     ),
     story_characters_header="===Characters' Current States===",
     story_history_header="===Previous Story===",
@@ -50,7 +52,8 @@ EN_PROMPT_PACK = PromptPack(
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
         "Based on the world setting and story progression below, update the designated character's "
-        "state from their own perspective and record how they remember the latest turn."
+        "state from their own perspective and record how they remember the latest turn.\n"
+        "If a User Note is provided, follow its instructions and guidelines when updating the character."
     ),
     character_update_history_header="===Story So Far===",
     character_update_current_turn_header="===Update the character's state based on this turn===",

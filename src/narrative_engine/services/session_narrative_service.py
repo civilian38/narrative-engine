@@ -16,6 +16,7 @@ class SessionNarrativeService:
             self,
             template_narrative_id: int,
             title: str | None = None,
+            user_note: str | None = None,
     ) -> SessionNarrativeRetrieve:
 
         with self.database.session() as session:
@@ -40,6 +41,7 @@ class SessionNarrativeService:
                 title=title if title is not None else template.name,
                 world_description=template.world_description,
                 situation=template.initial_situation,
+                user_note=user_note,
             )
 
             session_narrative = SessionNarrative(

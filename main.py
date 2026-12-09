@@ -286,8 +286,7 @@ def main(
         language="ko",
     ) as engine:
         engine.initialize()
-        # attach_prompt_printer(engine)
-        # uncomment to see prompt
+        attach_prompt_printer(engine)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -319,7 +318,13 @@ def main(
             ),
         )
 
-        story = engine.create_session_narrative(template.id)
+        story = engine.create_session_narrative(
+            template.id,
+            user_note=(
+                "누아르 스릴러 분위기를 유지하고, 인물들의 대사는 짧고 긴장감 있게 작성하라. "
+                "항구의 안개와 파도 소리 같은 감각적 묘사를 적절히 활용하라."
+            ),
+        )
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
         )

@@ -24,7 +24,7 @@ TemplateNarrative (world_description, initial_situation)
        │
        │  create_session_narrative() snapshots world & clones characters
        ▼
-SessionNarrative (title, world_description, situation)
+SessionNarrative (title, world_description, situation, user_note)
  ├── SessionCharacter (name, background_description, status)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
@@ -231,9 +231,9 @@ engine = NarrativeEngine(
     model_filename="model.Q4_K_M.gguf",
     # Pin a commit hash for reproducible deployments.
     model_revision="<commit-hash>",
-    # Optional runtime overrides (defaults: n_ctx=8192, max_tokens=2048).
-    n_ctx=8192,
-    max_tokens=2048,
+    # Optional runtime overrides (defaults: n_ctx=32768, max_tokens=4096).
+    n_ctx=32768,
+    max_tokens=4096,
 )
 ```
 

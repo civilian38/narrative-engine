@@ -10,7 +10,9 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_TOKENS,
     MAX_WORLD_SITUATION_LENGTH,
+    N_CTX,
 )
 from narrative_engine.domain.models import (
     DialogueType,
@@ -418,3 +420,95 @@ def test_orm_models_removed_legacy_prompt_methods():
     assert not hasattr(SessionCharacter, "name_id_text")
     assert not hasattr(SessionCharacterOpinion, "opinion_to_someone_prompt_text")
     assert not hasattr(SessionCharacterOpinion, "opinion_from_someone_prompt_text")
+
+
+def test_default_context_and_max_tokens_config(tmp_path, monkeypatch):
+    assert N_CTX == 32768
+    assert MAX_TOKENS == 4096
+
+    captured_llama_kwargs: dict = {}
+
+    def fake_llama(**kwargs):
+        captured_llama_kwargs.update(kwargs)
+        return None
+
+    monkeypatch.setattr(
+        "narrative_engine.services.local_model_service.Llama",
+        fake_llama,
+    )
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **_: str(tmp_path / "test-model.gguf"),
+    )
+    engine = NarrativeEngine(
+        db_path=str(tmp_path / "defaults.db"),
+        repo_id="test/model",
+    )
+    try:
+        assert captured_llama_kwargs["n_ctx"] == 32768
+        assert engine.local_model_service.max_tokens == 4096
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_user_note_included_in_story_and_character_update_shared_prefix(
+    engine,
+    language,
+):
+    story, alice, bob = _seed_two_character_session(engine)
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [
+                {"kind": "Narration", "content": "The rusted lock clicks open."},
+            ],
+            "new_world_situation": "The lighthouse door is now unlocked.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+
+    # Omitted when user_note is None or whitespace-only.
+    story_prompt_without_note = service.create_story_prompt(story.id, "Open it.")
+    char_prompt_without_note = service.create_character_update_prompt(
+        alice.id, story_result
+    )
+    assert pack.user_note_header not in story_prompt_without_note
+    assert pack.user_note_header not in char_prompt_without_note
+
+    engine.update_session_narrative(story.id, user_note="   \n\t  ")
+    assert pack.user_note_header not in service.create_story_prompt(story.id, "Open it.")
+    assert pack.user_note_header not in service.create_character_update_prompt(
+        alice.id, story_result
+    )
+
+    # Included in both prompts when set; placed in the shared prefix for character updates.
+    note_text = "Keep the atmosphere noir and emphasize unspoken tension."
+    engine.update_session_narrative(story.id, user_note=note_text)
+
+    story_prompt = service.create_story_prompt(story.id, "Open it.")
+    assert pack.user_note_header in story_prompt
+    assert note_text in story_prompt
+    assert (
+        story_prompt.index("Mist Harbor")
+        < story_prompt.index(pack.user_note_header)
+        < story_prompt.index(pack.story_characters_header)
+    )
+
+    alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    bob_prompt = service.create_character_update_prompt(bob.id, story_result)
+
+    assert pack.user_note_header in alice_prompt
+    assert note_text in alice_prompt
+
+    world_pos = alice_prompt.index("Mist Harbor")
+    note_pos = alice_prompt.index(pack.user_note_header)
+    history_pos = alice_prompt.index(pack.character_update_history_header)
+    target_pos = alice_prompt.index(pack.character_update_target_header)
+    assert world_pos < note_pos < history_pos < target_pos
+
+    # Shared prefix including user_note must be identical across characters for KV-cache reuse.
+    assert alice_prompt[:target_pos] == bob_prompt[: bob_prompt.index(pack.character_update_target_header)]

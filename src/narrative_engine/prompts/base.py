@@ -18,6 +18,7 @@ class PromptPack:
     world_header_template: str
     world_description_label: str
     world_situation_label: str
+    user_note_header: str
 
     # Character formatting
     character_header_template: str

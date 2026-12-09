@@ -28,12 +28,20 @@ def test_template_character_crud_and_parent_relationship(engine):
 def test_session_narrative_snapshot_and_crud(engine):
     template = engine.create_template_narrative("Quest", "World", "Start")
     engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
-    story = engine.create_session_narrative(template.id, title="My quest")
+    story = engine.create_session_narrative(
+        template.id,
+        title="My quest",
+        user_note="Keep dialogue concise and noir.",
+    )
     assert story.title == "My quest"
+    assert story.user_note == "Keep dialogue concise and noir."
     assert [c.name for c in story.session_characters] == ["Mira"]
     assert engine.get_session_narrative(story.id).template_narrative_id == template.id
     assert [s.id for s in engine.list_session_narratives("quest")] == [story.id]
     assert engine.update_session_narrative(story.id, situation="At the gate").situation == "At the gate"
+    long_note = "n" * 2500
+    assert engine.update_session_narrative(story.id, user_note=long_note).user_note == long_note
+    assert engine.update_session_narrative(story.id, user_note=None).user_note is None
     engine.delete_template_narrative(template.id)
     assert engine.get_session_narrative(story.id).template_narrative_id is None
     engine.delete_session_narrative(story.id)

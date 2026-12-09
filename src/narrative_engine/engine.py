@@ -443,6 +443,7 @@ class NarrativeEngine:
         self,
         template_narrative_id: int,
         title: str | None = None,
+        user_note: str | None = None,
     ) -> SessionNarrativeRetrieve:
         """Create a playable session narrative snapshot from a narrative template.
 
@@ -454,6 +455,8 @@ class NarrativeEngine:
             template_narrative_id: ID of the source narrative template.
             title: Optional title for the session (1 to 100 characters).
                 Defaults to the template's ``name`` when ``None``.
+            user_note: Optional user-authored notes or instructions injected
+                into story generation and character update prompts.
 
         Returns:
             The newly created session narrative, including its cloned session
@@ -467,6 +470,7 @@ class NarrativeEngine:
         return self.session_narrative_service.create(
             template_narrative_id=template_narrative_id,
             title=title,
+            user_note=user_note,
         )
 
     def get_session_narrative(
@@ -513,9 +517,11 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the session narrative to update.
             **kwargs: Fields to modify. Accepted keys are ``title`` (``str``,
-                1 to 100 characters), ``world_description`` (``str``), and
-                ``situation`` (``str``). None of these fields may be ``None``;
-                unknown keys are rejected.
+                1 to 100 characters), ``world_description`` (``str``),
+                ``situation`` (``str``), and ``user_note`` (``str | None``).
+                ``title``, ``world_description``, and ``situation`` may not be
+                ``None``; ``user_note`` may be set to ``None`` to clear it.
+                Unknown keys are rejected.
 
         Returns:
             The updated session narrative.
