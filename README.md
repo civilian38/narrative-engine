@@ -28,7 +28,7 @@ SessionNarrative (title, world_description, situation, user_note)
  ├── SessionCharacter (name, background_description, status)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
- └── SessionTurn (turn_index, user_input)
+ └── SessionTurn (turn_index, user_input, event_summary)
       └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id)
 ```
 
@@ -37,11 +37,12 @@ SessionNarrative (title, world_description, situation, user_note)
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or `InvalidOperationError` will be raised.
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
-- **Text Length Constraints**: State and relationship fields enforce consistent character limits across SQLite `CHECK` constraints, Pydantic CRUD schemas, and LLM structured-output validation:
+- **Text Length Constraints**: State, summary, and relationship fields enforce consistent character limits across SQLite `CHECK` constraints, Pydantic CRUD schemas, and LLM structured-output validation:
   - World `situation` / `initial_situation`: up to **1,000** characters (summarizes the active world state for the next turn).
-  - Character `status` / `initial_status`: up to **500** characters (directs the character's next-turn mood, speech tone, and behavioral pattern/intentions).
+  - Character `status` / `initial_status`: up to **500** characters (directs the character's next-turn mood, speech tone, and behavioral pattern/intentions as the result of their accumulated memories).
+  - Character `memory`: **1–500** characters (the character's subjective interpretation, emotional reaction, and internal shift from a turn).
+  - Turn `event_summary`: up to **400** characters (`1–400` in LLM story output; dry, objective factual log of a turn used to compress older turns beyond the 2 most recent verbatim turns).
   - Character `opinion`: **1–300** characters.
-  - Character `memory`: **1–300** characters.
 
 ## How Story Generation Works
 
@@ -60,7 +61,7 @@ Prompt assembly is decoupled from the ORM models into `narrative_engine.prompts`
 
 - **Built-in languages**: `"en"` (default) and `"ko"`. Regional tags sharing a supported primary language subtag (such as `"en-US"` or `"ko-KR"`) are resolved automatically.
 - **Fail-fast validation**: Unsupported language codes or invalid `prompt_pack` values raise `ConfigurationError` immediately before resolving or downloading a GGUF model.
-- **Batch-friendly character update ordering**: Character-update prompts place turn-wide shared context (instructions, world state, story history, current turn, and output rules) before character-specific data (profile, status, opinions, memories, and allowed IDs) to maximize shared-prefix KV-cache reuse.
+- **Batch-friendly character update ordering & tiered story history**: Both story and character-update prompts keep the 2 most recent persisted turns verbatim and compress older turns into dry objective `event_summary` lines. Story creation relies on each character's current `status` and `opinions` (omitting raw character memories), while character-update prompts place turn-wide shared context (instructions, world state, tiered story history, current turn, and output rules) before character-specific data (background, memories that shaped their current state, status, opinions, and allowed IDs) to maximize shared-prefix KV-cache reuse.
 - **Custom languages or styles**: Pass a custom `PromptPack` (for example, derived from `EN_PROMPT_PACK` or `KO_PROMPT_PACK` with `dataclasses.replace`) via `prompt_pack=...` to override the built-in templates:
 
 ```python

@@ -30,8 +30,9 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
     assert allowed_ids == [alice.id, bob.id]
     assert "A mountain town" in prompt
     assert "Alice" in prompt and "Bob" in prompt
-    assert "Turn 0: Alice noticed warm lantern light from the inn." in prompt
-    assert "Turn 0: Bob checked that the storm shutters were latched." in prompt
+    # Story creation omits raw character memories and relies on character status/opinions.
+    assert "Alice noticed warm lantern light from the inn." not in prompt
+    assert "Bob checked that the storm shutters were latched." not in prompt
     assert "The inn is open." in prompt
     assert "Find shelter" not in prompt
     assert "Let's go inside." in prompt
@@ -54,6 +55,7 @@ def test_push_story_and_character_updates_persists_complete_turn(engine):
                     "content": "We can enter.",
                 },
             ],
+            "event_summary": "The gate opened and Alice stated they could enter.",
             "new_world_situation": "The gate is open.",
             "involved_character_ids": [alice.id],
         },
@@ -82,6 +84,7 @@ def test_push_story_and_character_updates_persists_complete_turn(engine):
     )
 
     assert turn.turn_index == 0
+    assert turn.event_summary == "The gate opened and Alice stated they could enter."
     assert [dialogue.content for dialogue in turn.session_dialogues] == [
         "The gate opens.",
         "We can enter.",
@@ -103,6 +106,7 @@ def test_push_story_and_character_updates_rolls_back_on_invalid_opinion_target(e
     story_result = StoryCreationResponse.model_validate(
         {
             "contents": [{"kind": "Narration", "content": "A door opens."}],
+            "event_summary": "A door opened.",
             "new_world_situation": "The door is open.",
             "involved_character_ids": [alice.id],
         },

@@ -12,6 +12,7 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
 from narrative_engine.domain.database import Database
@@ -118,8 +119,34 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
             opinion="o" * (MAX_OPINION_LENGTH + 1),
         )
 
-    # SessionCharacterMemory.memory (1 to 300)
-    turn = engine.create_session_turn(story.id, "Look around", [])
+    # SessionTurn.event_summary (0 to 400)
+    turn = engine.create_session_turn(
+        story.id,
+        "Look around",
+        [],
+        event_summary="e" * MAX_TURN_EVENT_SUMMARY_LENGTH,
+    )
+    assert len(turn.event_summary) == MAX_TURN_EVENT_SUMMARY_LENGTH
+
+    with pytest.raises(ValidationError):
+        engine.create_session_turn(
+            story.id,
+            "Too long summary",
+            [],
+            event_summary="e" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
+        )
+    with pytest.raises(ValidationError):
+        engine.update_session_turn(
+            turn.id,
+            event_summary="e" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
+        )
+    with pytest.raises(ValidationError):
+        engine.update_session_turn(
+            turn.id,
+            event_summary=None,
+        )
+
+    # SessionCharacterMemory.memory (1 to 500)
     memory = engine.create_session_character_memory(
         mira.id,
         turn.id,
@@ -140,21 +167,59 @@ def test_llm_io_schema_length_validators_and_english_descriptions():
         schema_text = str(schema_cls.model_json_schema())
         assert re.search(r"[\uAC00-\uD7A3]", schema_text) is None
 
-    # StoryCreationResponse.new_world_situation boundary
+    # Verify JSON field ordering enforces streaming first (story) and memory-first causality (character update).
+    assert list(StoryCreationResponse.model_fields) == [
+        "contents",
+        "event_summary",
+        "new_world_situation",
+        "involved_character_ids",
+    ]
+    assert list(CharacterUpdateResponse.model_fields) == [
+        "new_memory",
+        "opinion_alter",
+        "new_status",
+    ]
+
+    # StoryCreationResponse.event_summary and new_world_situation boundaries
     valid_story = StoryCreationResponse.model_validate(
         {
             "contents": [{"kind": "Narration", "content": "A bell tolls."}],
+            "event_summary": "e" * MAX_TURN_EVENT_SUMMARY_LENGTH,
             "new_world_situation": "w" * MAX_WORLD_SITUATION_LENGTH,
             "involved_character_ids": [1],
         },
         context={"allowed_ids": {1}},
     )
+    assert len(valid_story.event_summary) == MAX_TURN_EVENT_SUMMARY_LENGTH
     assert len(valid_story.new_world_situation) == MAX_WORLD_SITUATION_LENGTH
+
+    with pytest.raises(ValidationError, match="event_summary"):
+        StoryCreationResponse.model_validate(
+            {
+                "contents": [{"kind": "Narration", "content": "A bell tolls."}],
+                "event_summary": "",
+                "new_world_situation": "ok",
+                "involved_character_ids": [1],
+            },
+            context={"allowed_ids": {1}},
+        )
+
+    with pytest.raises(ValidationError, match="event_summary"):
+        StoryCreationResponse.model_validate(
+            {
+                "contents": [{"kind": "Narration", "content": "A bell tolls."}],
+                "event_summary": "e" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
+                "new_world_situation": "ok",
+                "involved_character_ids": [1],
+            },
+            context={"allowed_ids": {1}},
+        )
 
     with pytest.raises(ValidationError, match="new_world_situation"):
         StoryCreationResponse.model_validate(
             {
                 "contents": [{"kind": "Narration", "content": "A bell tolls."}],
+                "event_summary": "A bell tolled.",
                 "new_world_situation": "w" * (MAX_WORLD_SITUATION_LENGTH + 1),
                 "involved_character_ids": [1],
             },
@@ -285,6 +350,17 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
     with pytest.raises(IntegrityError):
         with engine.database.session() as session:
             session.add(
+                SessionTurn(
+                    turn_index=99,
+                    user_input="Bad turn",
+                    event_summary="x" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
+                    session_narrative_id=story.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
                 SessionCharacterMemory(
                     memory="x" * (MAX_MEMORY_LENGTH + 1),
                     session_character_id=alice.id,
@@ -375,13 +451,18 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                     to_character_id=bob.id,
                 )
             )
-            turn = SessionTurn(
-                turn_index=0,
-                user_input="Begin",
-                session_narrative_id=story_id,
-            )
-            session.add(turn)
-            session.flush()
+            turn_id = session.execute(
+                text(
+                    "INSERT INTO session_turn "
+                    "(turn_index, user_input, session_narrative_id) "
+                    "VALUES (:turn_index, :user_input, :session_narrative_id)"
+                ),
+                {
+                    "turn_index": 0,
+                    "user_input": "Begin",
+                    "session_narrative_id": story_id,
+                },
+            ).lastrowid
 
             session.add(
                 SessionDialogue(
@@ -389,14 +470,14 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                     position=0,
                     kind=DialogueType.Dialogue,
                     speaker_id=alice.id,
-                    session_turn_id=turn.id,
+                    session_turn_id=turn_id,
                 )
             )
             session.add(
                 SessionCharacterMemory(
                     memory="Met Bob at the pier.",
                     session_character_id=alice.id,
-                    session_turn_id=turn.id,
+                    session_turn_id=turn_id,
                 )
             )
 
@@ -424,6 +505,18 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             migrated_story = session.query(SessionNarrative).one()
             assert migrated_story.user_note is None
             migrated_story.user_note = "Keep the tone tense and atmospheric."
+
+            # Confirm event_summary column was added with empty-string default and 400-char limit.
+            migrated_turn = session.query(SessionTurn).one()
+            assert migrated_turn.event_summary == ""
+            migrated_turn.event_summary = "e" * MAX_TURN_EVENT_SUMMARY_LENGTH
+
+            # Confirm 500-char memory is now accepted.
+            migrated_memory = session.query(SessionCharacterMemory).one()
+            migrated_memory.memory = "m" * MAX_MEMORY_LENGTH
+            session.flush()
+            # Shorten memory back within legacy 300-char limit before testing downgrade.
+            migrated_memory.memory = "Met Bob at the pier."
 
         # 5. Confirm downgrade back to previous revision succeeds cleanly.
         with database.engine.connect().execution_options(

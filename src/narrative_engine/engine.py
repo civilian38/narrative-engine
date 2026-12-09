@@ -819,7 +819,7 @@ class NarrativeEngine:
         Args:
             session_character_id: Positive ID of the session character.
             session_turn_id: Positive ID of the story turn being remembered.
-            memory: Non-empty text (1 to 300 characters) describing the turn
+            memory: Non-empty text (1 to 500 characters) describing the turn
                 from the character's perspective.
 
         Returns:
@@ -913,7 +913,7 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the character memory to update.
             **kwargs: Fields to modify. The only accepted key is ``memory``
-                (``str``, 1 to 300 characters, cannot be ``None``); unknown
+                (``str``, 1 to 500 characters, cannot be ``None``); unknown
                 keys are rejected.
 
         Returns:
@@ -952,6 +952,7 @@ class NarrativeEngine:
             session_narrative_id: int,
             user_input: str,
             session_dialogues: list[SessionDialogue],
+            event_summary: str = "",
     ) -> SessionTurnRetrieve:
         """Append a new story turn to a session narrative.
 
@@ -964,6 +965,8 @@ class NarrativeEngine:
             user_input: Event description or direction supplied for this turn.
             session_dialogues: List of :class:`SessionDialogue` ORM instances
                 to persist under the new turn.
+            event_summary: Optional dry, factual summary of events in this turn
+                (up to 400 characters; defaults to ``""``).
 
         Returns:
             The newly created story turn, including its attached dialogues.
@@ -980,6 +983,7 @@ class NarrativeEngine:
             session_narrative_id=session_narrative_id,
             user_input=user_input,
             session_dialogues=session_dialogues,
+            event_summary=event_summary,
         )
 
     def get_session_turn(
@@ -1031,8 +1035,10 @@ class NarrativeEngine:
 
         Args:
             resource_id: Primary key of the session turn to update.
-            **kwargs: Fields to modify. The only accepted key is ``user_input``
-                (``str``, cannot be ``None``); unknown keys are rejected.
+            **kwargs: Fields to modify. Accepted keys are ``user_input``
+                (``str``, cannot be ``None``) and ``event_summary`` (``str``,
+                at most 400 characters, cannot be ``None``); unknown keys are
+                rejected.
 
         Returns:
             The updated story turn.

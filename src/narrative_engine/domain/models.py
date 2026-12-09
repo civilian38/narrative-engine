@@ -15,6 +15,7 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
 
@@ -380,6 +381,10 @@ class SessionTurn(Base):
             "turn_index >= 0",
             name="ck_session_turn_index",
         ),
+        CheckConstraint(
+            f"length(event_summary) <= {MAX_TURN_EVENT_SUMMARY_LENGTH}",
+            name="ck_session_turn_event_summary_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -394,6 +399,13 @@ class SessionTurn(Base):
     user_input: Mapped[str] = mapped_column(
         Text,
         nullable=False
+    )
+
+    event_summary: Mapped[str] = mapped_column(
+        String(MAX_TURN_EVENT_SUMMARY_LENGTH),
+        nullable=False,
+        default="",
+        server_default="",
     )
 
     session_narrative_id: Mapped[int] = mapped_column(

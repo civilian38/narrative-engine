@@ -90,8 +90,18 @@ def test_turn_dialogue_crud_order_and_cascades(engine):
     template = engine.create_template_narrative("Quest", "World", "Start")
     story = engine.create_session_narrative(template.id)
     character = engine.create_session_character(story.id, "Mira", "Scout", "Well")
-    turn = engine.create_session_turn(story.id, "Enter the castle", [])
+    turn = engine.create_session_turn(
+        story.id,
+        "Enter the castle",
+        [],
+        event_summary="The castle gate opened and Mira invited entry.",
+    )
     assert turn.turn_index == 0
+    assert turn.event_summary == "The castle gate opened and Mira invited entry."
+    assert engine.update_session_turn(
+        turn.id,
+        event_summary="Mira opened the castle gate.",
+    ).event_summary == "Mira opened the castle gate."
     narration = engine.create_session_dialogue(turn.id, "The gate opens.", 0, DialogueType.Narration)
     speech = engine.create_session_dialogue(turn.id, "Come in.", 1, DialogueType.Dialogue, character.id)
     assert [d.id for d in engine.get_session_turn(turn.id).session_dialogues] == [narration.id, speech.id]
@@ -100,6 +110,7 @@ def test_turn_dialogue_crud_order_and_cascades(engine):
     assert engine.update_session_dialogue(speech.id, content="Welcome.").content == "Welcome."
     turn2 = engine.create_session_turn(story.id, "Continue", [])
     assert turn2.turn_index == 1
+    assert turn2.event_summary == ""
     assert [t.id for t in engine.list_session_turns(session_narrative_id=story.id)] == [turn.id, turn2.id]
     engine.delete_session_turn(turn.id)
     assert engine.list_session_dialogues_for_turn(turn.id) == []

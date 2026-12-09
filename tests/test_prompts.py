@@ -11,8 +11,10 @@ from narrative_engine.config import (
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
     MAX_TOKENS,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
     N_CTX,
+    RECENT_FULL_TURNS_COUNT,
 )
 from narrative_engine.domain.models import (
     DialogueType,
@@ -202,12 +204,11 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
             [
                 "===World [Mist Harbor]===",
                 "===Characters' Current States===",
-                "Memories So Far:",
-                "Turn 0: Alice found wet footprints near the lighthouse steps.",
-                "Turn 0: Bob spotted an unmarked ship slipping past the breakwater.",
                 "===Previous Story===",
                 "===User Input===",
                 "speech tone",
+                "event_summary",
+                str(MAX_TURN_EVENT_SUMMARY_LENGTH),
                 str(MAX_WORLD_SITUATION_LENGTH),
                 "Allowed IDs:",
             ],
@@ -217,12 +218,11 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
             [
                 "===세계관 [Mist Harbor] 정보===",
                 "===등장인물 현재 상태===",
-                "현재까지의 기억:",
-                "Turn 0: Alice found wet footprints near the lighthouse steps.",
-                "Turn 0: Bob spotted an unmarked ship slipping past the breakwater.",
                 "===이전 이야기===",
                 "===사용자 입력===",
                 "말투",
+                "event_summary",
+                str(MAX_TURN_EVENT_SUMMARY_LENGTH),
                 str(MAX_WORLD_SITUATION_LENGTH),
                 "사용할 수 있는 ID 목록:",
             ],
@@ -246,10 +246,11 @@ def test_story_prompt_localized_with_guidance_and_limits(
     assert allowed_ids == [alice.id, bob.id]
     for snippet in expected_snippets:
         assert snippet in prompt
-    assert (
-        prompt.index("Alice found wet footprints near the lighthouse steps.")
-        < prompt.index(service.prompt_pack.story_history_header)
-    )
+    # Story creation relies on character status/opinions and must omit raw character memories.
+    assert service.prompt_pack.memories_header not in prompt
+    assert "Alice found wet footprints near the lighthouse steps." not in prompt
+    assert "Bob spotted an unmarked ship slipping past the breakwater." not in prompt
+    assert "The fog thickened around the pier." in prompt
     if language == "en":
         assert re.search(r"[\uAC00-\uD7A3]", prompt) is None
 
@@ -287,6 +288,7 @@ def test_character_update_prompt_orders_shared_context_before_character_data(
                     "content": "Someone was here recently.",
                 },
             ],
+            "event_summary": "The rusted lighthouse lock opened and Alice remarked that someone had been there recently.",
             "new_world_situation": "The lighthouse door is now unlocked.",
             "involved_character_ids": [alice.id, bob.id],
         },
@@ -335,11 +337,112 @@ def test_character_update_prompt_orders_shared_context_before_character_data(
     assert "Too reckless" not in alice_prompt
     assert "unmarked ship" not in alice_prompt
     assert alice_prompt.index(pack.memories_header) > target_pos
+    assert (
+        alice_prompt.index(pack.character_background_label, target_pos)
+        < alice_prompt.index(pack.memories_header, target_pos)
+        < alice_prompt.index(pack.character_status_label, target_pos)
+        < alice_prompt.index(pack.opinions_to_others_header, target_pos)
+    )
     assert bob_prompt.index(pack.memories_header) > bob_prompt.index(
         pack.character_update_target_header
     )
     assert "unmarked ship" in bob_prompt
     assert "wet footprints" not in bob_prompt
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_prompts_compress_older_turns_to_event_summary_and_keep_recent_two_full(
+    engine,
+    language,
+):
+    assert RECENT_FULL_TURNS_COUNT == 2
+
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    for i in range(4):
+        turn = engine.create_session_turn(
+            story.id,
+            f"User action {i}",
+            [],
+            event_summary=f"Objective event summary for turn {i}.",
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Verbatim line from turn {i}.",
+            0,
+            DialogueType.Narration,
+        )
+
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+
+    story_prompt = service.create_story_prompt(story.id, "Next move")
+    assert pack.earlier_events_summary_header in story_prompt
+    assert pack.recent_turns_header in story_prompt
+    # Turns 0 and 1 are older than recent 2 -> objective summaries only
+    assert "Turn 0: Objective event summary for turn 0." in story_prompt
+    assert "Turn 1: Objective event summary for turn 1." in story_prompt
+    assert "Verbatim line from turn 0." not in story_prompt
+    assert "Verbatim line from turn 1." not in story_prompt
+    # Turns 2 and 3 are the most recent 2 -> verbatim dialogue kept
+    assert "Verbatim line from turn 2." in story_prompt
+    assert "Verbatim line from turn 3." in story_prompt
+    assert "Objective event summary for turn 2." not in story_prompt
+    assert "Objective event summary for turn 3." not in story_prompt
+    assert (
+        story_prompt.index(pack.earlier_events_summary_header)
+        < story_prompt.index(pack.recent_turns_header)
+    )
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Current turn 4 narration."}],
+            "event_summary": "Objective event summary for turn 4.",
+            "new_world_situation": "Updated situation.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+    alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    bob_prompt = service.create_character_update_prompt(bob.id, story_result)
+
+    assert "Turn 0: Objective event summary for turn 0." in alice_prompt
+    assert "Turn 1: Objective event summary for turn 1." in alice_prompt
+    assert "Verbatim line from turn 0." not in alice_prompt
+    assert "Verbatim line from turn 1." not in alice_prompt
+    assert "Verbatim line from turn 2." in alice_prompt
+    assert "Verbatim line from turn 3." in alice_prompt
+    assert "Current turn 4 narration." in alice_prompt
+
+    target_pos = alice_prompt.index(pack.character_update_target_header)
+    assert alice_prompt[:target_pos] == bob_prompt[: bob_prompt.index(pack.character_update_target_header)]
+
+
+def test_older_turn_without_event_summary_falls_back_to_full_turn(engine):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    # Turn 0 has empty event_summary (legacy row); turns 1 and 2 are recent.
+    t0 = engine.create_session_turn(story.id, "Old action", [], event_summary="")
+    engine.create_session_dialogue(t0.id, "Legacy turn 0 verbatim text.", 0, DialogueType.Narration)
+    t1 = engine.create_session_turn(story.id, "Action 1", [], event_summary="Summary 1.")
+    engine.create_session_dialogue(t1.id, "Turn 1 verbatim text.", 0, DialogueType.Narration)
+    t2 = engine.create_session_turn(story.id, "Action 2", [], event_summary="Summary 2.")
+    engine.create_session_dialogue(t2.id, "Turn 2 verbatim text.", 0, DialogueType.Narration)
+
+    prompt = LLMService(engine.database, language="en").create_story_prompt(story.id, "Next")
+    assert "Legacy turn 0 verbatim text." in prompt
+    assert "Turn 1 verbatim text." in prompt
+    assert "Turn 2 verbatim text." in prompt
 
 
 def test_character_update_prompt_raises_when_required_opinion_missing(engine):
@@ -355,6 +458,7 @@ def test_character_update_prompt_raises_when_required_opinion_missing(engine):
     story_result = StoryCreationResponse.model_validate(
         {
             "contents": [{"kind": "Narration", "content": "Rain begins."}],
+            "event_summary": "Rain began falling.",
             "new_world_situation": "It is raining.",
             "involved_character_ids": [alice.id],
         },
@@ -390,6 +494,7 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
                                         "content": "Invalid speaker",
                                     }
                                 ],
+                                "event_summary": "Invalid speaker spoke.",
                                 "new_world_situation": "Updated",
                                 "involved_character_ids": [alice.id],
                             }
@@ -400,6 +505,7 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
                                 "contents": [
                                     {"kind": "Narration", "content": "문이 열렸다."}
                                 ],
+                                "event_summary": "등대 문이 열렸다.",
                                 "new_world_situation": "등대 문이 열렸다.",
                                 "involved_character_ids": [alice.id],
                             }
@@ -494,6 +600,7 @@ def test_user_note_included_in_story_and_character_update_shared_prefix(
             "contents": [
                 {"kind": "Narration", "content": "The rusted lock clicks open."},
             ],
+            "event_summary": "The rusted lock on the lighthouse door opened.",
             "new_world_situation": "The lighthouse door is now unlocked.",
             "involved_character_ids": [alice.id, bob.id],
         },

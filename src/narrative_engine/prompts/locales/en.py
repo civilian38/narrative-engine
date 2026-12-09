@@ -17,63 +17,79 @@ EN_PROMPT_PACK = PromptPack(
     opinions_from_others_header="===Other Characters' Opinions Toward This Character===",
     opinion_to_someone_template="Opinion of {name_id}: {opinion}",
     opinion_from_someone_template="Opinion from {name_id}: {opinion}",
-    memories_header="===Memories So Far===",
+    memories_header="===Memories That Shaped Current State===",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
     turn_header_template="==Turn {turn_index}==",
+    turn_summary_entry_template="Turn {turn_index}: {event_summary}",
+    earlier_events_summary_header="==Earlier Events Summary==",
+    recent_turns_header="==Recent Story==",
     narration_entry_template="[{content}]",
     dialogue_entry_template="[{name_id}] {content}",
     no_previous_story="(No previous story)",
     # Story creation prompt
     story_intro=(
         "Continue the story based on the world setting, current world situation, "
-        "character profiles, character memories, and previous events below.\n"
-        "Treat each element's current state as key guidance for this turn: "
-        "the world's Current Situation summarizes the active circumstances after the previous turn, "
-        "each character's Current Status strongly directs how that character behaves in this turn "
-        "(including their current mood, speech tone, and upcoming behavioral pattern or intentions), "
-        "and each character's Memories So Far capture how they subjectively remember past turns.\n"
+        "each character's current state, and previous events below.\n"
+        "The world's Current Situation summarizes the active circumstances after the previous turn.\n"
+        "Each character's Current Status and Opinions Toward Other Characters already represent "
+        "the present inner state and behavioral direction shaped by their accumulated experiences. "
+        "Follow each character's current status closely to drive their mood, speech tone, and "
+        "actions in this turn.\n"
         "If a User Note is provided, follow its instructions and guidelines."
     ),
     story_characters_header="===Characters' Current States===",
     story_history_header="===Previous Story===",
     story_user_input_header="===User Input===",
     story_output_instructions_template=(
-        "Write the output as a JSON object with:\n"
+        "Write the output as a JSON object with these fields in order:\n"
         "- `contents`: an ordered array of story items.\n"
         '  - Dialogue format: {{"kind": "Dialogue", "speaker_name": name, "speaker_id": ID, "content": text}}\n'
         '  - Narration format: {{"kind": "Narration", "content": text}}\n'
         "  - Use the exact speaker name and ID from the allowed ID list for Dialogue. "
         "Write non-dialogue prose and speech from anyone not in the allowed ID list as Narration.\n"
+        "- `event_summary`: a non-empty string (at most {max_turn_event_summary_length} characters) "
+        "concisely recording only the objective events of this turn in a dry, factual tone. "
+        "Omit literary prose, emotional commentary, and speculation about inner thoughts; state only "
+        "who did what, where, and what concrete facts were revealed.\n"
         "- `new_world_situation`: a string (at most {max_world_situation_length} characters) summarizing "
         "the updated state of the world after this turn to be referenced when generating the next story turn.\n"
         "- `involved_character_ids`: an array of unique allowed IDs for characters involved in this turn.\n"
-        "Write all story content and `new_world_situation` in English."
+        "Write all story content, `event_summary`, and `new_world_situation` in English."
     ),
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
-        "Based on the world setting and story progression below, update the designated character's "
-        "state from their own perspective and record how they remember the latest turn.\n"
+        "Based on the world setting and story progression below, process the latest turn strictly "
+        "from the designated character's own perspective.\n"
+        "This character's Memories That Shaped Current State are not mere background notes—they are "
+        "the accumulated subjective experiences that formed who they are right now. Interpret the "
+        "latest turn through those existing memories and their personality to form a new memory, "
+        "then derive any changed opinions and their updated status as a consequence.\n"
         "If a User Note is provided, follow its instructions and guidelines when updating the character."
     ),
     character_update_history_header="===Story So Far===",
     character_update_current_turn_header="===Update the character's state based on this turn===",
     character_update_rules_and_output_instructions_template=(
         "Perspective rule: Use only information this character could directly observe or know. "
-        "Other characters' private statuses and opinions about this character are intentionally omitted—"
-        "do not guess or add hidden information.\n"
-        "Write the output as a JSON object with:\n"
-        "- `new_status`: a string (at most {max_character_status_length} characters) describing this "
-        "character's state after this turn to be referenced when generating the next story turn. "
-        "This field strongly directs how the character will act next, so clearly specify their current "
-        "mood, speech tone, and upcoming behavioral pattern or intentions.\n"
-        "- `new_memory`: a non-empty string (at most {max_memory_length} characters) recording how this "
-        "character subjectively remembers the events of this turn.\n"
-        "- `opinion_alter`: an object containing `alter_data`, an array of only the opinions that changed. "
+        "Even if earlier event summaries or scenes mention events this character did not witness, "
+        "treat them as unknown to this character. Other characters' private statuses and opinions "
+        "about this character are intentionally omitted—do not guess or add hidden information.\n"
+        "Write the output as a JSON object with these fields in order:\n"
+        "- `new_memory`: a non-empty string (at most {max_memory_length} characters) recording how "
+        "this character subjectively experienced and interpreted this turn. Do not merely repeat dry "
+        "objective facts; focus on their emotional reaction, personal interpretation, suspicions, "
+        "realizations, and internal shift in light of their prior memories.\n"
+        "- `opinion_alter`: an object containing `alter_data`, an array of only the opinions that "
+        "changed as a result of this turn and new memory. "
         'Each item must have the format {{"target_character_name": name, "target_character_id": ID, '
         '"new_opinion": opinion}} where `new_opinion` is a non-empty string of at most '
         "{max_opinion_length} characters. Use an empty array if no opinions changed.\n"
-        "Write `new_status`, `new_memory`, and `new_opinion` in English."
+        "- `new_status`: a string (at most {max_character_status_length} characters) describing this "
+        "character's state after this turn as the direct consequence of their accumulated memories, "
+        "`new_memory`, and updated opinions. Story generation relies solely on this status and "
+        "opinions to portray the character, so clearly and strongly direct their current mood, "
+        "speech tone, active focus or key clues on their mind, and upcoming behavioral pattern or intentions.\n"
+        "Write `new_memory`, `new_opinion`, and `new_status` in English."
     ),
     character_update_target_header="===Target Character to Update===",
     # Shared labels & retry feedback

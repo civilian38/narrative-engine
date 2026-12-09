@@ -33,6 +33,9 @@ class PromptPack:
 
     # Story turn / dialogue formatting
     turn_header_template: str
+    turn_summary_entry_template: str
+    earlier_events_summary_header: str
+    recent_turns_header: str
     narration_entry_template: str
     dialogue_entry_template: str
     no_previous_story: str

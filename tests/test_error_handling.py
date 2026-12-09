@@ -123,6 +123,7 @@ def test_local_model_character_update_retries_validation_failure(monkeypatch):
             StoryCreationResponse.model_validate(
                 {
                     "contents": [{"kind": "Narration", "content": "The gate opened."}],
+                    "event_summary": "The gate opened.",
                     "new_world_situation": "The gate is open.",
                     "involved_character_ids": [],
                 },
@@ -154,6 +155,7 @@ def test_local_model_discards_partial_character_updates_when_later_update_fails(
             if kwargs.get("stream"):
                 response = (
                     '{"contents":[{"kind":"Narration","content":"The gate opens."}],'
+                    '"event_summary":"The gate opened.",'
                     f'"new_world_situation":"The gate is open.","involved_character_ids":[{alice.id},{bob.id}]'
                     '}'
                 )

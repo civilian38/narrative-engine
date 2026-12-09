@@ -4,7 +4,9 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
+    RECENT_FULL_TURNS_COUNT,
 )
 from narrative_engine.domain.models import (
     DialogueType,
@@ -107,7 +109,6 @@ class PromptBuilder:
         result = [
             pack.character_header_template.format(name_id=name_id),
             f"{pack.character_background_label}: {character.background_description}",
-            f"{pack.character_status_label}: {character.status}",
         ]
 
         if enable_history and max_memory_length != 0:
@@ -118,6 +119,8 @@ class PromptBuilder:
             if memories:
                 result.append(pack.memories_header)
                 result.extend(self.format_memory(memory) for memory in memories)
+
+        result.append(f"{pack.character_status_label}: {character.status}")
 
         if opinion_to_ids is not None:
             to_ids_set = set(opinion_to_ids)
@@ -192,6 +195,66 @@ class PromptBuilder:
 
         return "\n".join(result)
 
+    def format_turn_summary(self, turn: SessionTurn) -> str:
+        """Render a single older turn as a dry objective event summary.
+
+        Falls back to the full turn dialogue if ``event_summary`` is empty
+        (for example, turns persisted prior to event summaries).
+        """
+        summary = (turn.event_summary or "").strip()
+        if not summary:
+            return self.format_turn(turn, include_user_input=False)
+        return self.prompt_pack.turn_summary_entry_template.format(
+            turn_index=turn.turn_index,
+            event_summary=summary,
+        )
+
+    def format_story_history(
+        self,
+        turns: list[SessionTurn],
+        *,
+        recent_full_turns: int = RECENT_FULL_TURNS_COUNT,
+    ) -> str:
+        """Render persisted story turns with older summaries and recent full text.
+
+        The most recent ``recent_full_turns`` turns are rendered verbatim, while
+        earlier turns are rendered as dry objective ``event_summary`` entries.
+        """
+        if not turns:
+            return ""
+
+        if recent_full_turns <= 0:
+            older_turns = turns
+            recent_turns: list[SessionTurn] = []
+        elif len(turns) <= recent_full_turns:
+            older_turns = []
+            recent_turns = turns
+        else:
+            older_turns = turns[:-recent_full_turns]
+            recent_turns = turns[-recent_full_turns:]
+
+        pack = self.prompt_pack
+        if not older_turns:
+            return "\n\n".join(
+                self.format_turn(turn, include_user_input=False)
+                for turn in recent_turns
+            )
+
+        parts: list[str] = []
+        older_entries = [self.format_turn_summary(turn) for turn in older_turns]
+        parts.append(
+            f"{pack.earlier_events_summary_header}\n" + "\n".join(older_entries)
+        )
+
+        if recent_turns:
+            recent_entries = "\n\n".join(
+                self.format_turn(turn, include_user_input=False)
+                for turn in recent_turns
+            )
+            parts.append(f"{pack.recent_turns_header}\n{recent_entries}")
+
+        return "\n\n".join(parts)
+
     def build_story_prompt(
         self,
         session_narrative: SessionNarrative,
@@ -210,19 +273,17 @@ class PromptBuilder:
                     for character_id in character_ids
                     if character_id != character.id
                 ],
-                enable_history=True,
+                enable_history=False,
             )
             for character in session_narrative.session_characters
         )
-        history_text = "\n\n".join(
-            self.format_turn(turn, include_user_input=False)
-            for turn in session_narrative.session_turns
-        )
+        history_text = self.format_story_history(session_narrative.session_turns)
         allowed_id_pair = "|".join(
             self.format_character_name_id_pairs(session_narrative)
         )
 
         output_instructions = pack.story_output_instructions_template.format(
+            max_turn_event_summary_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
             max_world_situation_length=MAX_WORLD_SITUATION_LENGTH,
         )
 
@@ -267,10 +328,10 @@ class PromptBuilder:
         ]
 
         turns = story.session_turns
-        history_parts = [
-            self.format_turn(turn, include_user_input=False)
-            for turn in turns
-        ]
+        history_parts: list[str] = []
+        prior_history = self.format_story_history(turns)
+        if prior_history:
+            history_parts.append(prior_history)
         next_turn_index = max(
             (turn.turn_index for turn in turns),
             default=-1,

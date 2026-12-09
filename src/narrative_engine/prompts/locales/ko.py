@@ -17,61 +17,74 @@ KO_PROMPT_PACK = PromptPack(
     opinions_from_others_header="===이 인물에 대한 다른 인물들의 의견===",
     opinion_to_someone_template="{name_id}에 대한 의견: {opinion}",
     opinion_from_someone_template="{name_id}의 의견: {opinion}",
-    memories_header="===현재까지의 기억===",
+    memories_header="===현재 상태를 형성한 기억===",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
     turn_header_template="==Turn {turn_index}==",
+    turn_summary_entry_template="Turn {turn_index}: {event_summary}",
+    earlier_events_summary_header="==과거 사건 요약==",
+    recent_turns_header="==최근 이야기==",
     narration_entry_template="[{content}]",
     dialogue_entry_template="[{name_id}] {content}",
     no_previous_story="(이전 이야기 없음)",
     # Story creation prompt
     story_intro=(
-        "아래 세계관의 현재 상태와 등장인물 정보, 각 인물의 기억, 이전 이야기를 바탕으로 이야기를 이어서 생성하라.\n"
-        "세계관의 '현재 상황'은 이전 턴 이후 다음 이야기를 만들 때 참고해야 할 세계의 상태이며, "
-        "각 등장인물의 '현재 상태'는 해당 인물의 현재 기분, 말투, 다음 행동 양식 등 "
-        "이번 턴에서 인물이 어떻게 행동할지를 강하게 디렉팅하는 지침으로 반영하고, "
-        "각 등장인물의 '현재까지의 기억'은 해당 인물이 이전 턴들을 자신의 관점에서 어떻게 기억하고 있는지 반영하라.\n"
+        "아래 세계관의 현재 상태와 등장인물들의 현재 상태, 이전 이야기를 바탕으로 이야기를 이어서 생성하라.\n"
+        "세계관의 '현재 상황'은 이전 턴 이후 다음 이야기를 만들 때 참고해야 할 세계의 상태이다.\n"
+        "각 등장인물의 '현재 상태'와 '다른 인물들에 대한 의견'은 그 인물이 지금까지의 경험과 기억을 거쳐 "
+        "독립적으로 도달한 현재 내면과 행동 지침이다. 이번 턴에서 각 인물의 기분, 말투, 행동 양식을 "
+        "이 현재 상태에 충실하게 반영하여 이야기를 전개하라.\n"
         "유저 노트가 제공된 경우, 해당 지침과 방향을 함께 반영하라."
     ),
     story_characters_header="===등장인물 현재 상태===",
     story_history_header="===이전 이야기===",
     story_user_input_header="===사용자 입력===",
     story_output_instructions_template=(
-        "출력은 JSON 객체로 작성하며 다음 필드를 포함하라:\n"
+        "출력은 JSON 객체로 작성하며 다음 필드를 순서대로 포함하라:\n"
         "- `contents`: 순서대로 배열된 이야기 항목 목록.\n"
         '  - 대사 형식: {{"kind": "Dialogue", "speaker_name": 이름, "speaker_id": ID, "content": 내용}}\n'
         '  - 서술 형식: {{"kind": "Narration", "content": 내용}}\n'
         "  - Dialogue는 허용된 ID 목록에 있는 발화자의 이름과 ID를 정확히 사용하고, "
         "인물의 발화가 아닌 서술이나 허용된 ID 목록에 없는 인물의 대사는 Narration으로 작성하라.\n"
+        "- `event_summary`: 공백 포함 1자 이상 {max_turn_event_summary_length}자 이내의 문자열로, "
+        "이번 턴에 실제로 벌어진 사건만 객관적이고 건조한 톤으로 간결하게 기록하라. "
+        "문학적 수사, 감정 묘사, 인물의 내면 추측은 배제하고 누가 어디서 무엇을 했고 "
+        "어떤 사실이 드러났는지만 사실 중심으로 서술하라.\n"
         "- `new_world_situation`: 공백 포함 {max_world_situation_length}자 이내의 문자열로, "
         "다음 이야기를 만들 때 참고해야 할 이번 턴 이후 세계관의 상태를 정리하라.\n"
         "- `involved_character_ids`: 이번 이야기에 연관된 인물들의 중복 없는 허용 ID 배열.\n"
-        "모든 서술, 대사, `new_world_situation`은 한국어로 작성하라."
+        "모든 서술, 대사, `event_summary`, `new_world_situation`은 한국어로 작성하라."
     ),
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
-        "아래 세계관과 이야기의 흐름을 고려하여, 지정된 인물의 관점에서 현재 상태를 갱신하고 "
-        "이번 사건을 이 인물이 어떻게 기억할지를 기록하라.\n"
+        "아래 세계관과 이야기의 흐름을 바탕으로, 지정된 인물의 고유한 관점에서 이번 사건을 소화하라.\n"
+        "이 인물의 '현재 상태를 형성한 기억'은 단순한 참고 자료가 아니라, 지금의 인물을 만들어 온 "
+        "주관적 경험의 축적이다. 기존의 기억과 성격에 비추어 이번 사건을 어떻게 받아들였는지 새 기억을 "
+        "형성하고, 그 결과로 타인에 대한 의견과 현재 상태를 갱신하라.\n"
         "유저 노트가 제공된 경우, 해당 지침과 방향을 함께 반영하라."
     ),
     character_update_history_header="===지금까지의 이야기===",
     character_update_current_turn_header="===이 시점을 기준으로 캐릭터의 상태를 변경하라===",
     character_update_rules_and_output_instructions_template=(
         "관점 제한: 이 인물이 직접 보고 듣거나 알 수 있는 정보만 사용하라. "
-        "다른 인물들의 현재 상태나 이 인물에 대한 그들의 의견은 입력에 포함되어 있지 않으며 "
-        "추측하여 상태에 추가하지 말라.\n"
-        "출력은 JSON 객체로 작성하며 다음 필드를 포함하라:\n"
-        "- `new_status`: 공백 포함 {max_character_status_length}자 이내의 문자열로, "
-        "다음 이야기를 만들 때 참고해야 할 이번 턴 이후 이 인물의 상태를 작성하라. "
-        "특히 현재 캐릭터의 기분, 말투, 다음 행동 양식과 의도 등 다음 턴에서 이 인물이 "
-        "어떻게 행동할지를 강하게 디렉팅할 수 있도록 구체적으로 서술하라.\n"
+        "과거 사건 요약이나 다른 장면에 이 인물이 현장에 없었거나 알 수 없는 내용이 포함되어 있더라도 "
+        "이를 알지 못하며, 다른 인물들의 현재 상태나 이 인물에 대한 그들의 의견도 추측하여 상태에 추가하지 말라.\n"
+        "출력은 JSON 객체로 작성하며 다음 필드를 순서대로 포함하라:\n"
         "- `new_memory`: 공백 포함 1자 이상 {max_memory_length}자 이내의 문자열로, "
-        "이번 사건을 이 인물이 자신의 관점에서 어떻게 기억할지 기록하라.\n"
-        "- `opinion_alter`: `alter_data` 배열을 포함하는 객체. 배열에는 바뀐 의견만 "
+        "이번 사건을 이 인물이 자신의 관점에서 어떻게 받아들였는지 기록하라. "
+        "객관적 사건을 건조하게 반복하지 말고, 기존 기억과 성격에 비추어 이 사건이 갖는 개인적 의미, "
+        "감정적 반응, 의심, 깨달음이나 내면의 변화를 중심으로 서술하라.\n"
+        "- `opinion_alter`: `alter_data` 배열을 포함하는 객체. 방금 형성된 기억과 이번 사건으로 인해 "
+        "바뀐 의견만 "
         '{{"target_character_name": 이름, "target_character_id": ID, "new_opinion": 의견}} '
         "형식으로 넣고, `new_opinion`은 공백 포함 1자 이상 {max_opinion_length}자 이내로 작성하라. "
         "바뀐 의견이 없으면 빈 배열을 사용하라.\n"
-        "`new_status`, `new_memory`, `new_opinion`은 한국어로 작성하라."
+        "- `new_status`: 공백 포함 {max_character_status_length}자 이내의 문자열로, "
+        "지금까지 축적된 기억과 방금 형성된 `new_memory`, 그리고 변화한 관계의 귀결로서 "
+        "이번 턴 이후 이 인물의 상태를 작성하라. 다음 이야기 생성은 이 상태와 의견만을 보고 인물을 연출하므로, "
+        "현재 기분, 말투, 당장 의식하고 있는 핵심 단서나 동기, 다음 행동 양식과 의도를 "
+        "구체적이고 강하게 디렉팅할 수 있도록 서술하라.\n"
+        "`new_memory`, `new_opinion`, `new_status`는 한국어로 작성하라."
     ),
     character_update_target_header="===상태를 갱신할 등장인물===",
     # Shared labels & retry feedback

@@ -294,7 +294,7 @@ def main(
     ) as engine:
         engine.initialize()
 
-        #uncomment to see prompt
+        # uncomment to see prompt
         # attach_prompt_printer(engine)
 
         template = engine.create_template_narrative(
@@ -350,43 +350,164 @@ def main(
             opinion="항구의 사정을 잘 알지만 위험을 무릅쓰는 성격이라고 본다.",
         )
 
-        # Add a short prior turn so the generated turn has story context.
-        prior_turn = engine.create_session_turn(
-            session_narrative_id=story.id,
-            user_input="등대 안에서 누군가의 흔적을 발견한다.",
-            session_dialogues=[
-                SessionDialogue(
-                    content="이 열쇠가 등대 문에 맞을지도 몰라.",
-                    position=0,
-                    kind=DialogueType.Dialogue,
-                    speaker_id=mira.id,
+        # Seed 4 prior turns so turns 0-1 are compressed into dry event_summary
+        # entries while turns 2-3 remain verbatim (RECENT_FULL_TURNS_COUNT = 2).
+        prior_turns_data = [
+            {
+                "user_input": "항구 선착장에서 정체불명의 배를 발견하고 도윤과 합류한다.",
+                "event_summary": (
+                    "북쪽 선착장에 깃발 없는 배가 정박했고, 미라와 도윤이 합류해 "
+                    "불빛이 꺼진 등대 쪽을 함께 조사하기로 했다."
                 ),
-                SessionDialogue(
-                    content="도윤은 등대 입구의 젖은 발자국을 살폈다.",
-                    position=1,
-                    kind=DialogueType.Narration,
+                "dialogues": [
+                    SessionDialogue(
+                        content="짙은 안개 너머 북쪽 선착장에 깃발 없는 검은 배가 소리 없이 닻을 내렸다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="미라 씨, 혼자 움직이긴 위험합니다. 등대 쪽부터 같이 확인하죠.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                    SessionDialogue(
+                        content="마침 잘 왔어. 등대 불빛이 꺼진 시점이랑 저 배가 들어온 시점이 겹쳐.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "사흘째 꺼진 등대 때문에 불안했는데, 왕실 경비대원인 도윤이 먼저 합류를 제안해 "
+                    "큰 안도감을 느꼈다. 혼자 감당하기 버거운 밀수 사건을 믿음직한 동료와 함께 풀 수 있을 거라 믿었다."
                 ),
-            ],
-        )
+                "doyoon_memory": (
+                    "미라가 북쪽 선착장의 밀수선을 눈치챈 것을 확인했다. 그녀가 혼자 돌아다니며 거래를 "
+                    "방해하지 못하도록 동행을 자청해 가까이에서 감시하기로 마음먹었다."
+                ),
+            },
+            {
+                "user_input": "등대 주변을 수색하다가 낡은 황동 열쇠를 주워 챙긴다.",
+                "event_summary": (
+                    "미라가 등대 계단 아래에서 항로 문양이 새겨진 황동 열쇠를 발견해 챙겼고, "
+                    "도윤이 그 문양을 확인했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="미라는 등대 돌계단 틈새에서 바닷물에 녹슨 황동 열쇠를 집어 들었다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="이 문양... 옛 북부 항로 지도에만 쓰이던 표식이야.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="쉽게 볼 수 없는 물건이군요. 잃어버리지 않게 잘 챙겨 두시죠.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "옛 항로 문양이 새겨진 황동 열쇠를 손에 쥐자 등대 아래 숨겨진 진실에 가까워진 기분이 들었다. "
+                    "도윤이 열쇠 문양을 유심히 살필 때도 그저 수사에 진심인 경비대원이라고만 여겼다."
+                ),
+                "doyoon_memory": (
+                    "미라가 주운 황동 열쇠가 밀수 조직이 찾던 지하 수로 봉인 열쇠임을 단번에 알아봤다. "
+                    "당장 빼앗으면 의심을 살 테니, 등대 안쪽으로 유인한 뒤 회수할 기회를 노려야겠다고 계산했다."
+                ),
+            },
+            {
+                "user_input": "등대 입구에서 젖은 발자국을 발견하고 문을 열 방법을 의논한다.",
+                "event_summary": (
+                    "미라가 등대 문에 맞을 황동 열쇠를 꺼내 보였고, 도윤은 입구의 젖은 발자국을 살핀 뒤 "
+                    "밀물이 차기 전에 아래쪽 통로를 확인하자고 제안했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="이 열쇠가 등대 문에 맞을지도 몰라.",
+                        position=0,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="도윤은 등대 입구의 젖은 발자국을 살폈다.",
+                        position=1,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="방금 누군가 안으로 들어간 흔적입니다. 밀물이 차기 전에 아래 통로부터 내려가죠.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "등대 앞에서 황동 열쇠 이야기를 꺼냈을 때 도윤이 젖은 발자국을 꼼꼼히 살피고 "
+                    "밀물 시간까지 챙겨주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 확신했다."
+                ),
+                "doyoon_memory": (
+                    "미라가 순순히 황동 열쇠를 꺼내 보여준 덕에 위치를 정확히 파악했다. "
+                    "젖은 발자국을 살피는 척하며 지하 수로의 선원들에게 보낼 신호 시점을 계산했다."
+                ),
+            },
+            {
+                "user_input": "등대 지하 계단으로 내려가자 수로 너머에서 낯선 속삭임이 들려온다.",
+                "event_summary": (
+                    "미라와 도윤이 등대 지하 계단으로 내려갔고, 지하 수로 너머에서 낯선 사람들의 목소리가 들렸다. "
+                    "도윤은 미라에게 자기 뒤에 있으라고 말했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="등대 문을 열고 습한 지하 계단을 내려가자, 어두운 수로 너머에서 낮은 목소리와 노 젓는 소리가 울렸다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="도윤, 저기 아래에 이미 누군가 와 있어.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="목소리 낮추고 내 뒤에 서세요. 곧 정체가 드러날 겁니다.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "어두운 지하 수로에서 낯선 목소리가 들려 등골이 서늘했지만, 도윤이 앞장서서 나를 "
+                    "보호하려 한다고 느껴 두려움을 억누른 채 품 안의 열쇠를 더 단단히 쥐었다."
+                ),
+                "doyoon_memory": (
+                    "수로 너머 선원들이 약속한 시간에 맞춰 도착했음을 확인했다. 미라는 여전히 나를 "
+                    "지켜주는 동료로 믿고 있으니, 이제 막다른 길에서 가면을 벗고 열쇠만 회수하면 거래가 끝난다고 생각했다."
+                ),
+            },
+        ]
 
-        # Seed subjective per-character memories for the prior turn so both
-        # story-generation and character-update prompts exercise memory injection.
-        engine.create_session_character_memory(
-            session_character_id=mira.id,
-            session_turn_id=prior_turn.id,
-            memory=(
-                "등대 앞에서 황동 열쇠 이야기를 꺼냈을 때 도윤이 젖은 발자국을 꼼꼼히 "
-                "살펴주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 느꼈다."
-            ),
-        )
-        engine.create_session_character_memory(
-            session_character_id=doyoon.id,
-            session_turn_id=prior_turn.id,
-            memory=(
-                "미라가 등대 문에 맞을 황동 열쇠를 가지고 있음을 확인했다. "
-                "젖은 발자국을 살피는 척하며 지하 수로의 선원들에게 보낼 신호 시점을 계산했다."
-            ),
-        )
+        for turn_data in prior_turns_data:
+            prior_turn = engine.create_session_turn(
+                session_narrative_id=story.id,
+                user_input=turn_data["user_input"],
+                session_dialogues=turn_data["dialogues"],
+                event_summary=turn_data["event_summary"],
+            )
+            engine.create_session_character_memory(
+                session_character_id=mira.id,
+                session_turn_id=prior_turn.id,
+                memory=turn_data["mira_memory"],
+            )
+            engine.create_session_character_memory(
+                session_character_id=doyoon.id,
+                session_turn_id=prior_turn.id,
+                memory=turn_data["doyoon_memory"],
+            )
 
         user_input = (
             "미라는 도윤이 밀수 조직과 한패이며 자신을 넘기려 했다는 사실을 방금 들었다. "

@@ -14,6 +14,7 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
 from narrative_engine.domain.schemas.session_turn import SessionTurnRetrieve
@@ -74,12 +75,30 @@ class StoryCreationResponse(BaseModel):
     contents: list[StoryContentItem] = Field(
         description="Ordered narration and dialogue items (use Narration for non-allowed speakers)."
     )
+    event_summary: str = Field(
+        description=(
+            "Dry, objective factual summary of events that occurred in this turn "
+            f"(1-{MAX_TURN_EVENT_SUMMARY_LENGTH} chars)."
+        )
+    )
     new_world_situation: str = Field(
         description=f"World state after this turn for the next turn (max {MAX_WORLD_SITUATION_LENGTH} chars)."
     )
     involved_character_ids: list[AllowedId] = Field(
         description="Unique allowed IDs of characters involved in this turn."
     )
+
+    @field_validator("event_summary")
+    @classmethod
+    def validate_event_summary_length(cls, v: str) -> str:
+        if len(v) == 0:
+            raise ValueError("event_summary must not be empty.")
+        if len(v) > MAX_TURN_EVENT_SUMMARY_LENGTH:
+            raise ValueError(
+                f"event_summary must be at most {MAX_TURN_EVENT_SUMMARY_LENGTH} characters; "
+                f"received {len(v)}."
+            )
+        return v
 
     @field_validator("new_world_situation")
     @classmethod
@@ -133,28 +152,21 @@ class OpinionAlterList(BaseModel):
 class CharacterUpdateResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    new_status: str = Field(
+    new_memory: str = Field(
         description=(
-            f"Post-turn state directing next-turn mood, tone, and behavior "
-            f"(max {MAX_CHARACTER_STATUS_LENGTH} chars)."
+            "Character's subjective memory, emotional reaction, and personal interpretation "
+            f"of this turn (1-{MAX_MEMORY_LENGTH} chars)."
         )
     )
-    new_memory: str = Field(
-        description=f"Character's subjective memory of this turn (1-{MAX_MEMORY_LENGTH} chars)."
-    )
     opinion_alter: OpinionAlterList = Field(
-        description="Only opinions that changed this turn; empty list if unchanged."
+        description="Only opinions that changed this turn based on this character's memory; empty list if unchanged."
     )
-
-    @field_validator("new_status")
-    @classmethod
-    def validate_status_length(cls, v: str) -> str:
-        if len(v) > MAX_CHARACTER_STATUS_LENGTH:
-            raise ValueError(
-                f"new_status must be at most {MAX_CHARACTER_STATUS_LENGTH} characters; "
-                f"received {len(v)}."
-            )
-        return v
+    new_status: str = Field(
+        description=(
+            "Post-turn state resulting from accumulated memories, directing next-turn mood, tone, "
+            f"and behavior (max {MAX_CHARACTER_STATUS_LENGTH} chars)."
+        )
+    )
 
     @field_validator("new_memory")
     @classmethod
@@ -164,6 +176,16 @@ class CharacterUpdateResponse(BaseModel):
         if len(v) > MAX_MEMORY_LENGTH:
             raise ValueError(
                 f"new_memory must be at most {MAX_MEMORY_LENGTH} characters; "
+                f"received {len(v)}."
+            )
+        return v
+
+    @field_validator("new_status")
+    @classmethod
+    def validate_status_length(cls, v: str) -> str:
+        if len(v) > MAX_CHARACTER_STATUS_LENGTH:
+            raise ValueError(
+                f"new_status must be at most {MAX_CHARACTER_STATUS_LENGTH} characters; "
                 f"received {len(v)}."
             )
         return v

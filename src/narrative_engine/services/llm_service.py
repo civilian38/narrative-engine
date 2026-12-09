@@ -67,9 +67,6 @@ class LLMService:
                 options=[
                     selectinload(SessionNarrative.session_characters).options(
                         selectinload(SessionCharacter.opinions_to_others),
-                        selectinload(
-                            SessionCharacter.session_character_memories
-                        ).selectinload(SessionCharacterMemory.session_turn),
                     ),
                     selectinload(SessionNarrative.session_turns)
                     .selectinload(SessionTurn.session_dialogues),
@@ -153,6 +150,7 @@ class LLMService:
         session_turn_data = SessionTurnCreate(
             turn_index=(next_turn_index + 1) if next_turn_index is not None else 0,
             user_input=user_input,
+            event_summary=creation_result.event_summary,
             session_narrative_id=session_narrative_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
