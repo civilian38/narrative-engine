@@ -213,19 +213,24 @@ class PromptBuilder:
         self,
         turns: list[SessionTurn],
         *,
-        recent_full_turns: int = RECENT_FULL_TURNS_COUNT,
+        recent_full_turns: int | None = RECENT_FULL_TURNS_COUNT,
     ) -> str:
-        """Render persisted story turns with older summaries and recent full text.
+        """Render persisted story turns with optional older-turn summaries.
 
-        The most recent ``recent_full_turns`` turns are rendered verbatim, while
-        earlier turns are rendered as dry objective ``event_summary`` entries.
+        When ``recent_full_turns`` is ``None``, every turn is rendered verbatim.
+        Otherwise, the most recent ``recent_full_turns`` turns are rendered
+        verbatim while earlier turns are rendered as dry objective
+        ``event_summary`` entries.
         """
         if not turns:
             return ""
 
-        if recent_full_turns <= 0:
+        if recent_full_turns is None:
+            older_turns: list[SessionTurn] = []
+            recent_turns = turns
+        elif recent_full_turns <= 0:
             older_turns = turns
-            recent_turns: list[SessionTurn] = []
+            recent_turns = []
         elif len(turns) <= recent_full_turns:
             older_turns = []
             recent_turns = turns
@@ -277,7 +282,10 @@ class PromptBuilder:
             )
             for character in session_narrative.session_characters
         )
-        history_text = self.format_story_history(session_narrative.session_turns)
+        history_text = self.format_story_history(
+            session_narrative.session_turns,
+            recent_full_turns=None,
+        )
         allowed_id_pair = "|".join(
             self.format_character_name_id_pairs(session_narrative)
         )

@@ -382,22 +382,12 @@ def test_prompts_compress_older_turns_to_event_summary_and_keep_recent_two_full(
     pack = service.prompt_pack
 
     story_prompt = service.create_story_prompt(story.id, "Next move")
-    assert pack.earlier_events_summary_header in story_prompt
-    assert pack.recent_turns_header in story_prompt
-    # Turns 0 and 1 are older than recent 2 -> objective summaries only
-    assert "Turn 0: Objective event summary for turn 0." in story_prompt
-    assert "Turn 1: Objective event summary for turn 1." in story_prompt
-    assert "Verbatim line from turn 0." not in story_prompt
-    assert "Verbatim line from turn 1." not in story_prompt
-    # Turns 2 and 3 are the most recent 2 -> verbatim dialogue kept
-    assert "Verbatim line from turn 2." in story_prompt
-    assert "Verbatim line from turn 3." in story_prompt
-    assert "Objective event summary for turn 2." not in story_prompt
-    assert "Objective event summary for turn 3." not in story_prompt
-    assert (
-        story_prompt.index(pack.earlier_events_summary_header)
-        < story_prompt.index(pack.recent_turns_header)
-    )
+    assert pack.earlier_events_summary_header not in story_prompt
+    assert pack.recent_turns_header not in story_prompt
+    # Story creation renders all persisted turns verbatim without event_summary compression.
+    for i in range(4):
+        assert f"Verbatim line from turn {i}." in story_prompt
+        assert f"Objective event summary for turn {i}." not in story_prompt
 
     story_result = StoryCreationResponse.model_validate(
         {
@@ -411,12 +401,22 @@ def test_prompts_compress_older_turns_to_event_summary_and_keep_recent_two_full(
     alice_prompt = service.create_character_update_prompt(alice.id, story_result)
     bob_prompt = service.create_character_update_prompt(bob.id, story_result)
 
+    assert pack.earlier_events_summary_header in alice_prompt
+    assert pack.recent_turns_header in alice_prompt
+    assert (
+        alice_prompt.index(pack.earlier_events_summary_header)
+        < alice_prompt.index(pack.recent_turns_header)
+    )
+    # Turns 0 and 1 are older than recent 2 -> objective summaries only
     assert "Turn 0: Objective event summary for turn 0." in alice_prompt
     assert "Turn 1: Objective event summary for turn 1." in alice_prompt
     assert "Verbatim line from turn 0." not in alice_prompt
     assert "Verbatim line from turn 1." not in alice_prompt
+    # Turns 2 and 3 are the most recent 2 -> verbatim dialogue kept
     assert "Verbatim line from turn 2." in alice_prompt
     assert "Verbatim line from turn 3." in alice_prompt
+    assert "Objective event summary for turn 2." not in alice_prompt
+    assert "Objective event summary for turn 3." not in alice_prompt
     assert "Current turn 4 narration." in alice_prompt
 
     target_pos = alice_prompt.index(pack.character_update_target_header)
@@ -439,7 +439,18 @@ def test_older_turn_without_event_summary_falls_back_to_full_turn(engine):
     t2 = engine.create_session_turn(story.id, "Action 2", [], event_summary="Summary 2.")
     engine.create_session_dialogue(t2.id, "Turn 2 verbatim text.", 0, DialogueType.Narration)
 
-    prompt = LLMService(engine.database, language="en").create_story_prompt(story.id, "Next")
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Current turn 3 narration."}],
+            "event_summary": "Summary 3.",
+            "new_world_situation": "Updated situation.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+    prompt = LLMService(engine.database, language="en").create_character_update_prompt(
+        alice.id, story_result
+    )
     assert "Legacy turn 0 verbatim text." in prompt
     assert "Turn 1 verbatim text." in prompt
     assert "Turn 2 verbatim text." in prompt

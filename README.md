@@ -41,7 +41,7 @@ SessionNarrative (title, world_description, situation, user_note)
   - World `situation` / `initial_situation`: up to **1,000** characters (summarizes the active world state for the next turn).
   - Character `status` / `initial_status`: up to **500** characters (directs the character's next-turn mood, speech tone, and behavioral pattern/intentions as the result of their accumulated memories).
   - Character `memory`: **1–500** characters (the character's subjective interpretation, emotional reaction, and internal shift from a turn).
-  - Turn `event_summary`: up to **400** characters (`1–400` in LLM story output; dry, objective factual log of a turn used to compress older turns beyond the 2 most recent verbatim turns).
+  - Turn `event_summary`: up to **400** characters (`1–400` in LLM story output; dry, objective factual log of a turn used in character-update prompts to compress older turns beyond the 2 most recent verbatim turns).
   - Character `opinion`: **1–300** characters.
 
 ## How Story Generation Works
@@ -61,7 +61,7 @@ Prompt assembly is decoupled from the ORM models into `narrative_engine.prompts`
 
 - **Built-in languages**: `"en"` (default) and `"ko"`. Regional tags sharing a supported primary language subtag (such as `"en-US"` or `"ko-KR"`) are resolved automatically.
 - **Fail-fast validation**: Unsupported language codes or invalid `prompt_pack` values raise `ConfigurationError` immediately before resolving or downloading a GGUF model.
-- **Batch-friendly character update ordering & tiered story history**: Both story and character-update prompts keep the 2 most recent persisted turns verbatim and compress older turns into dry objective `event_summary` lines. Story creation relies on each character's current `status` and `opinions` (omitting raw character memories), while character-update prompts place turn-wide shared context (instructions, world state, tiered story history, current turn, and output rules) before character-specific data (background, memories that shaped their current state, status, opinions, and allowed IDs) to maximize shared-prefix KV-cache reuse.
+- **Batch-friendly character update ordering & story history**: Story creation prompts render all persisted turns verbatim (without `event_summary` compression) and rely on each character's current `status` and `opinions` (omitting raw character memories). Character-update prompts keep the 2 most recent persisted turns verbatim and compress older turns into dry objective `event_summary` lines, placing turn-wide shared context (instructions, world state, tiered story history, current turn, and output rules) before character-specific data (background, memories that shaped their current state, status, opinions, and allowed IDs) to maximize shared-prefix KV-cache reuse.
 - **Custom languages or styles**: Pass a custom `PromptPack` (for example, derived from `EN_PROMPT_PACK` or `KO_PROMPT_PACK` with `dataclasses.replace`) via `prompt_pack=...` to override the built-in templates:
 
 ```python

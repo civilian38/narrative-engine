@@ -351,7 +351,8 @@ def main(
         )
 
         # Seed 4 prior turns so turns 0-1 are compressed into dry event_summary
-        # entries while turns 2-3 remain verbatim (RECENT_FULL_TURNS_COUNT = 2).
+        # entries in character-update prompts while turns 2-3 remain verbatim
+        # (RECENT_FULL_TURNS_COUNT = 2).
         prior_turns_data = [
             {
                 "user_input": "항구 선착장에서 정체불명의 배를 발견하고 도윤과 합류한다.",
