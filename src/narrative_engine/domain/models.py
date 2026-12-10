@@ -17,6 +17,8 @@ from narrative_engine.config import (
     MAX_OPINION_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
+    MAX_STORY_SUMMARY_BLOCK_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH
 )
 
 
@@ -117,6 +119,14 @@ class SessionNarrative(Base):
             f"length(situation) <= {MAX_WORLD_SITUATION_LENGTH}",
             name="ck_session_narrative_situation_length",
         ),
+        CheckConstraint(
+            "story_cutoff_index >= 0",
+            name="ck_session_narrative_story_cutoff_index",
+        ),
+        CheckConstraint(
+            f"pre_cutoff_story_summary IS NULL OR length(pre_cutoff_story_summary) <= {MAX_STORY_SUMMARY_BLOCK_LENGTH}",
+            name="ck_session_narrative_pre_cutoff_story_summary_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -140,6 +150,18 @@ class SessionNarrative(Base):
 
     user_note: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True
+    )
+
+    story_cutoff_index: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    pre_cutoff_story_summary: Mapped[str | None] = mapped_column(
+        String(MAX_STORY_SUMMARY_BLOCK_LENGTH),
         nullable=True
     )
 
@@ -188,6 +210,14 @@ class SessionCharacter(Base):
             f"length(status) <= {MAX_CHARACTER_STATUS_LENGTH}",
             name="ck_session_character_status_length",
         ),
+        CheckConstraint(
+            "memory_cutoff_index >= 0",
+            name="ck_session_character_memory_cutoff_index",
+        ),
+        CheckConstraint(
+            f"pre_cutoff_memory_summary IS NULL OR length(pre_cutoff_memory_summary) <= {MAX_MEMORY_SUMMARY_BLOCK_LENGTH}",
+            name="ck_session_character_pre_cutoff_memory_summary_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -207,6 +237,18 @@ class SessionCharacter(Base):
     status: Mapped[str] = mapped_column(
         String(MAX_CHARACTER_STATUS_LENGTH),
         nullable=False
+    )
+
+    memory_cutoff_index: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    pre_cutoff_memory_summary: Mapped[str | None] = mapped_column(
+        String(MAX_MEMORY_SUMMARY_BLOCK_LENGTH),
+        nullable=True
     )
 
     session_narrative_id: Mapped[int] = mapped_column(

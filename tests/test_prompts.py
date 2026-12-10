@@ -752,3 +752,245 @@ def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path,
         assert f"at most {KO_PROMPT_PACK.max_memory_length} characters" in captured_prompts[3]
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_story_cutoff_index_and_pre_cutoff_story_summary_in_prompts(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    for i in range(5):
+        turn = engine.create_session_turn(
+            story.id,
+            f"User action {i}",
+            [],
+            event_summary=f"Objective summary turn {i}.",
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Verbatim scene turn {i}.",
+            0,
+            DialogueType.Narration,
+        )
+
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Current turn 5 narration."}],
+            "event_summary": "Objective summary turn 5.",
+            "new_world_situation": "Updated situation.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+
+    # 1. cutoff_index == 0 ignores pre_cutoff_story_summary and prints all turns.
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=0,
+        pre_cutoff_story_summary="Ignored summary when cutoff is zero.",
+    )
+    zero_story_prompt = service.create_story_prompt(story.id, "Next move")
+    zero_char_prompt = service.create_character_update_prompt(alice.id, story_result)
+    assert "Ignored summary when cutoff is zero." not in zero_story_prompt
+    assert "Ignored summary when cutoff is zero." not in zero_char_prompt
+    for i in range(5):
+        assert f"Verbatim scene turn {i}." in zero_story_prompt
+    assert "Turn 0: Objective summary turn 0." in zero_char_prompt
+
+    # 2. cutoff_index > 0 hides turns < cutoff and renders pre_cutoff_story_summary before remaining turns.
+    summary_text = "Compacted summary covering turns 0 and 1."
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=2,
+        pre_cutoff_story_summary=summary_text,
+    )
+    expected_header = pack.pre_cutoff_story_summary_header_template.format(cutoff_index=2)
+
+    story_prompt = service.create_story_prompt(story.id, "Next move")
+    assert expected_header in story_prompt
+    assert summary_text in story_prompt
+    assert "Verbatim scene turn 0." not in story_prompt
+    assert "Verbatim scene turn 1." not in story_prompt
+    assert pack.turn_header_template.format(turn_index=0) not in story_prompt
+    assert pack.turn_header_template.format(turn_index=1) not in story_prompt
+    for i in (2, 3, 4):
+        assert f"Verbatim scene turn {i}." in story_prompt
+    assert (
+        story_prompt.index(expected_header)
+        < story_prompt.index(pack.turn_header_template.format(turn_index=2))
+    )
+    if language == "en":
+        assert re.search(r"[\uAC00-\uD7A3]", story_prompt) is None
+
+    alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    bob_prompt = service.create_character_update_prompt(bob.id, story_result)
+    assert expected_header in alice_prompt
+    assert summary_text in alice_prompt
+    assert "Verbatim scene turn 0." not in alice_prompt
+    assert "Verbatim scene turn 1." not in alice_prompt
+    assert "Objective summary turn 0." not in alice_prompt
+    assert "Objective summary turn 1." not in alice_prompt
+    # Remaining turns [2, 3, 4]: turn 2 is event_summary, turns 3 and 4 are recent verbatim turns.
+    assert "Turn 2: Objective summary turn 2." in alice_prompt
+    assert "Verbatim scene turn 2." not in alice_prompt
+    assert "Verbatim scene turn 3." in alice_prompt
+    assert "Verbatim scene turn 4." in alice_prompt
+    assert "Current turn 5 narration." in alice_prompt
+    assert (
+        alice_prompt.index(expected_header)
+        < alice_prompt.index(pack.earlier_events_summary_header)
+        < alice_prompt.index(pack.recent_turns_header)
+        < alice_prompt.index(pack.character_update_current_turn_header)
+    )
+    # Shared prefix remains identical across characters for KV-cache reuse.
+    target_pos = alice_prompt.index(pack.character_update_target_header)
+    assert alice_prompt[:target_pos] == bob_prompt[: bob_prompt.index(pack.character_update_target_header)]
+
+    # 3. cutoff_index past all persisted turns renders summary only and keeps current turn content.
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=5,
+        pre_cutoff_story_summary="All turns 0-4 compacted.",
+    )
+    all_cut_story_prompt = service.create_story_prompt(story.id, "Next move")
+    assert "All turns 0-4 compacted." in all_cut_story_prompt
+    assert pack.no_previous_story not in all_cut_story_prompt
+    for i in range(5):
+        assert f"Verbatim scene turn {i}." not in all_cut_story_prompt
+
+    all_cut_char_prompt = service.create_character_update_prompt(alice.id, story_result)
+    assert "All turns 0-4 compacted." in all_cut_char_prompt
+    assert "Current turn 5 narration." in all_cut_char_prompt
+
+    # 4. cutoff_index past all persisted turns with empty summary omits summary header cleanly.
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=5,
+        pre_cutoff_story_summary=None,
+    )
+    empty_cut_story_prompt = service.create_story_prompt(story.id, "Next move")
+    assert pack.pre_cutoff_story_summary_header_template.format(cutoff_index=5) not in empty_cut_story_prompt
+    assert pack.no_previous_story in empty_cut_story_prompt
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_memory_cutoff_index_and_pre_cutoff_memory_summary_in_prompts(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    for i in range(4):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Turn {i} summary.",
+        )
+        engine.create_session_dialogue(turn.id, f"Scene {i}.", 0, DialogueType.Narration)
+        engine.create_session_character_memory(alice.id, turn.id, f"Alice memory {i}.")
+        engine.create_session_character_memory(bob.id, turn.id, f"Bob memory {i}.")
+
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Current turn 4 narration."}],
+            "event_summary": "Turn 4 summary.",
+            "new_world_situation": "Updated situation.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+
+    # 1. memory_cutoff_index == 0 ignores pre_cutoff_memory_summary and prints all memories.
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=0,
+        pre_cutoff_memory_summary="Ignored memory summary when cutoff is zero.",
+    )
+    zero_alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    assert "Ignored memory summary when cutoff is zero." not in zero_alice_prompt
+    for i in range(4):
+        assert f"Turn {i}: Alice memory {i}." in zero_alice_prompt
+
+    # 2. memory_cutoff_index > 0 hides memories with turn_index < cutoff and shows summary first.
+    alice_summary = "Alice grew suspicious after early clues in turns 0 and 1."
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=2,
+        pre_cutoff_memory_summary=alice_summary,
+    )
+    expected_mem_header = pack.pre_cutoff_memory_summary_header_template.format(cutoff_index=2)
+    expected_mem_end = pack.pre_cutoff_memory_summary_end_template.format(cutoff_index=2)
+
+    # Story prompt still omits character memories and memory summaries.
+    story_prompt = service.create_story_prompt(story.id, "Continue")
+    assert pack.memories_header not in story_prompt
+    assert alice_summary not in story_prompt
+
+    alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    bob_prompt = service.create_character_update_prompt(bob.id, story_result)
+
+    assert pack.memories_header in alice_prompt
+    assert expected_mem_header in alice_prompt
+    assert expected_mem_end in alice_prompt
+    assert alice_summary in alice_prompt
+    assert "Alice memory 0." not in alice_prompt
+    assert "Alice memory 1." not in alice_prompt
+    assert "Turn 2: Alice memory 2." in alice_prompt
+    assert "Turn 3: Alice memory 3." in alice_prompt
+    assert (
+        alice_prompt.index(pack.memories_header)
+        < alice_prompt.index(expected_mem_header)
+        < alice_prompt.index(alice_summary)
+        < alice_prompt.index(expected_mem_end)
+        < alice_prompt.index("Turn 2: Alice memory 2.")
+        < alice_prompt.index(
+            f"{pack.character_status_label}: ",
+            alice_prompt.index(pack.character_update_target_header),
+        )
+    )
+    if language == "en":
+        assert re.search(r"[\uAC00-\uD7A3]", alice_prompt) is None
+
+    # Perspective isolation: Bob does not see Alice's memory summary and still has all own memories.
+    assert alice_summary not in bob_prompt
+    assert expected_mem_header not in bob_prompt
+    for i in range(4):
+        assert f"Turn {i}: Bob memory {i}." in bob_prompt
+
+    # 3. memory_cutoff_index past all memories still renders memories_header when summary is present.
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=4,
+        pre_cutoff_memory_summary="All of Alice's memories compacted.",
+    )
+    all_cut_alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    assert pack.memories_header in all_cut_alice_prompt
+    assert "All of Alice's memories compacted." in all_cut_alice_prompt
+    for i in range(4):
+        assert f"Alice memory {i}." not in all_cut_alice_prompt
+
+    # 4. memory_cutoff_index past all memories with None summary omits memories_header completely.
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=4,
+        pre_cutoff_memory_summary=None,
+    )
+    empty_cut_alice_prompt = service.create_character_update_prompt(alice.id, story_result)
+    assert pack.memories_header not in empty_cut_alice_prompt

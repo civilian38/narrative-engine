@@ -10,7 +10,7 @@ KO_PROMPT_PACK = PromptPack(
     world_situation_label="현재 상황",
     user_note_header="===유저 노트===",
     # Character formatting
-    character_header_template="===등장인물 {name_id} 정보===",
+    character_header_template="==등장인물 {name_id} 정보==",
     character_background_label="배경설정",
     character_status_label="현재 상태",
     opinions_to_others_header="===다른 인물들에 대한 의견===",
@@ -18,10 +18,13 @@ KO_PROMPT_PACK = PromptPack(
     opinion_to_someone_template="{name_id}에 대한 의견: {opinion}",
     opinion_from_someone_template="{name_id}의 의견: {opinion}",
     memories_header="===현재 상태를 형성한 기억===",
+    pre_cutoff_memory_summary_header_template="==이전 기억 요약 (Turn {cutoff_index} 이전)==",
+    pre_cutoff_memory_summary_end_template="==Turn {cutoff_index} 이후==",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
-    turn_header_template="==Turn {turn_index}==",
+    turn_header_template="=Turn {turn_index}=",
     turn_summary_entry_template="Turn {turn_index}: {event_summary}",
+    pre_cutoff_story_summary_header_template="==이전 이야기 요약 (Turn {cutoff_index} 이전)==",
     earlier_events_summary_header="==과거 사건 요약==",
     recent_turns_header="==최근 이야기==",
     narration_entry_template="[{content}]",

@@ -1,3 +1,6 @@
+import logging
+
+from pydantic import ValidationError
 import pytest
 
 from narrative_engine.domain.models import DialogueType
@@ -189,3 +192,136 @@ def test_empty_update_is_noop_and_missing_resources_raise(engine):
         engine.get_template_narrative(99999)
     with pytest.raises(ResourceNotFoundError):
         engine.delete_session_narrative(99999)
+
+
+def test_compaction_summary_crud_and_access_separation(engine):
+    template = engine.create_template_narrative("Quest", "World", "Start")
+    engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
+    story = engine.create_session_narrative(template.id)
+    rook = engine.create_session_character(story.id, "Rook", "Guide", "Well")
+
+    # Newly created records default to cutoff=0 and summary=None.
+    assert story.story_cutoff_index == 0
+    assert story.pre_cutoff_story_summary is None
+    assert rook.memory_cutoff_index == 0
+    assert rook.pre_cutoff_memory_summary is None
+
+    # List schemas omit internal compaction fields.
+    narrative_list_item = engine.list_session_narratives()[0]
+    assert not hasattr(narrative_list_item, "story_cutoff_index")
+    assert not hasattr(narrative_list_item, "pre_cutoff_story_summary")
+    character_list_item = engine.list_session_characters(session_narrative_id=story.id)[0]
+    assert not hasattr(character_list_item, "memory_cutoff_index")
+    assert not hasattr(character_list_item, "pre_cutoff_memory_summary")
+
+    # General update rejects both cutoff index and pre-cutoff summary changes.
+    with pytest.raises(ValidationError):
+        engine.update_session_narrative(story.id, story_cutoff_index=3)
+    with pytest.raises(ValidationError):
+        engine.update_session_narrative(story.id, pre_cutoff_story_summary="Blocked")
+    with pytest.raises(ValidationError):
+        engine.update_session_character(rook.id, memory_cutoff_index=2)
+    with pytest.raises(ValidationError):
+        engine.update_session_character(rook.id, pre_cutoff_memory_summary="Blocked")
+
+    # Dedicated compaction methods atomically update cutoff index and summary.
+    compacted_story = engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=4,
+        pre_cutoff_story_summary="Turns 0-3 summary.",
+    )
+    assert compacted_story.story_cutoff_index == 4
+    assert compacted_story.pre_cutoff_story_summary == "Turns 0-3 summary."
+    assert engine.get_session_narrative(story.id).story_cutoff_index == 4
+    assert engine.get_session_narrative(story.id).pre_cutoff_story_summary == "Turns 0-3 summary."
+
+    compacted_rook = engine.update_session_character_memory_compaction(
+        rook.id,
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary="Rook remembers early scouting.",
+    )
+    assert compacted_rook.memory_cutoff_index == 3
+    assert compacted_rook.pre_cutoff_memory_summary == "Rook remembers early scouting."
+    assert engine.get_session_character(rook.id).memory_cutoff_index == 3
+    assert engine.get_session_character(rook.id).pre_cutoff_memory_summary == "Rook remembers early scouting."
+
+    # Summaries can be edited or cleared through the dedicated compaction methods.
+    edited_story = engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=4,
+        pre_cutoff_story_summary="User-edited story summary.",
+    )
+    assert edited_story.story_cutoff_index == 4
+    assert edited_story.pre_cutoff_story_summary == "User-edited story summary."
+
+    cleared_story = engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=4,
+        pre_cutoff_story_summary=None,
+    )
+    assert cleared_story.story_cutoff_index == 4
+    assert cleared_story.pre_cutoff_story_summary is None
+
+    edited_rook = engine.update_session_character_memory_compaction(
+        rook.id,
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary="User-edited memory summary.",
+    )
+    assert edited_rook.memory_cutoff_index == 3
+    assert edited_rook.pre_cutoff_memory_summary == "User-edited memory summary."
+
+    cleared_rook = engine.update_session_character_memory_compaction(
+        rook.id,
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary=None,
+    )
+    assert cleared_rook.memory_cutoff_index == 3
+    assert cleared_rook.pre_cutoff_memory_summary is None
+
+    # Unrelated updates preserve compaction state.
+    engine.update_session_narrative_story_compaction(story.id, 5, "Persisted summary")
+    assert engine.update_session_narrative(story.id, title="Renamed").story_cutoff_index == 5
+    assert engine.get_session_narrative(story.id).pre_cutoff_story_summary == "Persisted summary"
+
+    engine.update_session_character_memory_compaction(rook.id, 2, "Persisted memory")
+    assert engine.update_session_character(rook.id, status="Alert").memory_cutoff_index == 2
+    assert engine.get_session_character(rook.id).pre_cutoff_memory_summary == "Persisted memory"
+
+    # Negative cutoff indices and missing resources fail cleanly.
+    with pytest.raises(ValidationError):
+        engine.update_session_narrative_story_compaction(story.id, -1, None)
+    with pytest.raises(ValidationError):
+        engine.update_session_character_memory_compaction(rook.id, -1, None)
+    with pytest.raises(ResourceNotFoundError):
+        engine.update_session_narrative_story_compaction(99999, 1, "Missing")
+    with pytest.raises(ResourceNotFoundError):
+        engine.update_session_character_memory_compaction(99999, 1, "Missing")
+
+
+def test_compaction_cutoff_index_change_logs_warning(engine, caplog):
+    template = engine.create_template_narrative("Quest", "World", "Start")
+    story = engine.create_session_narrative(template.id)
+    rook = engine.create_session_character(story.id, "Rook", "Guide", "Well")
+
+    with caplog.at_level(logging.WARNING):
+        engine.update_session_narrative_story_compaction(story.id, 3, "Story summary")
+        engine.update_session_character_memory_compaction(rook.id, 2, "Memory summary")
+
+    assert any(
+        "story_cutoff_index changed (0 -> 3)" in record.message
+        and "degrade LLM response quality" in record.message
+        for record in caplog.records
+    )
+    assert any(
+        "memory_cutoff_index changed (0 -> 2)" in record.message
+        and "degrade LLM response quality" in record.message
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        # Updating only summaries without changing cutoff indices does not emit cutoff warnings.
+        engine.update_session_narrative_story_compaction(story.id, 3, "Edited story summary")
+        engine.update_session_character_memory_compaction(rook.id, 2, "Edited memory summary")
+
+    assert caplog.records == []

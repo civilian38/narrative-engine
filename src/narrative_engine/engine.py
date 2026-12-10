@@ -521,6 +521,9 @@ class NarrativeEngine:
                 ``situation`` (``str``), and ``user_note`` (``str | None``).
                 ``title``, ``world_description``, and ``situation`` may not be
                 ``None``; ``user_note`` may be set to ``None`` to clear it.
+                ``story_cutoff_index`` and ``pre_cutoff_story_summary`` are not
+                editable through this method; use
+                :meth:`update_session_narrative_story_compaction` instead.
                 Unknown keys are rejected.
 
         Returns:
@@ -534,6 +537,52 @@ class NarrativeEngine:
         """
         return self.session_narrative_service.update(
             resource_id, **kwargs
+        )
+
+    def update_session_narrative_story_compaction(
+        self,
+        resource_id: int,
+        story_cutoff_index: int,
+        pre_cutoff_story_summary: str | None,
+    ) -> SessionNarrativeRetrieve:
+        """Atomically update a session narrative's story cutoff index and pre-cutoff summary.
+
+        Intended primarily for LLM context compaction workflows and developer
+        inspection/maintenance tools, as well as explicit manual overrides of
+        ``pre_cutoff_story_summary`` when needed.
+
+        Warning:
+            Both ``pre_cutoff_story_summary`` and ``story_cutoff_index`` affect
+            the context sent to the model, so neither is editable via
+            :meth:`update_session_narrative`. In particular, arbitrarily
+            modifying ``story_cutoff_index`` can misalign
+            ``pre_cutoff_story_summary`` with the remaining verbatim turns
+            (omitting, duplicating, or overflowing context) and degrade LLM
+            response quality. A warning log is emitted whenever
+            ``story_cutoff_index`` changes (updating only
+            ``pre_cutoff_story_summary`` with the same ``story_cutoff_index``
+            does not emit a warning log).
+
+        Args:
+            resource_id: Primary key of the session narrative to update.
+            story_cutoff_index: Non-negative turn-index cutoff boundary before
+                which turns are represented by ``pre_cutoff_story_summary``.
+            pre_cutoff_story_summary: Summary text covering pre-cutoff turns
+                (up to 1200 characters), or ``None`` to clear it.
+
+        Returns:
+            The updated session narrative.
+
+        Raises:
+            ResourceNotFoundError: If no session narrative exists with
+                ``resource_id``.
+            pydantic.ValidationError: If ``story_cutoff_index`` is negative or
+                ``pre_cutoff_story_summary`` exceeds the maximum length.
+        """
+        return self.session_narrative_service.update_story_compaction(
+            resource_id,
+            story_cutoff_index=story_cutoff_index,
+            pre_cutoff_story_summary=pre_cutoff_story_summary,
         )
 
     def delete_session_narrative(
@@ -634,8 +683,11 @@ class NarrativeEngine:
             resource_id: Primary key of the session character to update.
             **kwargs: Fields to modify. Accepted keys are ``name`` (``str``,
                 1 to 100 characters), ``background_description`` (``str``), and
-                ``status`` (``str``). None of these fields may be ``None``;
-                unknown keys are rejected.
+                ``status`` (``str``). None of these fields may be ``None``.
+                ``memory_cutoff_index`` and ``pre_cutoff_memory_summary`` are
+                not editable through this method; use
+                :meth:`update_session_character_memory_compaction` instead.
+                Unknown keys are rejected.
 
         Returns:
             The updated session character.
@@ -647,6 +699,52 @@ class NarrativeEngine:
                 provided.
         """
         return self.session_character_service.update(resource_id, **kwargs)
+
+    def update_session_character_memory_compaction(
+        self,
+        resource_id: int,
+        memory_cutoff_index: int,
+        pre_cutoff_memory_summary: str | None,
+    ) -> SessionCharacterRetrieve:
+        """Atomically update a session character's memory cutoff index and pre-cutoff summary.
+
+        Intended primarily for LLM context compaction workflows and developer
+        inspection/maintenance tools, as well as explicit manual overrides of
+        ``pre_cutoff_memory_summary`` when needed.
+
+        Warning:
+            Both ``pre_cutoff_memory_summary`` and ``memory_cutoff_index``
+            affect the context sent to the model, so neither is editable via
+            :meth:`update_session_character`. In particular, arbitrarily
+            modifying ``memory_cutoff_index`` can misalign
+            ``pre_cutoff_memory_summary`` with the remaining verbatim character
+            memories (omitting, duplicating, or overflowing context) and degrade
+            LLM response quality. A warning log is emitted whenever
+            ``memory_cutoff_index`` changes (updating only
+            ``pre_cutoff_memory_summary`` with the same ``memory_cutoff_index``
+            does not emit a warning log).
+
+        Args:
+            resource_id: Primary key of the session character to update.
+            memory_cutoff_index: Non-negative turn-index cutoff boundary before
+                which memories are represented by ``pre_cutoff_memory_summary``.
+            pre_cutoff_memory_summary: Summary text covering pre-cutoff
+                memories (up to 900 characters), or ``None`` to clear it.
+
+        Returns:
+            The updated session character.
+
+        Raises:
+            ResourceNotFoundError: If no session character exists with
+                ``resource_id``.
+            pydantic.ValidationError: If ``memory_cutoff_index`` is negative or
+                ``pre_cutoff_memory_summary`` exceeds the maximum length.
+        """
+        return self.session_character_service.update_memory_compaction(
+            resource_id,
+            memory_cutoff_index=memory_cutoff_index,
+            pre_cutoff_memory_summary=pre_cutoff_memory_summary,
+        )
 
     def delete_session_character(self, resource_id: int) -> None:
         """Delete a session character by its ID if no dialogue references it.

@@ -295,7 +295,7 @@ def main(
         engine.initialize()
 
         # uncomment to see prompt
-        # attach_prompt_printer(engine)
+        attach_prompt_printer(engine)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -350,9 +350,10 @@ def main(
             opinion="항구의 사정을 잘 알지만 위험을 무릅쓰는 성격이라고 본다.",
         )
 
-        # Seed 4 prior turns so turns 0-1 are compressed into dry event_summary
-        # entries in character-update prompts while turns 2-3 remain verbatim
-        # (RECENT_FULL_TURNS_COUNT = 2).
+        # Seed 4 prior turns (turn_index 0-3). Turn 0 is compacted behind
+        # cutoff_index = 1 via pre_cutoff_*_summary, while in character-update
+        # prompts turn 1 becomes an event_summary entry and turns 2-3 remain
+        # verbatim (RECENT_FULL_TURNS_COUNT = 2).
         prior_turns_data = [
             {
                 "user_input": "항구 선착장에서 정체불명의 배를 발견하고 도윤과 합류한다.",
@@ -509,6 +510,33 @@ def main(
                 session_turn_id=prior_turn.id,
                 memory=turn_data["doyoon_memory"],
             )
+
+        engine.update_session_narrative_story_compaction(
+            story.id,
+            story_cutoff_index=1,
+            pre_cutoff_story_summary=(
+                "짙은 안개 속 북쪽 선착장에 깃발 없는 검은 배가 정박하자, 미라는 등대 불빛이 "
+                "꺼진 시점과 배의 입항이 겹친다고 의심했다. 이때 도윤이 혼자 움직이면 위험하다며 "
+                "합류를 제안했고, 두 사람은 함께 등대 쪽을 조사하기로 했다."
+            ),
+        )
+        engine.update_session_character_memory_compaction(
+            mira.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary=(
+                "사흘째 꺼진 등대와 정체불명의 배 때문에 불안하던 차에 왕실 경비대원 도윤이 "
+                "먼저 동행을 제안해 큰 안도감을 느꼈으며, 그를 믿고 밀수 사건을 함께 해결할 "
+                "동료로 여기게 되었다."
+            ),
+        )
+        engine.update_session_character_memory_compaction(
+            doyoon.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary=(
+                "미라가 북쪽 선착장의 밀수선을 눈치챈 것을 확인하고, 그녀가 혼자 움직여 "
+                "거래를 방해하지 못하도록 동행을 자청해 가까이에서 감시하기로 마음먹었다."
+            ),
+        )
 
         user_input = (
             "미라는 도윤이 밀수 조직과 한패이며 자신을 넘기려 했다는 사실을 방금 들었다. "

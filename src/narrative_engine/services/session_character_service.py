@@ -1,3 +1,5 @@
+import logging
+
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -5,9 +7,15 @@ from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import SessionCharacter, SessionNarrative, SessionDialogue
 from narrative_engine.domain.schemas.session_character import (
     SessionCharacterCreate,
-    SessionCharacterRetrieve, SessionCharacterList, SessionCharacterUpdate,
+    SessionCharacterList,
+    SessionCharacterMemoryCompactionUpdate,
+    SessionCharacterRetrieve,
+    SessionCharacterUpdate,
 )
 from narrative_engine.exceptions import ResourceNotFoundError, InvalidOperationError
+
+
+logger = logging.getLogger(__name__)
 
 
 class SessionCharacterService:
@@ -124,6 +132,64 @@ class SessionCharacterService:
                 setattr(character, field, value)
 
             session.flush()
+
+            return SessionCharacterRetrieve.model_validate(
+                character
+            )
+
+    def update_memory_compaction(
+        self,
+        id: int,
+        memory_cutoff_index: int,
+        pre_cutoff_memory_summary: str | None,
+    ) -> SessionCharacterRetrieve:
+        """Atomically update memory cutoff index and pre-cutoff memory summary.
+
+        Warning:
+            Both ``pre_cutoff_memory_summary`` and ``memory_cutoff_index``
+            affect the context passed to the LLM and cannot be modified through
+            :meth:`update`. In particular, arbitrarily changing
+            ``memory_cutoff_index`` can misalign ``pre_cutoff_memory_summary``
+            with the verbatim character memories (causing missing, duplicated,
+            or over-budget context) and degrade LLM response quality; a warning
+            log is emitted whenever ``memory_cutoff_index`` changes.
+        """
+        data = SessionCharacterMemoryCompactionUpdate(
+            memory_cutoff_index=memory_cutoff_index,
+            pre_cutoff_memory_summary=pre_cutoff_memory_summary,
+        )
+
+        with self.database.session() as session:
+            character = session.get(
+                SessionCharacter,
+                id,
+                options=[
+                    selectinload(SessionCharacter.opinions_to_others),
+                    selectinload(SessionCharacter.opinions_from_others),
+                ],
+            )
+
+            if character is None:
+                raise ResourceNotFoundError(
+                    resource="SessionCharacter",
+                    resource_id=id,
+                )
+
+            previous_cutoff = character.memory_cutoff_index
+            character.memory_cutoff_index = data.memory_cutoff_index
+            character.pre_cutoff_memory_summary = data.pre_cutoff_memory_summary
+
+            session.flush()
+
+            if previous_cutoff != data.memory_cutoff_index:
+                logger.warning(
+                    "SessionCharacter %s memory_cutoff_index changed (%s -> %s). "
+                    "Arbitrarily modifying memory_cutoff_index may desynchronize "
+                    "pre_cutoff_memory_summary from character memories and degrade LLM response quality.",
+                    id,
+                    previous_cutoff,
+                    data.memory_cutoff_index,
+                )
 
             return SessionCharacterRetrieve.model_validate(
                 character

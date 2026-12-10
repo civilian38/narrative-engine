@@ -11,7 +11,9 @@ from sqlalchemy.exc import IntegrityError
 from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_STORY_SUMMARY_BLOCK_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
@@ -79,7 +81,7 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
             initial_status="c" * (MAX_CHARACTER_STATUS_LENGTH + 1),
         )
 
-    # SessionNarrative.situation (max 1000)
+    # SessionNarrative.situation (max 1000) and pre_cutoff_story_summary (max 1200)
     story = engine.create_session_narrative(template.id)
     assert len(story.situation) == MAX_WORLD_SITUATION_LENGTH
     with pytest.raises(ValidationError):
@@ -87,8 +89,21 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
             story.id,
             situation="s" * (MAX_WORLD_SITUATION_LENGTH + 1),
         )
+    assert len(
+        engine.update_session_narrative_story_compaction(
+            story.id,
+            story_cutoff_index=1,
+            pre_cutoff_story_summary="p" * MAX_STORY_SUMMARY_BLOCK_LENGTH,
+        ).pre_cutoff_story_summary
+    ) == MAX_STORY_SUMMARY_BLOCK_LENGTH
+    with pytest.raises(ValidationError):
+        engine.update_session_narrative_story_compaction(
+            story.id,
+            story_cutoff_index=1,
+            pre_cutoff_story_summary="p" * (MAX_STORY_SUMMARY_BLOCK_LENGTH + 1),
+        )
 
-    # SessionCharacter.status (max 500)
+    # SessionCharacter.status (max 500) and pre_cutoff_memory_summary (max 900)
     mira = engine.list_session_characters(session_narrative_id=story.id)[0]
     assert len(mira.status) == MAX_CHARACTER_STATUS_LENGTH
     with pytest.raises(ValidationError):
@@ -102,6 +117,19 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
         engine.update_session_character(
             mira.id,
             status="c" * (MAX_CHARACTER_STATUS_LENGTH + 1),
+        )
+    assert len(
+        engine.update_session_character_memory_compaction(
+            mira.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary="m" * MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
+        ).pre_cutoff_memory_summary
+    ) == MAX_MEMORY_SUMMARY_BLOCK_LENGTH
+    with pytest.raises(ValidationError):
+        engine.update_session_character_memory_compaction(
+            mira.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary="m" * (MAX_MEMORY_SUMMARY_BLOCK_LENGTH + 1),
         )
 
     doyoon = engine.create_session_character(story.id, "Doyoon", "Guard", "Watchful")
@@ -407,10 +435,56 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
     with pytest.raises(IntegrityError):
         with engine.database.session() as session:
             session.add(
+                SessionNarrative(
+                    title="BadStoryCutoff",
+                    world_description="Desc",
+                    situation="Ok",
+                    story_cutoff_index=-1,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrative(
+                    title="BadStorySummary",
+                    world_description="Desc",
+                    situation="Ok",
+                    pre_cutoff_story_summary="x" * (MAX_STORY_SUMMARY_BLOCK_LENGTH + 1),
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
                 SessionCharacter(
                     name="BadSessionChar",
                     background_description="Desc",
                     status="x" * (MAX_CHARACTER_STATUS_LENGTH + 1),
+                    session_narrative_id=story.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacter(
+                    name="BadMemoryCutoff",
+                    background_description="Desc",
+                    status="Ok",
+                    memory_cutoff_index=-1,
+                    session_narrative_id=story.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacter(
+                    name="BadMemorySummary",
+                    background_description="Desc",
+                    status="Ok",
+                    pre_cutoff_memory_summary="x" * (MAX_MEMORY_SUMMARY_BLOCK_LENGTH + 1),
                     session_narrative_id=story.id,
                 )
             )
@@ -496,27 +570,39 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                 },
             ).lastrowid
 
-            alice = SessionCharacter(
-                name="Alice",
-                background_description="Scout",
-                status="Calm",
-                session_narrative_id=story_id,
-            )
-            bob = SessionCharacter(
-                name="Bob",
-                background_description="Guard",
-                status="Watchful",
-                session_narrative_id=story_id,
-            )
-            session.add_all([alice, bob])
-            session.flush()
+            alice_id = session.execute(
+                text(
+                    "INSERT INTO session_character "
+                    "(name, background_description, status, session_narrative_id) "
+                    "VALUES (:name, :background_description, :status, :session_narrative_id)"
+                ),
+                {
+                    "name": "Alice",
+                    "background_description": "Scout",
+                    "status": "Calm",
+                    "session_narrative_id": story_id,
+                },
+            ).lastrowid
+            bob_id = session.execute(
+                text(
+                    "INSERT INTO session_character "
+                    "(name, background_description, status, session_narrative_id) "
+                    "VALUES (:name, :background_description, :status, :session_narrative_id)"
+                ),
+                {
+                    "name": "Bob",
+                    "background_description": "Guard",
+                    "status": "Watchful",
+                    "session_narrative_id": story_id,
+                },
+            ).lastrowid
 
             session.add(
                 SessionCharacterOpinion(
                     opinion="Trustworthy",
                     session_narrative_id=story_id,
-                    from_character_id=alice.id,
-                    to_character_id=bob.id,
+                    from_character_id=alice_id,
+                    to_character_id=bob_id,
                 )
             )
             turn_id = session.execute(
@@ -537,14 +623,14 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                     content="Hello",
                     position=0,
                     kind=DialogueType.Dialogue,
-                    speaker_id=alice.id,
+                    speaker_id=alice_id,
                     session_turn_id=turn_id,
                 )
             )
             session.add(
                 SessionCharacterMemory(
                     memory="Met Bob at the pier.",
-                    session_character_id=alice.id,
+                    session_character_id=alice_id,
                     session_turn_id=turn_id,
                 )
             )
@@ -569,10 +655,24 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             opinion = session.query(SessionCharacterOpinion).one()
             opinion.opinion = "a" * MAX_OPINION_LENGTH
 
-            # Confirm user_note column was added with NULL default and accepts Text.
+            # Confirm user_note and story compaction columns were added with proper defaults.
             migrated_story = session.query(SessionNarrative).one()
             assert migrated_story.user_note is None
             migrated_story.user_note = "Keep the tone tense and atmospheric."
+            assert migrated_story.story_cutoff_index == 0
+            assert migrated_story.pre_cutoff_story_summary is None
+            migrated_story.story_cutoff_index = 1
+            migrated_story.pre_cutoff_story_summary = "s" * MAX_STORY_SUMMARY_BLOCK_LENGTH
+
+            # Confirm memory compaction columns were added with proper defaults.
+            migrated_characters = session.query(SessionCharacter).all()
+            for migrated_character in migrated_characters:
+                assert migrated_character.memory_cutoff_index == 0
+                assert migrated_character.pre_cutoff_memory_summary is None
+            migrated_characters[0].memory_cutoff_index = 1
+            migrated_characters[0].pre_cutoff_memory_summary = (
+                "m" * MAX_MEMORY_SUMMARY_BLOCK_LENGTH
+            )
 
             # Confirm event_summary column was added with empty-string default and 400-char limit.
             migrated_turn = session.query(SessionTurn).one()

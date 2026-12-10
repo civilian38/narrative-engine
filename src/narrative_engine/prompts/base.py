@@ -37,11 +37,14 @@ class PromptPack:
     opinion_to_someone_template: str
     opinion_from_someone_template: str
     memories_header: str
+    pre_cutoff_memory_summary_header_template: str
+    pre_cutoff_memory_summary_end_template: str
     memory_entry_template: str
 
     # Story turn / dialogue formatting
     turn_header_template: str
     turn_summary_entry_template: str
+    pre_cutoff_story_summary_header_template: str
     earlier_events_summary_header: str
     recent_turns_header: str
     narration_entry_template: str

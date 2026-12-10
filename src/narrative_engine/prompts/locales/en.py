@@ -10,7 +10,7 @@ EN_PROMPT_PACK = PromptPack(
     world_situation_label="Current Situation",
     user_note_header="===User Note===",
     # Character formatting
-    character_header_template="===Character {name_id}===",
+    character_header_template="==Character {name_id}==",
     character_background_label="Background",
     character_status_label="Current Status",
     opinions_to_others_header="===Opinions Toward Other Characters===",
@@ -18,10 +18,13 @@ EN_PROMPT_PACK = PromptPack(
     opinion_to_someone_template="Opinion of {name_id}: {opinion}",
     opinion_from_someone_template="Opinion from {name_id}: {opinion}",
     memories_header="===Memories That Shaped Current State===",
+    pre_cutoff_memory_summary_header_template="==Earlier Memories Summary (Before Turn {cutoff_index})==",
+    pre_cutoff_memory_summary_end_template="==After Turn {cutoff_index}==",
     memory_entry_template="Turn {turn_index}: {memory}",
     # Story turn / dialogue formatting
-    turn_header_template="==Turn {turn_index}==",
+    turn_header_template="=Turn {turn_index}=",
     turn_summary_entry_template="Turn {turn_index}: {event_summary}",
+    pre_cutoff_story_summary_header_template="==Earlier Story Summary (Before Turn {cutoff_index})==",
     earlier_events_summary_header="==Earlier Events Summary==",
     recent_turns_header="==Recent Story==",
     narration_entry_template="[{content}]",

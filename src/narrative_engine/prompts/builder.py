@@ -105,12 +105,35 @@ class PromptBuilder:
         ]
 
         if enable_history and max_memory_length != 0:
-            memories = character.session_character_memories
+            cutoff_index = character.memory_cutoff_index
+            pre_cutoff_summary = ""
+            if cutoff_index > 0:
+                memories = [
+                    memory
+                    for memory in character.session_character_memories
+                    if memory.session_turn.turn_index >= cutoff_index
+                ]
+                pre_cutoff_summary = (character.pre_cutoff_memory_summary or "").strip()
+            else:
+                memories = character.session_character_memories
+
             if max_memory_length > 0:
                 memories = memories[-max_memory_length:]
 
-            if memories:
+            if pre_cutoff_summary or memories:
                 result.append(pack.memories_header)
+                if pre_cutoff_summary:
+                    result.append(
+                        pack.pre_cutoff_memory_summary_header_template.format(
+                            cutoff_index=cutoff_index
+                        )
+                    )
+                    result.append(pre_cutoff_summary)
+                    result.append(
+                        pack.pre_cutoff_memory_summary_end_template.format(
+                            cutoff_index=cutoff_index
+                        )
+                    )
                 result.extend(self.format_memory(memory) for memory in memories)
 
         result.append(f"{pack.character_status_label}: {character.status}")
@@ -207,38 +230,65 @@ class PromptBuilder:
         turns: list[SessionTurn],
         *,
         recent_full_turns: int | None = RECENT_FULL_TURNS_COUNT,
+        cutoff_index: int = 0,
+        pre_cutoff_summary: str | None = None,
     ) -> str:
-        """Render persisted story turns with optional older-turn summaries.
+        """Render persisted story turns with optional pre-cutoff and older-turn summaries.
 
-        When ``recent_full_turns`` is ``None``, every turn is rendered verbatim.
-        Otherwise, the most recent ``recent_full_turns`` turns are rendered
-        verbatim while earlier turns are rendered as dry objective
-        ``event_summary`` entries.
+        When ``cutoff_index > 0``, turns with ``turn_index < cutoff_index`` are
+        omitted and replaced by ``pre_cutoff_summary`` (when non-empty). When
+        ``cutoff_index == 0``, ``pre_cutoff_summary`` is ignored and all turns
+        are included.
+
+        Among the remaining post-cutoff turns, when ``recent_full_turns`` is
+        ``None``, every turn is rendered verbatim. Otherwise, the most recent
+        ``recent_full_turns`` turns are rendered verbatim while earlier
+        post-cutoff turns are rendered as dry objective ``event_summary``
+        entries.
         """
-        if not turns:
-            return ""
+        pack = self.prompt_pack
+        parts: list[str] = []
+
+        if cutoff_index > 0:
+            active_turns = [
+                turn for turn in turns if turn.turn_index >= cutoff_index
+            ]
+            summary_text = (pre_cutoff_summary or "").strip()
+            if summary_text:
+                summary_header = (
+                    pack.pre_cutoff_story_summary_header_template.format(
+                        cutoff_index=cutoff_index
+                    )
+                )
+                parts.append(f"{summary_header}\n{summary_text}")
+        else:
+            active_turns = turns
+
+        if not active_turns:
+            return "\n\n".join(parts)
 
         if recent_full_turns is None:
             older_turns: list[SessionTurn] = []
-            recent_turns = turns
+            recent_turns = active_turns
         elif recent_full_turns <= 0:
-            older_turns = turns
+            older_turns = active_turns
             recent_turns = []
-        elif len(turns) <= recent_full_turns:
+        elif len(active_turns) <= recent_full_turns:
             older_turns = []
-            recent_turns = turns
+            recent_turns = active_turns
         else:
-            older_turns = turns[:-recent_full_turns]
-            recent_turns = turns[-recent_full_turns:]
+            older_turns = active_turns[:-recent_full_turns]
+            recent_turns = active_turns[-recent_full_turns:]
 
-        pack = self.prompt_pack
         if not older_turns:
-            return "\n\n".join(
-                self.format_turn(turn, include_user_input=False)
-                for turn in recent_turns
+            parts.append(
+                "\n\n".join(
+                    self.format_turn(turn, include_user_input=False)
+                    for turn in recent_turns
+                )
             )
+            return "\n\n".join(parts)
 
-        parts: list[str] = []
         older_entries = [self.format_turn_summary(turn) for turn in older_turns]
         parts.append(
             f"{pack.earlier_events_summary_header}\n" + "\n".join(older_entries)
@@ -278,6 +328,8 @@ class PromptBuilder:
         history_text = self.format_story_history(
             session_narrative.session_turns,
             recent_full_turns=None,
+            cutoff_index=session_narrative.story_cutoff_index,
+            pre_cutoff_summary=session_narrative.pre_cutoff_story_summary,
         )
         allowed_id_pair = "|".join(
             self.format_character_name_id_pairs(session_narrative)
@@ -330,16 +382,14 @@ class PromptBuilder:
 
         turns = story.session_turns
         history_parts: list[str] = []
-        prior_history = self.format_story_history(turns)
+        prior_history = self.format_story_history(
+            turns,
+            cutoff_index=story.story_cutoff_index,
+            pre_cutoff_summary=story.pre_cutoff_story_summary,
+        )
         if prior_history:
             history_parts.append(prior_history)
-        next_turn_index = max(
-            (turn.turn_index for turn in turns),
-            default=-1,
-        ) + 1
-        current_turn_lines = [
-            pack.turn_header_template.format(turn_index=next_turn_index)
-        ]
+        current_turn_lines = list()
         for content in story_result.contents:
             current_turn_lines.append(self.format_story_content_item(content))
 
