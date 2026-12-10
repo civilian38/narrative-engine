@@ -1,6 +1,20 @@
 """Prompt assembly built from domain ORM entities and a PromptPack."""
 
-from narrative_engine.config import RECENT_FULL_TURNS_COUNT
+from collections.abc import Callable
+
+from narrative_engine.config import (
+    CHARACTER_MIN_VERBATIM_MEMORIES,
+    CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    CONTEXT_SAFETY_MARGIN_MIN_TOKENS,
+    CONTEXT_SAFETY_MARGIN_RATIO,
+    MAX_TOKENS,
+    N_CTX,
+    PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
+    PROJECTED_STORY_USER_INPUT_TOKENS,
+    RECENT_FULL_TURNS_COUNT,
+    STORY_MIN_VERBATIM_TURNS,
+    SUMMARY_TARGET_CONTEXT_RATIO,
+)
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
@@ -18,6 +32,22 @@ from narrative_engine.domain.schemas.llm_io import (
 )
 from narrative_engine.exceptions import InvalidOperationError
 from narrative_engine.prompts.base import PromptPack
+
+TokenCounter = Callable[[str], int]
+_UNSET = object()
+
+
+class _AttributeOverrideProxy:
+    """Read-only proxy that overrides specific attributes without mutating ORM objects."""
+
+    def __init__(self, target: object, **overrides: object):
+        self._target = target
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> object:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._target, name)
 
 
 class PromptBuilder:
@@ -441,3 +471,403 @@ class PromptBuilder:
         return self.prompt_pack.validation_retry_feedback_template.format(
             error_summary=error_summary
         )
+
+    @staticmethod
+    def calculate_context_safety_margin(n_ctx: int) -> int:
+        """Compute safety margin tokens for chat framing, schema overhead, and retries."""
+        if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
+            raise ValueError("n_ctx must be a positive integer.")
+        return max(
+            CONTEXT_SAFETY_MARGIN_MIN_TOKENS,
+            int(n_ctx * CONTEXT_SAFETY_MARGIN_RATIO),
+        )
+
+    def _build_max_length_summary_placeholder(self, max_length: int) -> str:
+        """Build a localized summary placeholder of exactly ``max_length`` characters."""
+        if max_length <= 0:
+            return ""
+        normalized = next(
+            (
+                cleaned
+                for candidate in (
+                    self.prompt_pack.summary_placeholder_sample,
+                    self.prompt_pack.story_intro,
+                    self.prompt_pack.character_update_intro,
+                )
+                if candidate and (cleaned := " ".join(candidate.split()))
+            ),
+            "Summary.",
+        )
+        unit = f"{normalized} "
+        repeats = (max_length // len(unit)) + 2
+        text = (unit * repeats)[:max_length]
+        if text[-1].isspace():
+            text = text[:-1] + normalized[-1]
+        if text[0].isspace():
+            text = normalized[0] + text[1:]
+        return text
+
+    @staticmethod
+    def _validate_compaction_budget_args(
+        *,
+        target_context_ratio: float,
+        n_ctx: int,
+        max_output_tokens: int,
+        projected_delta_tokens: int,
+        min_verbatim_count: int,
+    ) -> None:
+        """Validate shared numeric arguments for context projection and cutoff search."""
+        if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
+            raise ValueError("n_ctx must be a positive integer.")
+        if (
+            isinstance(target_context_ratio, bool)
+            or not isinstance(target_context_ratio, (int, float))
+            or not (0.0 < float(target_context_ratio) <= 1.0)
+        ):
+            raise ValueError("target_context_ratio must be in the range (0.0, 1.0].")
+        if (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens < 0
+        ):
+            raise ValueError("max_output_tokens must be a non-negative integer.")
+        if (
+            isinstance(projected_delta_tokens, bool)
+            or not isinstance(projected_delta_tokens, int)
+            or projected_delta_tokens < 0
+        ):
+            raise ValueError("projected_delta_tokens must be a non-negative integer.")
+        if (
+            isinstance(min_verbatim_count, bool)
+            or not isinstance(min_verbatim_count, int)
+            or min_verbatim_count < 0
+        ):
+            raise ValueError("min_verbatim_count must be a non-negative integer.")
+
+    def count_story_prompt_tokens(
+        self,
+        session_narrative: SessionNarrative,
+        token_counter: TokenCounter,
+        *,
+        user_input: str = "",
+        story_cutoff_index: int | None = None,
+        pre_cutoff_story_summary: str | None | object = _UNSET,
+    ) -> int:
+        """Count the token length of the assembled story-generation prompt."""
+        narrative_view: object = session_narrative
+        if story_cutoff_index is not None or pre_cutoff_story_summary is not _UNSET:
+            overrides: dict[str, object] = {}
+            if story_cutoff_index is not None:
+                if story_cutoff_index < 0:
+                    raise ValueError("story_cutoff_index must be non-negative.")
+                overrides["story_cutoff_index"] = story_cutoff_index
+            if pre_cutoff_story_summary is not _UNSET:
+                overrides["pre_cutoff_story_summary"] = pre_cutoff_story_summary
+            narrative_view = _AttributeOverrideProxy(session_narrative, **overrides)
+
+        _, prompt = self.build_story_prompt(
+            narrative_view,  # type: ignore[arg-type]
+            user_input,
+        )
+        return token_counter(prompt)
+
+    def count_character_update_prompt_tokens(
+        self,
+        character: SessionCharacter,
+        token_counter: TokenCounter,
+        *,
+        story_result: StoryCreationResponse | None = None,
+        story_cutoff_index: int | None = None,
+        pre_cutoff_story_summary: str | None | object = _UNSET,
+        memory_cutoff_index: int | None = None,
+        pre_cutoff_memory_summary: str | None | object = _UNSET,
+    ) -> int:
+        """Count the token length of the assembled character-update prompt."""
+        character_overrides: dict[str, object] = {}
+        if story_cutoff_index is not None or pre_cutoff_story_summary is not _UNSET:
+            story_overrides: dict[str, object] = {}
+            if story_cutoff_index is not None:
+                if story_cutoff_index < 0:
+                    raise ValueError("story_cutoff_index must be non-negative.")
+                story_overrides["story_cutoff_index"] = story_cutoff_index
+            if pre_cutoff_story_summary is not _UNSET:
+                story_overrides["pre_cutoff_story_summary"] = pre_cutoff_story_summary
+            character_overrides["session_narrative"] = _AttributeOverrideProxy(
+                character.session_narrative,
+                **story_overrides,
+            )
+
+        if memory_cutoff_index is not None:
+            if memory_cutoff_index < 0:
+                raise ValueError("memory_cutoff_index must be non-negative.")
+            character_overrides["memory_cutoff_index"] = memory_cutoff_index
+        if pre_cutoff_memory_summary is not _UNSET:
+            character_overrides["pre_cutoff_memory_summary"] = pre_cutoff_memory_summary
+
+        character_view: object = (
+            _AttributeOverrideProxy(character, **character_overrides)
+            if character_overrides
+            else character
+        )
+        effective_story_result = (
+            story_result
+            if story_result is not None
+            else StoryCreationResponse.model_construct(
+                contents=[],
+                event_summary="",
+                new_world_situation="",
+                involved_character_ids=[],
+            )
+        )
+        _, prompt = self.build_character_update_prompt(
+            character_view,  # type: ignore[arg-type]
+            effective_story_result,
+        )
+        return token_counter(prompt)
+
+    def estimate_story_projected_tokens(
+        self,
+        session_narrative: SessionNarrative,
+        token_counter: TokenCounter,
+        *,
+        n_ctx: int = N_CTX,
+        max_output_tokens: int = MAX_TOKENS,
+        projected_user_input_tokens: int = PROJECTED_STORY_USER_INPUT_TOKENS,
+        user_input: str = "",
+        story_cutoff_index: int | None = None,
+        pre_cutoff_story_summary: str | None | object = _UNSET,
+    ) -> int:
+        """Estimate next-turn story context usage including output, input delta, and safety margin.
+
+        By default ``user_input`` is empty and ``projected_user_input_tokens`` accounts
+        for the upcoming turn's user input. Callers supplying an actual ``user_input``
+        may pass ``projected_user_input_tokens=0``.
+        """
+        self._validate_compaction_budget_args(
+            target_context_ratio=1.0,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=projected_user_input_tokens,
+            min_verbatim_count=0,
+        )
+        prompt_tokens = self.count_story_prompt_tokens(
+            session_narrative,
+            token_counter,
+            user_input=user_input,
+            story_cutoff_index=story_cutoff_index,
+            pre_cutoff_story_summary=pre_cutoff_story_summary,
+        )
+        return (
+            prompt_tokens
+            + max_output_tokens
+            + projected_user_input_tokens
+            + self.calculate_context_safety_margin(n_ctx)
+        )
+
+    def estimate_character_update_projected_tokens(
+        self,
+        character: SessionCharacter,
+        token_counter: TokenCounter,
+        *,
+        n_ctx: int = N_CTX,
+        max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
+        projected_next_turn_tokens: int = PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
+        story_result: StoryCreationResponse | None = None,
+        story_cutoff_index: int | None = None,
+        pre_cutoff_story_summary: str | None | object = _UNSET,
+        memory_cutoff_index: int | None = None,
+        pre_cutoff_memory_summary: str | None | object = _UNSET,
+    ) -> int:
+        """Estimate next-turn character-update context usage including output, turn delta, and margin.
+
+        By default ``story_result`` is ``None`` and ``projected_next_turn_tokens`` accounts
+        for the upcoming generated turn contents. Callers supplying an actual
+        ``story_result`` may pass ``projected_next_turn_tokens=0``.
+        """
+        self._validate_compaction_budget_args(
+            target_context_ratio=1.0,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=projected_next_turn_tokens,
+            min_verbatim_count=0,
+        )
+        prompt_tokens = self.count_character_update_prompt_tokens(
+            character,
+            token_counter,
+            story_result=story_result,
+            story_cutoff_index=story_cutoff_index,
+            pre_cutoff_story_summary=pre_cutoff_story_summary,
+            memory_cutoff_index=memory_cutoff_index,
+            pre_cutoff_memory_summary=pre_cutoff_memory_summary,
+        )
+        return (
+            prompt_tokens
+            + max_output_tokens
+            + projected_next_turn_tokens
+            + self.calculate_context_safety_margin(n_ctx)
+        )
+
+    def find_target_story_cutoff_index(
+        self,
+        session_narrative: SessionNarrative,
+        token_counter: TokenCounter,
+        target_context_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
+        n_ctx: int = N_CTX,
+        *,
+        max_output_tokens: int = MAX_TOKENS,
+        projected_user_input_tokens: int = PROJECTED_STORY_USER_INPUT_TOKENS,
+        min_verbatim_turns: int = STORY_MIN_VERBATIM_TURNS,
+    ) -> int:
+        """Find the smallest ``story_cutoff_index`` that brings projected tokens to ``target_context_ratio``.
+
+        Starts from the narrative's current ``story_cutoff_index``. If the current
+        projected token usage is already at or below ``int(n_ctx * target_context_ratio)``,
+        the current ``story_cutoff_index`` is returned unchanged. Otherwise, the cutoff
+        is incremented by 1 while assuming ``pre_cutoff_story_summary`` fills the active
+        ``PromptPack.max_story_summary_length`` until the target budget is reached or the
+        ``min_verbatim_turns`` floor is hit.
+        """
+        self._validate_compaction_budget_args(
+            target_context_ratio=target_context_ratio,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=projected_user_input_tokens,
+            min_verbatim_count=min_verbatim_turns,
+        )
+        target_tokens = int(n_ctx * target_context_ratio)
+        current_cutoff = session_narrative.story_cutoff_index
+
+        if (
+            self.estimate_story_projected_tokens(
+                session_narrative,
+                token_counter,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+                projected_user_input_tokens=projected_user_input_tokens,
+            )
+            <= target_tokens
+        ):
+            return current_cutoff
+
+        ordered_turns = sorted(
+            session_narrative.session_turns,
+            key=lambda turn: turn.turn_index,
+        )
+        if not ordered_turns:
+            return current_cutoff
+
+        if min_verbatim_turns == 0:
+            floor_cutoff = ordered_turns[-1].turn_index + 1
+        elif len(ordered_turns) <= min_verbatim_turns:
+            return current_cutoff
+        else:
+            floor_cutoff = ordered_turns[-min_verbatim_turns].turn_index
+
+        max_cutoff = max(current_cutoff, floor_cutoff)
+        if max_cutoff <= current_cutoff:
+            return current_cutoff
+
+        max_summary_placeholder = self._build_max_length_summary_placeholder(
+            self.prompt_pack.max_story_summary_length
+        )
+        for candidate_cutoff in range(current_cutoff + 1, max_cutoff + 1):
+            projected_tokens = self.estimate_story_projected_tokens(
+                session_narrative,
+                token_counter,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+                projected_user_input_tokens=projected_user_input_tokens,
+                story_cutoff_index=candidate_cutoff,
+                pre_cutoff_story_summary=max_summary_placeholder,
+            )
+            if projected_tokens <= target_tokens:
+                return candidate_cutoff
+
+        return max_cutoff
+
+    def find_target_character_memory_cutoff_index(
+        self,
+        character: SessionCharacter,
+        token_counter: TokenCounter,
+        target_context_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
+        n_ctx: int = N_CTX,
+        *,
+        story_result: StoryCreationResponse | None = None,
+        story_cutoff_index: int | None = None,
+        pre_cutoff_story_summary: str | None | object = _UNSET,
+        max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
+        projected_next_turn_tokens: int = PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
+        min_verbatim_memories: int = CHARACTER_MIN_VERBATIM_MEMORIES,
+    ) -> int:
+        """Find the smallest ``memory_cutoff_index`` that brings projected tokens to ``target_context_ratio``.
+
+        Starts from the character's current ``memory_cutoff_index``. If the current
+        projected token usage is already at or below ``int(n_ctx * target_context_ratio)``,
+        the current ``memory_cutoff_index`` is returned unchanged. Otherwise, the cutoff
+        is incremented by 1 while assuming ``pre_cutoff_memory_summary`` fills the active
+        ``PromptPack.max_memory_summary_length`` until the target budget is reached or the
+        ``min_verbatim_memories`` floor is hit.
+        """
+        self._validate_compaction_budget_args(
+            target_context_ratio=target_context_ratio,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=projected_next_turn_tokens,
+            min_verbatim_count=min_verbatim_memories,
+        )
+        target_tokens = int(n_ctx * target_context_ratio)
+        current_cutoff = character.memory_cutoff_index
+
+        if (
+            self.estimate_character_update_projected_tokens(
+                character,
+                token_counter,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+                projected_next_turn_tokens=projected_next_turn_tokens,
+                story_result=story_result,
+                story_cutoff_index=story_cutoff_index,
+                pre_cutoff_story_summary=pre_cutoff_story_summary,
+            )
+            <= target_tokens
+        ):
+            return current_cutoff
+
+        ordered_memories = sorted(
+            character.session_character_memories,
+            key=lambda memory: memory.session_turn.turn_index,
+        )
+        if not ordered_memories:
+            return current_cutoff
+
+        if min_verbatim_memories == 0:
+            floor_cutoff = ordered_memories[-1].session_turn.turn_index + 1
+        elif len(ordered_memories) <= min_verbatim_memories:
+            return current_cutoff
+        else:
+            floor_cutoff = ordered_memories[-min_verbatim_memories].session_turn.turn_index
+
+        max_cutoff = max(current_cutoff, floor_cutoff)
+        if max_cutoff <= current_cutoff:
+            return current_cutoff
+
+        max_summary_placeholder = self._build_max_length_summary_placeholder(
+            self.prompt_pack.max_memory_summary_length
+        )
+        for candidate_cutoff in range(current_cutoff + 1, max_cutoff + 1):
+            projected_tokens = self.estimate_character_update_projected_tokens(
+                character,
+                token_counter,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+                projected_next_turn_tokens=projected_next_turn_tokens,
+                story_result=story_result,
+                story_cutoff_index=story_cutoff_index,
+                pre_cutoff_story_summary=pre_cutoff_story_summary,
+                memory_cutoff_index=candidate_cutoff,
+                pre_cutoff_memory_summary=max_summary_placeholder,
+            )
+            if projected_tokens <= target_tokens:
+                return candidate_cutoff
+
+        return max_cutoff

@@ -105,4 +105,9 @@ KO_PROMPT_PACK = PromptPack(
     max_opinion_length=150,
     max_turn_event_summary_length=200,
     max_memory_length=250,
+    max_story_summary_length=700,
+    max_memory_summary_length=500,
+    summary_placeholder_sample=(
+        "사건 요약: 인물 행동, 단서 발견, 대화 내용, 갈등 변화, 이동 경로, 핵심 결과."
+    ),
 )

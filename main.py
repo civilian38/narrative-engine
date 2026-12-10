@@ -4,6 +4,13 @@ import asyncio
 import json
 import time
 
+from sqlalchemy.orm import selectinload
+
+from narrative_engine.config import (
+    CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    SUMMARY_TARGET_CONTEXT_RATIO,
+    SUMMARY_TRIGGER_CONTEXT_RATIO,
+)
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
@@ -244,9 +251,132 @@ def print_database_results(
         )
 
 
+def make_token_counter(engine: NarrativeEngine):
+    """Build a token counter backed by the loaded local Llama tokenizer."""
+    llm = engine.local_model_service.llm
+
+    def count_tokens(text: str) -> int:
+        return len(llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
+
+    return count_tokens
+
+
+def print_prompt_token_diagnostics(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    title: str = "다음 턴 프롬프트 토큰 크기 및 압축 진단",
+) -> None:
+    """Measure next-turn story and character-update prompt tokens via PromptBuilder helpers."""
+    builder = engine.local_model_service.llm_service.prompt_builder
+    token_counter = make_token_counter(engine)
+    n_ctx = engine.local_model_service.llm.n_ctx()
+    story_max_output_tokens = engine.local_model_service.max_tokens
+    character_max_output_tokens = min(
+        engine.local_model_service.max_tokens,
+        CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    )
+    trigger_tokens = int(n_ctx * SUMMARY_TRIGGER_CONTEXT_RATIO)
+    target_tokens = int(n_ctx * SUMMARY_TARGET_CONTEXT_RATIO)
+
+    with engine.database.session() as session:
+        narrative = session.get(
+            SessionNarrative,
+            session_narrative_id,
+            options=[
+                selectinload(SessionNarrative.session_characters).options(
+                    selectinload(SessionCharacter.session_narrative),
+                    selectinload(SessionCharacter.opinions_to_others).selectinload(
+                        SessionCharacterOpinion.to_character
+                    ),
+                    selectinload(
+                        SessionCharacter.session_character_memories
+                    ).selectinload(SessionCharacterMemory.session_turn),
+                ),
+                selectinload(SessionNarrative.session_turns)
+                .selectinload(SessionTurn.session_dialogues)
+                .selectinload(SessionDialogue.speaker),
+            ],
+        )
+        if narrative is None:
+            print(f"\n--- 프롬프트 토큰 진단 실패: SessionNarrative id={session_narrative_id} 없음 ---")
+            return
+
+        current_story_cutoff_index = narrative.story_cutoff_index
+        story_prompt_tokens = builder.count_story_prompt_tokens(
+            narrative,
+            token_counter,
+        )
+        story_projected_tokens = builder.estimate_story_projected_tokens(
+            narrative,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=story_max_output_tokens,
+        )
+        target_story_cutoff = builder.find_target_story_cutoff_index(
+            narrative,
+            token_counter,
+            target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
+            n_ctx=n_ctx,
+            max_output_tokens=story_max_output_tokens,
+        )
+
+        character_reports = []
+        for character in narrative.session_characters:
+            char_prompt_tokens = builder.count_character_update_prompt_tokens(
+                character,
+                token_counter,
+            )
+            char_projected_tokens = builder.estimate_character_update_projected_tokens(
+                character,
+                token_counter,
+                n_ctx=n_ctx,
+                max_output_tokens=character_max_output_tokens,
+            )
+            target_memory_cutoff = builder.find_target_character_memory_cutoff_index(
+                character,
+                token_counter,
+                target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
+                n_ctx=n_ctx,
+                max_output_tokens=character_max_output_tokens,
+            )
+            character_reports.append(
+                {
+                    "character_id": character.id,
+                    "name": character.name,
+                    "prompt_tokens": char_prompt_tokens,
+                    "projected_tokens": char_projected_tokens,
+                    "projected_ratio": round(char_projected_tokens / n_ctx, 4),
+                    "exceeds_trigger": char_projected_tokens >= trigger_tokens,
+                    "current_memory_cutoff_index": character.memory_cutoff_index,
+                    "target_memory_cutoff_index": target_memory_cutoff,
+                }
+            )
+
+    print_json_block(
+        title,
+        {
+            "n_ctx": n_ctx,
+            "trigger_context_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
+            "trigger_tokens": trigger_tokens,
+            "target_context_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
+            "target_tokens": target_tokens,
+            "story_prompt": {
+                "prompt_tokens": story_prompt_tokens,
+                "projected_tokens": story_projected_tokens,
+                "projected_ratio": round(story_projected_tokens / n_ctx, 4),
+                "exceeds_trigger": story_projected_tokens >= trigger_tokens,
+                "current_story_cutoff_index": current_story_cutoff_index,
+                "target_story_cutoff_index": target_story_cutoff,
+            },
+            "character_update_prompts": character_reports,
+        },
+    )
+
+
 def attach_prompt_printer(engine: NarrativeEngine) -> None:
     """Wrap the local LLM call so every prompt sent to the model is printed."""
     llm = engine.local_model_service.llm
+    token_counter = make_token_counter(engine)
     original_create_chat_completion = llm.create_chat_completion
     call_count = 0
 
@@ -264,9 +394,14 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
             if isinstance(schema, dict)
             else "Unknown"
         )
+        total_prompt_tokens = sum(
+            token_counter(message.get("content", ""))
+            for message in (messages or [])
+        )
 
         print(
-            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title}] =========="
+            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title} | "
+            f"{total_prompt_tokens} tokens] =========="
         )
         for message in messages or []:
             role = message.get("role", "unknown")
@@ -295,7 +430,7 @@ def main(
         engine.initialize()
 
         # uncomment to see prompt
-        attach_prompt_printer(engine)
+        # attach_prompt_printer(engine)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -558,6 +693,7 @@ def main(
             return
 
         print_database_results(engine, story.id, turn_id, previous_opinions)
+        print_prompt_token_diagnostics(engine, story.id)
         print(f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지): {total_seconds:.3f}초")
 
 

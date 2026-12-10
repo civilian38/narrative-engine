@@ -1,7 +1,7 @@
 """Localized prompt packs and prompt-assembly utilities."""
 
 from narrative_engine.prompts.base import PromptPack
-from narrative_engine.prompts.builder import PromptBuilder
+from narrative_engine.prompts.builder import PromptBuilder, TokenCounter
 from narrative_engine.prompts.locales import EN_PROMPT_PACK, KO_PROMPT_PACK
 from narrative_engine.prompts.registry import (
     BUILTIN_PROMPT_PACKS,
@@ -17,6 +17,7 @@ __all__ = [
     "KO_PROMPT_PACK",
     "PromptBuilder",
     "PromptPack",
+    "TokenCounter",
     "get_prompt_pack",
     "list_supported_languages",
     "normalize_language_code",

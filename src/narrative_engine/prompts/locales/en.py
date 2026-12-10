@@ -110,4 +110,9 @@ EN_PROMPT_PACK = PromptPack(
     max_opinion_length=300,
     max_turn_event_summary_length=400,
     max_memory_length=500,
+    max_story_summary_length=1200,
+    max_memory_summary_length=900,
+    summary_placeholder_sample=(
+        "Summary note: event details, character actions, clues, dialogue, location, outcome."
+    ),
 )

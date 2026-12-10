@@ -4,17 +4,28 @@ import json
 import re
 
 import pytest
+from sqlalchemy.orm import selectinload
 
 from narrative_engine.config import (
+    CHARACTER_MIN_VERBATIM_MEMORIES,
+    CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    CONTEXT_SAFETY_MARGIN_MIN_TOKENS,
+    CONTEXT_SAFETY_MARGIN_RATIO,
     DEFAULT_LANGUAGE,
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_STORY_SUMMARY_BLOCK_LENGTH,
     MAX_TOKENS,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
     N_CTX,
+    PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
+    PROJECTED_STORY_USER_INPUT_TOKENS,
     RECENT_FULL_TURNS_COUNT,
+    STORY_MIN_VERBATIM_TURNS,
+    SUMMARY_TARGET_CONTEXT_RATIO,
 )
 from narrative_engine.domain.models import (
     DialogueType,
@@ -35,6 +46,7 @@ from narrative_engine.exceptions import ConfigurationError, InvalidOperationErro
 from narrative_engine.prompts import (
     EN_PROMPT_PACK,
     KO_PROMPT_PACK,
+    PromptBuilder,
     PromptPack,
     list_supported_languages,
 )
@@ -672,6 +684,10 @@ def test_user_note_included_in_story_and_character_update_shared_prefix(
         ("max_turn_event_summary_length", MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
         ("max_memory_length", MAX_MEMORY_LENGTH + 1),
         ("max_memory_length", True),
+        ("max_story_summary_length", 0),
+        ("max_story_summary_length", MAX_STORY_SUMMARY_BLOCK_LENGTH + 1),
+        ("max_memory_summary_length", 0),
+        ("max_memory_summary_length", MAX_MEMORY_SUMMARY_BLOCK_LENGTH + 1),
     ],
 )
 def test_custom_prompt_pack_rejects_invalid_length_limits_fail_fast(
@@ -994,3 +1010,502 @@ def test_memory_cutoff_index_and_pre_cutoff_memory_summary_in_prompts(
     )
     empty_cut_alice_prompt = service.create_character_update_prompt(alice.id, story_result)
     assert pack.memories_header not in empty_cut_alice_prompt
+
+
+def _load_narrative_and_character(engine: NarrativeEngine, story_id: int, character_id: int):
+    """Load ORM SessionNarrative and SessionCharacter with all prompt relationships eager-loaded."""
+    with engine.database.session() as session:
+        narrative = session.get(
+            SessionNarrative,
+            story_id,
+            options=[
+                selectinload(SessionNarrative.session_characters).options(
+                    selectinload(SessionCharacter.session_narrative),
+                    selectinload(SessionCharacter.opinions_to_others).selectinload(
+                        SessionCharacterOpinion.to_character
+                    ),
+                    selectinload(
+                        SessionCharacter.session_character_memories
+                    ).selectinload(SessionCharacterMemory.session_turn),
+                ),
+                selectinload(SessionNarrative.session_turns)
+                .selectinload(SessionTurn.session_dialogues)
+                .selectinload(SessionDialogue.speaker),
+            ],
+        )
+        assert narrative is not None
+        character = next(c for c in narrative.session_characters if c.id == character_id)
+        session.expunge_all()
+        return narrative, character
+
+
+def test_prompt_pack_per_language_summary_length_limits():
+    assert EN_PROMPT_PACK.max_story_summary_length == 1200
+    assert EN_PROMPT_PACK.max_memory_summary_length == 900
+    assert KO_PROMPT_PACK.max_story_summary_length == 700
+    assert KO_PROMPT_PACK.max_memory_summary_length == 500
+
+
+def test_summary_placeholder_uses_prompt_pack_sample_and_scales_to_any_language():
+    # Built-in packs use their configured localized sample without hardcoded language checks.
+    en_placeholder = PromptBuilder(EN_PROMPT_PACK)._build_max_length_summary_placeholder(120)
+    ko_placeholder = PromptBuilder(KO_PROMPT_PACK)._build_max_length_summary_placeholder(120)
+    assert len(en_placeholder) == len(en_placeholder.strip()) == 120
+    assert len(ko_placeholder) == len(ko_placeholder.strip()) == 120
+    assert "Summary note:" in en_placeholder
+    assert "사건 요약:" in ko_placeholder
+
+    # A 3rd language pack with explicit summary_placeholder_sample uses that sample.
+    ja_pack = replace(
+        EN_PROMPT_PACK,
+        language="ja",
+        summary_placeholder_sample="要約メモ: 出来事、行動、手がかり、会話、結果。",
+        max_story_summary_length=600,
+    )
+    ja_placeholder = PromptBuilder(ja_pack)._build_max_length_summary_placeholder(600)
+    assert len(ja_placeholder) == len(ja_placeholder.strip()) == 600
+    assert ja_placeholder.startswith("要約メモ:")
+
+    # A 4th language pack omitting summary_placeholder_sample automatically falls back to story_intro.
+    fr_pack = replace(
+        EN_PROMPT_PACK,
+        language="fr",
+        story_intro="Continuez l'histoire selon la situation actuelle et les personnages.",
+        summary_placeholder_sample=None,
+    )
+    fr_placeholder = PromptBuilder(fr_pack)._build_max_length_summary_placeholder(150)
+    assert len(fr_placeholder) == len(fr_placeholder.strip()) == 150
+    assert fr_placeholder.startswith("Continuez l'histoire")
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_prompt_builder_token_counting_and_projected_estimation(engine, language):
+    story, alice, bob = _seed_two_character_session(engine)
+    narrative, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+
+    pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
+    builder = PromptBuilder(pack)
+    char_counter = len
+
+    # 1. Raw prompt token counts match assembled prompts directly.
+    _, story_prompt = builder.build_story_prompt(narrative, "")
+    assert builder.count_story_prompt_tokens(narrative, char_counter) == len(story_prompt)
+
+    _, story_prompt_with_input = builder.build_story_prompt(narrative, "Inspect the pier.")
+    assert (
+        builder.count_story_prompt_tokens(
+            narrative,
+            char_counter,
+            user_input="Inspect the pier.",
+        )
+        == len(story_prompt_with_input)
+    )
+
+    empty_story_result = StoryCreationResponse.model_construct(
+        contents=[],
+        event_summary="",
+        new_world_situation="",
+        involved_character_ids=[],
+    )
+    _, char_prompt_empty_turn = builder.build_character_update_prompt(
+        alice_orm,
+        empty_story_result,
+    )
+    assert builder.count_character_update_prompt_tokens(alice_orm, char_counter) == len(
+        char_prompt_empty_turn
+    )
+    assert pack.character_update_current_turn_header in char_prompt_empty_turn
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "A lantern flickers."}],
+            "event_summary": "A lantern flickered.",
+            "new_world_situation": "The pier is dimly lit.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+    _, char_prompt_with_turn = builder.build_character_update_prompt(alice_orm, story_result)
+    assert (
+        builder.count_character_update_prompt_tokens(
+            alice_orm,
+            char_counter,
+            story_result=story_result,
+        )
+        == len(char_prompt_with_turn)
+    )
+
+    # 2. Projected totals follow config.py formula:
+    # base_prompt + output_reserve + projected_next_delta + safety_margin.
+    expected_margin_default = max(
+        CONTEXT_SAFETY_MARGIN_MIN_TOKENS,
+        int(N_CTX * CONTEXT_SAFETY_MARGIN_RATIO),
+    )
+    assert builder.calculate_context_safety_margin(N_CTX) == expected_margin_default
+    assert builder.calculate_context_safety_margin(4096) == CONTEXT_SAFETY_MARGIN_MIN_TOKENS
+
+    assert builder.estimate_story_projected_tokens(narrative, char_counter) == (
+        len(story_prompt)
+        + MAX_TOKENS
+        + PROJECTED_STORY_USER_INPUT_TOKENS
+        + expected_margin_default
+    )
+    assert builder.estimate_character_update_projected_tokens(alice_orm, char_counter) == (
+        len(char_prompt_empty_turn)
+        + CHARACTER_UPDATE_MAX_TOKENS_CAP
+        + PROJECTED_CHARACTER_NEXT_TURN_TOKENS
+        + expected_margin_default
+    )
+
+    # 3. Override arguments work cleanly (including explicit None summary) without mutating ORM.
+    narrative.story_cutoff_index = 1
+    narrative.pre_cutoff_story_summary = "Existing summary."
+    captured_prompts: list[str] = []
+
+    def capture_counter(text: str) -> int:
+        captured_prompts.append(text)
+        return len(text)
+
+    builder.count_story_prompt_tokens(
+        narrative,
+        capture_counter,
+        story_cutoff_index=1,
+        pre_cutoff_story_summary=None,
+    )
+    assert "Existing summary." not in captured_prompts[-1]
+    assert narrative.story_cutoff_index == 1
+    assert narrative.pre_cutoff_story_summary == "Existing summary."
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_floor(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    # Create 6 bulky turns (~800 chars each) so raising cutoff meaningfully shrinks prompt tokens.
+    for i in range(6):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Summary for turn {i}.",
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Turn {i} scene: " + (f"detail{i} " * 90),
+            0,
+            DialogueType.Narration,
+        )
+
+    narrative, _ = _load_narrative_and_character(engine, story.id, alice.id)
+    pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
+    builder = PromptBuilder(pack)
+    counter = len
+    placeholder = builder._build_max_length_summary_placeholder(pack.max_story_summary_length)
+    assert len(placeholder) == pack.max_story_summary_length
+    assert len(placeholder.strip()) == pack.max_story_summary_length
+
+    # 1. Already within target ratio -> returns current cutoff (0) unchanged.
+    assert (
+        builder.find_target_story_cutoff_index(
+            narrative,
+            counter,
+            SUMMARY_TARGET_CONTEXT_RATIO,
+            N_CTX,
+        )
+        == 0
+    )
+
+    # 2. Choose n_ctx so cutoff=3 hits target_ratio while cutoff=2 still exceeds it.
+    n_ctx = 16000
+    projected_by_cutoff = {
+        cutoff: builder.estimate_story_projected_tokens(
+            narrative,
+            counter,
+            n_ctx=n_ctx,
+            story_cutoff_index=cutoff,
+            pre_cutoff_story_summary=placeholder if cutoff > 0 else None,
+        )
+        for cutoff in range(0, 5)
+    }
+    assert projected_by_cutoff[2] > projected_by_cutoff[3]
+    target_ratio = projected_by_cutoff[3] / n_ctx
+    assert int(n_ctx * target_ratio) < projected_by_cutoff[2]
+    assert projected_by_cutoff[3] <= int(n_ctx * target_ratio)
+
+    chosen_cutoff = builder.find_target_story_cutoff_index(
+        narrative,
+        counter,
+        target_ratio,
+        n_ctx,
+    )
+    assert chosen_cutoff == 3
+    # ORM entity must remain unmodified.
+    assert narrative.story_cutoff_index == 0
+    assert narrative.pre_cutoff_story_summary is None
+
+    # 3. Unreachable tight budget clamps to min_verbatim_turns floor (6 turns -> keep turns 4, 5 -> cutoff 4).
+    assert STORY_MIN_VERBATIM_TURNS == 2
+    clamped_cutoff = builder.find_target_story_cutoff_index(
+        narrative,
+        counter,
+        0.5,
+        1000,
+    )
+    assert clamped_cutoff == 4
+
+    # 4. With min_verbatim_turns=0, cutoff can advance past the final turn (last_turn_index + 1 = 6).
+    unclamped_cutoff = builder.find_target_story_cutoff_index(
+        narrative,
+        counter,
+        0.5,
+        1000,
+        min_verbatim_turns=0,
+    )
+    assert unclamped_cutoff == 6
+
+
+def test_find_target_story_cutoff_reflects_per_language_summary_length(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
+
+    for i in range(6):
+        turn = engine.create_session_turn(story.id, f"Move {i}", [], event_summary=f"Evt {i}")
+        engine.create_session_dialogue(
+            turn.id,
+            f"Scene {i} " + ("word " * 120),
+            0,
+            DialogueType.Narration,
+        )
+
+    narrative, _ = _load_narrative_and_character(engine, story.id, alice.id)
+    en_builder = PromptBuilder(EN_PROMPT_PACK)
+    ko_builder = PromptBuilder(KO_PROMPT_PACK)
+    # Use a custom KO-sized pack with EN template strings so the only difference is max_story_summary_length.
+    shorter_summary_pack = replace(
+        EN_PROMPT_PACK,
+        max_story_summary_length=KO_PROMPT_PACK.max_story_summary_length,
+    )
+    shorter_builder = PromptBuilder(shorter_summary_pack)
+
+    n_ctx = 16000
+    ko_placeholder = shorter_builder._build_max_length_summary_placeholder(
+        shorter_summary_pack.max_story_summary_length
+    )
+    en_placeholder = en_builder._build_max_length_summary_placeholder(
+        EN_PROMPT_PACK.max_story_summary_length
+    )
+    assert len(ko_placeholder) == 700
+    assert len(en_placeholder) == 1200
+
+    # Target sits between the projected tokens at cutoff=2 with 700-char vs 1200-char summary.
+    proj_short_at_2 = shorter_builder.estimate_story_projected_tokens(
+        narrative,
+        len,
+        n_ctx=n_ctx,
+        story_cutoff_index=2,
+        pre_cutoff_story_summary=ko_placeholder,
+    )
+    proj_en_at_2 = en_builder.estimate_story_projected_tokens(
+        narrative,
+        len,
+        n_ctx=n_ctx,
+        story_cutoff_index=2,
+        pre_cutoff_story_summary=en_placeholder,
+    )
+    assert proj_short_at_2 < proj_en_at_2
+
+    target_ratio = (proj_short_at_2 + 50) / n_ctx
+    assert (
+        shorter_builder.find_target_story_cutoff_index(narrative, len, target_ratio, n_ctx)
+        == 2
+    )
+    assert en_builder.find_target_story_cutoff_index(narrative, len, target_ratio, n_ctx) > 2
+    assert (
+        len(ko_builder._build_max_length_summary_placeholder(KO_PROMPT_PACK.max_story_summary_length))
+        == 700
+    )
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Cautious")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    # 14 turns total; Alice only participates (and records memories) on even turns [0, 2, 4, 6, 8, 10, 12].
+    for i in range(14):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Turn {i} summary.",
+        )
+        engine.create_session_dialogue(turn.id, f"Narration {i}.", 0, DialogueType.Narration)
+        if i % 2 == 0:
+            engine.create_session_character_memory(
+                alice.id,
+                turn.id,
+                f"Alice memory on turn {i}: " + ("clue " * 90),
+            )
+
+    _, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+    pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
+    builder = PromptBuilder(pack)
+    counter = len
+    placeholder = builder._build_max_length_summary_placeholder(pack.max_memory_summary_length)
+    assert len(placeholder) == pack.max_memory_summary_length
+    assert len(placeholder.strip()) == pack.max_memory_summary_length
+
+    # 1. Already below target ratio -> returns current memory_cutoff_index (0).
+    assert (
+        builder.find_target_character_memory_cutoff_index(
+            alice_orm,
+            counter,
+            SUMMARY_TARGET_CONTEXT_RATIO,
+            N_CTX,
+        )
+        == 0
+    )
+
+    # 2. Target achieved once turns 0, 2, and 4 memories are compacted (cutoff=5 keeps [6, 8, 10, 12]).
+    n_ctx = 16000
+    proj_at_0 = builder.estimate_character_update_projected_tokens(
+        alice_orm,
+        counter,
+        n_ctx=n_ctx,
+    )
+    proj_at_3 = builder.estimate_character_update_projected_tokens(
+        alice_orm,
+        counter,
+        n_ctx=n_ctx,
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary=placeholder,
+    )
+    proj_at_5 = builder.estimate_character_update_projected_tokens(
+        alice_orm,
+        counter,
+        n_ctx=n_ctx,
+        memory_cutoff_index=5,
+        pre_cutoff_memory_summary=placeholder,
+    )
+    assert proj_at_0 > proj_at_5
+    assert proj_at_3 > proj_at_5
+    target_ratio = proj_at_5 / n_ctx
+    assert int(n_ctx * target_ratio) < proj_at_0
+    assert int(n_ctx * target_ratio) < proj_at_3
+
+    chosen_cutoff = builder.find_target_character_memory_cutoff_index(
+        alice_orm,
+        counter,
+        target_ratio,
+        n_ctx,
+    )
+    assert chosen_cutoff == 5
+    assert alice_orm.memory_cutoff_index == 0
+    assert alice_orm.pre_cutoff_memory_summary is None
+
+    # 3. Tight unreachable budget clamps at CHARACTER_MIN_VERBATIM_MEMORIES (3) floor:
+    # Alice's memories are [0, 2, 4, 6, 8, 10, 12], so keeping last 3 ([8, 10, 12]) caps cutoff at 8.
+    assert CHARACTER_MIN_VERBATIM_MEMORIES == 3
+    assert (
+        builder.find_target_character_memory_cutoff_index(
+            alice_orm,
+            counter,
+            0.5,
+            1000,
+        )
+        == 8
+    )
+
+    # 4. With min_verbatim_memories=0, cutoff can advance past final memory turn (12 + 1 = 13).
+    assert (
+        builder.find_target_character_memory_cutoff_index(
+            alice_orm,
+            counter,
+            0.5,
+            1000,
+            min_verbatim_memories=0,
+        )
+        == 13
+    )
+
+    # 5. Story cutoff override is respected during character memory cutoff evaluation.
+    base_proj = builder.estimate_character_update_projected_tokens(
+        alice_orm,
+        counter,
+        n_ctx=n_ctx,
+    )
+    compacted_story_proj = builder.estimate_character_update_projected_tokens(
+        alice_orm,
+        counter,
+        n_ctx=n_ctx,
+        story_cutoff_index=8,
+        pre_cutoff_story_summary="Short story summary.",
+    )
+    assert compacted_story_proj < base_proj
+
+
+def test_find_target_cutoff_edge_cases_and_validation(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
+
+    # Only 2 turns / 2 memories (at or below default floors 2 and 3).
+    for i in range(2):
+        turn = engine.create_session_turn(story.id, f"Move {i}", [], event_summary=f"Evt {i}")
+        engine.create_session_dialogue(turn.id, f"Scene {i}.", 0, DialogueType.Narration)
+        engine.create_session_character_memory(alice.id, turn.id, f"Memory {i}.")
+
+    narrative, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+    builder = PromptBuilder(EN_PROMPT_PACK)
+
+    # Even with tiny n_ctx, cannot advance cutoff past floor when <= min_verbatim items exist.
+    assert builder.find_target_story_cutoff_index(narrative, len, 0.5, 500) == 0
+    assert builder.find_target_character_memory_cutoff_index(alice_orm, len, 0.5, 500) == 0
+
+    # Invalid numeric parameters raise ValueError.
+    with pytest.raises(ValueError, match="n_ctx"):
+        builder.find_target_story_cutoff_index(narrative, len, 0.6, 0)
+    with pytest.raises(ValueError, match="n_ctx"):
+        builder.find_target_story_cutoff_index(narrative, len, 0.6, True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="target_context_ratio"):
+        builder.find_target_story_cutoff_index(narrative, len, 0.0, 4096)
+    with pytest.raises(ValueError, match="target_context_ratio"):
+        builder.find_target_story_cutoff_index(narrative, len, 1.5, 4096)
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        builder.find_target_character_memory_cutoff_index(
+            alice_orm,
+            len,
+            0.6,
+            4096,
+            max_output_tokens=-1,
+        )
+    with pytest.raises(ValueError, match="min_verbatim_count"):
+        builder.find_target_story_cutoff_index(
+            narrative,
+            len,
+            0.6,
+            4096,
+            min_verbatim_turns=-1,
+        )

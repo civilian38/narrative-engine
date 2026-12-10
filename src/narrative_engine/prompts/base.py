@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_STORY_SUMMARY_BLOCK_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
@@ -75,3 +77,9 @@ class PromptPack:
     max_opinion_length: int = MAX_OPINION_LENGTH
     max_turn_event_summary_length: int = MAX_TURN_EVENT_SUMMARY_LENGTH
     max_memory_length: int = MAX_MEMORY_LENGTH
+    max_story_summary_length: int = MAX_STORY_SUMMARY_BLOCK_LENGTH
+    max_memory_summary_length: int = MAX_MEMORY_SUMMARY_BLOCK_LENGTH
+
+    # Optional localized prose sample used to estimate max-length summary tokens.
+    # When omitted, PromptBuilder falls back to `story_intro` / `character_update_intro`.
+    summary_placeholder_sample: str | None = None
