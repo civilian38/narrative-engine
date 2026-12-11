@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, BaseModel, ValidationError
 from narrative_engine.config import MAX_TOKENS
 from narrative_engine.exceptions import (
     InvalidModelResponseError,
-    InvalidOperationError,
+    InvalidOperationError, ExceedMaxRetriesError,
 )
 from narrative_engine.domain.schemas.llm_io import (
     StoryContentItem,
@@ -25,7 +25,9 @@ from narrative_engine.services.llm_service import LLMService
 
 
 logger = logging.getLogger(__name__)
-
+WORK_PRIORITY = 1
+WAIT_PRIORITY = 2
+USER_INPUT_PRIORITY = 3
 
 class StreamJsonParser:
     """Parse streamed story JSON and emit validated content items as they complete.
@@ -171,32 +173,62 @@ class StreamJsonParser:
             context=self.validation_context,
         )
 
+
 @dataclass
 class LLMTask:
-    """Describe a prompt and validation settings for one model-generation task.
-
-    Attributes:
-        user_input: User-provided input associated with the task, if any.
-        prompt: Prompt sent to the language model.
-        response_model: Pydantic model used to validate the response.
-        error_history: Validation feedback appended to a retry prompt.
-        kwargs: Task-specific values consumed when processing the result.
-        yield_response_type: Optional response types intended for incremental
-            output handling.
-        validation_context: Context supplied to Pydantic validators.
-        retry_count: Number of retries already attempted.
-        max_retries: Maximum number of retries allowed for the task.
-    """
-
-    user_input: str | None
-    prompt: str
+    priority: int
+    user_input: str
     response_model: type[BaseModel]
     error_history: str
-    kwargs: dict[str, int]
-    yield_response_type: list[type[BaseModel]] | None = None
     validation_context: Any | None = None
     retry_count: int = 0
     max_retries: int = 3
+
+    def __lt__(self, other: "LLMTask") -> bool:
+        return self.priority < other.priority
+
+    async def fail(self, exc: Exception) -> None:
+        pass
+
+
+@dataclass(kw_only=True)
+class GeneralTask(LLMTask):
+    future: asyncio.Future[Any]
+    max_tokens: int | None = None
+    temperature: float | None = None
+    repeat_penalty: float | None = None
+
+    async def fail(self, exc: Exception) -> None:
+        if not self.future.done():
+            self.future.set_exception(exc)
+
+
+@dataclass(kw_only=True)
+class StoryCreationTask(LLMTask):
+    session_narrative_id: int
+    prompt: str | None
+    stream_queue: asyncio.Queue[StreamQueueItem]
+
+    async def fail(self, exc: Exception) -> None:
+        await self.stream_queue.put(
+            StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
+        )
+
+
+@dataclass(kw_only=True)
+class CharacterUpdateTask(LLMTask):
+    session_narrative_id: int
+    prompt: str
+    stream_queue: asyncio.Queue[StreamQueueItem]
+    target_character_id: int
+    remaining_character_ids: list[int]
+    story_data: StoryCreationResponse
+    character_data: list[tuple[int, CharacterUpdateResponse]]
+
+    async def fail(self, exc: Exception) -> None:
+        await self.stream_queue.put(
+            StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
+        )
 
 
 class LocalModelService:
@@ -236,6 +268,7 @@ class LocalModelService:
             prompt_pack: Optional custom :class:`PromptPack` overriding
                 ``language``.
         """
+        self._worker_task = None
         self.prompt_pack = resolve_prompt_pack(
             language=language,
             prompt_pack=prompt_pack,
@@ -251,76 +284,63 @@ class LocalModelService:
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty
         self.llm_service = LLMService(database, prompt_pack=self.prompt_pack)
-        self.status = LMSStatus.idle
-        self._idle_event = asyncio.Event()
-        self._idle_event.set()
-        self._schedule_lock = asyncio.Lock()
-        self.queue: asyncio.Queue[LLMTask] = asyncio.Queue()
-        self.stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
+        self.task_queue: asyncio.PriorityQueue[LLMTask] = asyncio.PriorityQueue()
 
     async def schedule_story_creation(
+        self,
+        session_narrative_id: int,
+        user_input: str
+    ) -> asyncio.Queue[StreamQueueItem]:
+        stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
+
+        await self.task_queue.put(
+            StoryCreationTask(
+                priority=USER_INPUT_PRIORITY,
+                session_narrative_id=session_narrative_id,
+                prompt=None,
+                response_model=StoryCreationResponse,
+                error_history="",
+                stream_queue=stream_queue,
+                validation_context=None,
+                user_input=user_input
+            )
+        )
+
+        return stream_queue
+
+    async def schedule_general_task[T: BaseModel](
             self,
-            session_narrative_id: int,
             user_input: str,
-    ):
-        """Build and enqueue a story-generation task for a session narrative.
+            response_model: type[T],
+            max_tokens: int | None = None,
+            temperature: float | None = None,
+            repeat_penalty: float | None = None,
+            max_retries: int = 3,
+            validation_context: Any | None = None,
+    ) -> T:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[T] = loop.create_future()
 
-        This method waits until the service is idle, clears stale stream events,
-        and creates a prompt before adding the task to the worker queue.
+        await self.task_queue.put(
+            GeneralTask(
+                priority=USER_INPUT_PRIORITY,
+                user_input=user_input,
+                response_model=response_model,
+                error_history="",
+                validation_context=validation_context,
+                max_retries=max_retries,
+                future=future,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repeat_penalty=repeat_penalty,
+            )
+        )
 
-        Args:
-            session_narrative_id: Identifier of the narrative to continue.
-            user_input: Direction or event supplied for the next story turn.
+        return await future
 
-        Prompt-building errors are propagated after the service state is restored
-        to idle.
-        """
-        async with self._schedule_lock:
-            await self._idle_event.wait()
-            self._idle_event.clear()
-            self.status = LMSStatus.creating_story
-
-            try:
-                if not self.stream_queue.empty():
-                    logger.info("Stream Queue is not empty before calling schedule_story_creation")
-                    while not self.stream_queue.empty():
-                        try:
-                            self.stream_queue.get_nowait()
-                            self.stream_queue.task_done()
-                        except asyncio.QueueEmpty:
-                            break
-
-                allowed_ids, prompt = await asyncio.to_thread(
-                    lambda: self.llm_service.create_story_prompt(
-                        session_narrative_id,
-                        user_input,
-                        return_allowed_ids=True,
-                    )
-                )
-                await self.queue.put(
-                    LLMTask(
-                        user_input=user_input,
-                        prompt=prompt,
-                        response_model=StoryCreationResponse,
-                        error_history="",
-                        kwargs={"session_narrative_id": session_narrative_id},
-                        yield_response_type=None,
-                        validation_context=self.llm_service.build_validation_context(allowed_ids),
-                    )
-                )
-            except Exception:
-                self.status = LMSStatus.idle
-                self._idle_event.set()
-                raise
-
-    async def schedule_worker(self):
-        """Continuously process queued tasks until the worker is cancelled.
-
-        Task failures are logged and reported through the stream queue. The
-        worker marks each task complete and signals when the service becomes idle.
-        """
+    async def worker(self):
         while True:
-            task = await self.queue.get()
+            task = await self.task_queue.get()
 
             try:
                 await self.process_task(task)
@@ -330,40 +350,30 @@ class LocalModelService:
 
             except Exception as e:
                 logger.exception(f"LLM task processing failed: {e}")
-
-                if task.response_model == StoryCreationResponse:
-                    await self.stream_queue.put(
-                        StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
-                    )
+                await task.fail(e)
 
             finally:
-                self.queue.task_done()
-
-                if self.queue.empty():
-                    self.status = LMSStatus.idle
-                    self._idle_event.set()
+                self.task_queue.task_done()
 
     async def process_task(self, task: LLMTask):
-        """Generate a story, collect character updates, and persist them atomically.
+        if isinstance(task, StoryCreationTask):
+            session_narrative_id = task.session_narrative_id
+            if task.prompt is None:
+                allowed_ids, prompt = await asyncio.to_thread(
+                    lambda: self.llm_service.create_story_prompt(
+                        session_narrative_id,
+                        task.user_input,
+                        return_allowed_ids=True,
+                    )
+                )
 
-        Story content is streamed while the model generates it. Once the complete
-        response validates, character update responses are generated and retained
-        in memory. The story and all character updates are written in one database
-        transaction only after every required response succeeds.
+                task.prompt = prompt
+                task.validation_context = self.llm_service.build_validation_context(allowed_ids)
 
-        Args:
-            task: Story-generation task to process.
-
-        Raises:
-            InvalidOperationError: If required task data is missing or the task
-                uses an unsupported response model.
-        """
-        if task.response_model == StoryCreationResponse:
-            self.status = LMSStatus.creating_story
             try:
                 parser = StreamJsonParser(task.validation_context)
-
                 loop = asyncio.get_running_loop()
+                stream_queue = task.stream_queue
 
                 def _run_stream():
                     model_response = self.llm.create_chat_completion(
@@ -375,8 +385,9 @@ class LocalModelService:
                         max_tokens=self.max_tokens,
                         temperature=self.temperature,
                         repeat_penalty=self.repeat_penalty,
-                        stream=True,
+                        stream=True
                     )
+
                     for chunk in model_response:
                         content = chunk["choices"][0]["delta"].get("content")
                         if content is None:
@@ -386,43 +397,56 @@ class LocalModelService:
                                 type=StreamQueueItemType.content,
                                 content=item
                             )
-                            loop.call_soon_threadsafe(self.stream_queue.put_nowait, queue_item)
+                            loop.call_soon_threadsafe(stream_queue.put_nowait, queue_item)
 
                 await asyncio.to_thread(_run_stream)
                 story_validated_data = parser.finish()
 
-                if task.user_input is None:
-                    raise InvalidOperationError(
-                        "user input is None in story creation"
+                character_ids = list(story_validated_data.involved_character_ids)
+                if character_ids:
+                    character_id = character_ids.pop()
+                    allowed_ids, prompt = await asyncio.to_thread(
+                        lambda: self.llm_service.create_character_update_prompt(
+                            character_id,
+                            story_validated_data,
+                            return_allowed_ids=True,
+                        )
                     )
-                if task.kwargs.get("session_narrative_id") is None:
-                    raise InvalidOperationError(
-                        "session narrative id is None in story creation"
+                    validation_context = self.llm_service.build_validation_context(allowed_ids)
+                    await self.task_queue.put(
+                        CharacterUpdateTask(
+                            priority=WAIT_PRIORITY,
+                            session_narrative_id=task.session_narrative_id,
+                            user_input=task.user_input,
+                            prompt=prompt,
+                            response_model=CharacterUpdateResponse,
+                            error_history="",
+                            stream_queue=task.stream_queue,
+                            validation_context=validation_context,
+                            max_retries=task.max_retries,
+                            target_character_id=character_id,
+                            remaining_character_ids=character_ids,
+                            story_data=story_validated_data,
+                            character_data=[]
+                        )
                     )
-                character_updates: list[tuple[int, CharacterUpdateResponse]] = []
-                for character_id in story_validated_data.involved_character_ids:
-                    character_update = await self._create_character_update(
-                        character_id,
-                        story_validated_data,
-                    )
-                    character_updates.append((character_id, character_update))
 
-                self.status = LMSStatus.updating_db
-                story_pushed_data = await asyncio.to_thread(
-                    lambda: self.llm_service.push_story_and_character_updates(
-                        task.kwargs["session_narrative_id"],
-                        task.user_input,
-                        story_validated_data,
-                        character_updates,
+                else:
+                    session_narrative_id = task.session_narrative_id
+                    story_pushed_data = await asyncio.to_thread(
+                        lambda: self.llm_service.push_story_creation_result(
+                            session_narrative_id=session_narrative_id,
+                            user_input=task.user_input,
+                            creation_result=story_validated_data
+                        )
                     )
-                )
 
-                await self.stream_queue.put(
-                    StreamQueueItem(
-                        type=StreamQueueItemType.done,
-                        content=story_pushed_data,
+                    await task.stream_queue.put(
+                        StreamQueueItem(
+                            type=StreamQueueItemType.done,
+                            content=story_pushed_data
+                        )
                     )
-                )
 
             except (ValidationError, InvalidModelResponseError) as e:
                 if isinstance(e, ValidationError):
@@ -439,29 +463,30 @@ class LocalModelService:
                 )
 
                 if task.retry_count < task.max_retries:
-                    await self.stream_queue.put(
+                    await task.stream_queue.put(
                         StreamQueueItem(
                             type=StreamQueueItemType.error_retry,
                             content=None
                         )
                     )
 
-                    await self.queue.put(
-                        LLMTask(
-                            user_input=task.user_input,
+                    await self.task_queue.put(
+                        StoryCreationTask(
+                            priority=WORK_PRIORITY,
+                            session_narrative_id=task.session_narrative_id,
                             prompt=task.prompt,
                             response_model=task.response_model,
-                            error_history=task.error_history + '\n' + feedback,
-                            kwargs=task.kwargs,
-                            yield_response_type=task.yield_response_type,
+                            error_history=task.error_history + "\n" + feedback,
+                            stream_queue=task.stream_queue,
                             validation_context=task.validation_context,
                             retry_count=task.retry_count + 1,
                             max_retries=task.max_retries,
+                            user_input=task.user_input
                         )
                     )
 
                 else:
-                    await self.stream_queue.put(
+                    await task.stream_queue.put(
                         StreamQueueItem(
                             type=StreamQueueItemType.error_fail,
                             content=None
@@ -469,97 +494,137 @@ class LocalModelService:
                     )
                     logger.error("LLM validation retry limit exceeded")
 
+        elif isinstance(task, CharacterUpdateTask):
+            try:
+                character_update_data = await asyncio.to_thread(
+                    lambda: self.generate_structured_output(
+                        task.prompt,
+                        CharacterUpdateResponse,
+                        max_retries=task.max_retries,
+                        validation_context=task.validation_context,
+                    )
+                )
+                character_data_list = task.character_data
+                character_data_list.append((task.target_character_id, character_update_data))
+                story_data = task.story_data
+
+                if task.remaining_character_ids:
+                    # schedule another character update
+                    remaining_character_ids = task.remaining_character_ids
+                    to_update_character_id = remaining_character_ids.pop()
+                    allowed_ids, prompt = await asyncio.to_thread(
+                        lambda: self.llm_service.create_character_update_prompt(
+                            to_update_character_id,
+                            story_data,
+                            return_allowed_ids=True
+                        )
+                    )
+                    validation_context = self.llm_service.build_validation_context(allowed_ids)
+                    await self.task_queue.put(
+                        CharacterUpdateTask(
+                            priority=WAIT_PRIORITY,
+                            session_narrative_id=task.session_narrative_id,
+                            user_input=task.user_input,
+                            prompt=prompt,
+                            response_model=CharacterUpdateResponse,
+                            error_history="",
+                            stream_queue=task.stream_queue,
+                            validation_context=validation_context,
+                            max_retries=task.max_retries,
+                            target_character_id=to_update_character_id,
+                            remaining_character_ids=remaining_character_ids,
+                            story_data=story_data,
+                            character_data=character_data_list
+                        )
+                    )
+
+                else:
+                    # update DB
+                    session_narrative_id = task.session_narrative_id
+                    story_pushed_data = await asyncio.to_thread(
+                        lambda: self.llm_service.push_story_and_character_updates(
+                            session_narrative_id,
+                            task.user_input,
+                            story_data,
+                            character_data_list
+                        )
+                    )
+
+                    await task.stream_queue.put(
+                        StreamQueueItem(
+                            type=StreamQueueItemType.done,
+                            content=story_pushed_data
+                        )
+                    )
+
+            except ExceedMaxRetriesError as e:
+                await task.stream_queue.put(
+                    StreamQueueItem(
+                        type=StreamQueueItemType.error_fail,
+                        content=None
+                    )
+                )
+                logger.error(f"LLM validation retry limit exceeded: {e}")
+
+        elif isinstance(task, GeneralTask):
+            max_tokens = task.max_tokens
+            temperature = task.temperature
+            repeat_penalty = task.repeat_penalty
+            requested_data = await asyncio.to_thread(
+                lambda: self.generate_structured_output(
+                    task.user_input,
+                    task.response_model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    repeat_penalty=repeat_penalty,
+                    max_retries=task.max_retries,
+                    validation_context=task.validation_context,
+                )
+            )
+
+            if not task.future.done():
+                task.future.set_result(requested_data)
+
         else:
-            raise InvalidOperationError(
-                f"Invalid task added to asyncio queue: {str(task.response_model)}"
-            )
+            raise InvalidOperationError(f"Unsupported task type: {type(task)}")
 
-    async def _create_character_update(
-        self,
-        session_character_id: int,
-        story_result: StoryCreationResponse,
-        max_retries: int = 3,
-    ) -> CharacterUpdateResponse:
-        """Generate and validate one character's response to a new story turn.
-
-        The prompt includes the unpersisted story result after the narrative's
-        stored turns. Schema validation failures are retried with feedback; other
-        model or prompt errors are propagated to abort the pending batch write.
-
-        Args:
-            session_character_id: Identifier of the character to update.
-            story_result: Newly generated story data used as the latest turn.
-            max_retries: Maximum number of validation retries.
-
-        Returns:
-            The validated character status, memory, and opinion changes.
-
-        Raises:
-            InvalidOperationError: If all validation attempts fail or no response
-                is produced.
-        """
-        self.status = LMSStatus.updating_character
-        allowed_ids, prompt = await asyncio.to_thread(
-            lambda: self.llm_service.create_character_update_prompt(
-                session_character_id,
-                story_result,
-                return_allowed_ids=True,
-            )
-        )
-        validation_context = self.llm_service.build_validation_context(allowed_ids)
-        return await asyncio.to_thread(
-            asyncio.run,
-            self.generate_structured_output(
-                prompt,
-                CharacterUpdateResponse,
-                max_retries=max_retries,
-                validation_context=validation_context,
-            ),
-        )
-
-    async def pull_stream_output(self) -> AsyncIterator[StreamQueueItem]:
-        """Consume the active generation's events until it succeeds or fails.
-
-        Call this after scheduling a story-generation task. Each yielded item is
-        identified by :attr:`StreamQueueItem.type`:
-
-        * ``content``: A complete, validated narration or dialogue item has just
-          been produced. ``content`` contains a ``StoryContentItem`` that can be
-          rendered or accumulated. It is streamed before persistence, so it is
-          provisional until a later ``done`` event arrives.
-        * ``error_retry``: The story response failed validation and the service
-          has queued a regenerated story attempt. ``content`` is ``None``. Keep
-          consuming the iterator to receive that attempt's output and eventual
-          terminal event. Character-response validation retries happen inside
-          the character update step and are not exposed as stream events.
-        * ``done``: Story generation and all required character updates succeeded,
-          and their database transaction committed. ``content`` contains the
-          resulting ``SessionTurnRetrieve``. This is the success signal for the
-          whole operation.
-        * ``error_fail``: The operation could not complete, including its
-          character updates or database write. ``content`` is ``None`` and the
-          story and character changes were not committed. Any earlier ``content``
-          events were provisional.
-
-        The iterator ends after ``done`` or ``error_fail``. In a consumer, handle
-        ``content`` for incremental display, continue after ``error_retry``, and
-        treat only ``done`` as successful completion. The method waits until an
-        event is available, so a producer must be active and eventually emit a
-        terminal event for iteration to finish.
-
-        Yields:
-            The next content, retry, completion, or failure event from the worker.
-        """
+    @staticmethod
+    async def pull_stream_output(stream_queue: asyncio.Queue[StreamQueueItem]) -> AsyncIterator[StreamQueueItem]:
         while True:
-            item = await self.stream_queue.get()
-            self.stream_queue.task_done()
+            item = await stream_queue.get()
+            stream_queue.task_done()
 
             yield item
 
             if item.type in {StreamQueueItemType.done, StreamQueueItemType.error_fail}:
                 break
 
-    async def generate_structured_output[T: BaseModel](
+    async def stream_story_creation(
+            self,
+            session_narrative_id: int,
+            user_input: str,
+    ) -> AsyncIterator[StreamQueueItem]:
+        stream_queue = await self.schedule_story_creation(
+            session_narrative_id,
+            user_input,
+        )
+        async for item in self.pull_stream_output(stream_queue):
+            yield item
+
+    async def start(self):
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self.worker())
+
+    async def stop(self):
+        if self._worker_task:
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
+            self._worker_task = None
+
+    def generate_structured_output[T: BaseModel](
         self,
         user_input: str,
         response_model: type[T],
@@ -594,7 +659,7 @@ class LocalModelService:
                     for err in e.errors()
                 )
                 if retry_count >= max_retries:
-                    raise InvalidOperationError(
+                    raise ExceedMaxRetriesError(
                         "Structured Generation validation retry limit exceeded."
                     ) from e
 

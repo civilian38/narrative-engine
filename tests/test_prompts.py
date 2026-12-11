@@ -53,7 +53,7 @@ from narrative_engine.prompts import (
 from narrative_engine.services.llm_service import LLMService
 
 
-def _create_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
+def _build_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
     monkeypatch.setattr(
         "narrative_engine.services.local_model_service.Llama",
         lambda **_: None,
@@ -62,12 +62,16 @@ def _create_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
         "narrative_engine.engine.resolve_model_path",
         lambda **_: str(tmp_path / "test-model.gguf"),
     )
-    engine = NarrativeEngine(
+    return NarrativeEngine(
         db_path=str(tmp_path / "test_narrative.db"),
         repo_id="test/model",
         **kwargs,
     )
-    engine.initialize()
+
+
+def _create_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
+    engine = _build_engine(tmp_path, monkeypatch, **kwargs)
+    asyncio.run(engine.initialize())
     return engine
 
 
@@ -143,7 +147,7 @@ def test_narrative_engine_resolves_supported_language_codes(
         assert engine.prompt_pack is expected_pack
         assert engine.local_model_service.llm_service.prompt_pack is expected_pack
     finally:
-        engine.close()
+        asyncio.run(engine.close())
 
 
 def test_narrative_engine_rejects_unsupported_language_before_model_resolution(
@@ -198,7 +202,7 @@ def test_narrative_engine_accepts_custom_prompt_pack_and_rejects_invalid_pack(
         assert isinstance(prompt, str)
         assert prompt.startswith("CUSTOM STORY INTRO")
     finally:
-        engine.close()
+        asyncio.run(engine.close())
 
     with pytest.raises(ConfigurationError, match="PromptPack"):
         NarrativeEngine(
@@ -492,76 +496,74 @@ def test_character_update_prompt_raises_when_required_opinion_missing(engine):
 
 
 def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatch):
-    engine = _create_engine(tmp_path, monkeypatch, language="ko")
-    try:
-        story, alice, bob = _seed_two_character_session(engine)
-        captured_prompts: list[str] = []
+    async def run():
+        async with _build_engine(tmp_path, monkeypatch, language="ko") as engine:
+            await engine.initialize()
+            story, alice, bob = _seed_two_character_session(engine)
+            captured_prompts: list[str] = []
 
-        class RetryFakeLlama:
-            def __init__(self):
-                self.story_calls = 0
+            class RetryFakeLlama:
+                def __init__(self):
+                    self.story_calls = 0
 
-            def create_chat_completion(self, **kwargs):
-                captured_prompts.append(kwargs["messages"][0]["content"])
-                if kwargs.get("stream"):
-                    self.story_calls += 1
-                    if self.story_calls == 1:
-                        # Trigger validation error via invalid speaker_id
-                        payload = json.dumps(
-                            {
-                                "contents": [
-                                    {
-                                        "kind": "Dialogue",
-                                        "speaker_name": "Unknown",
-                                        "speaker_id": 99999,
-                                        "content": "Invalid speaker",
-                                    }
-                                ],
-                                "event_summary": "Invalid speaker spoke.",
-                                "new_world_situation": "Updated",
-                                "involved_character_ids": [alice.id],
-                            }
-                        )
-                    else:
-                        payload = json.dumps(
-                            {
-                                "contents": [
-                                    {"kind": "Narration", "content": "문이 열렸다."}
-                                ],
-                                "event_summary": "등대 문이 열렸다.",
-                                "new_world_situation": "등대 문이 열렸다.",
-                                "involved_character_ids": [alice.id],
-                            }
-                        )
-                    return iter([{"choices": [{"delta": {"content": payload}}]}])
+                def create_chat_completion(self, **kwargs):
+                    captured_prompts.append(kwargs["messages"][0]["content"])
+                    if kwargs.get("stream"):
+                        self.story_calls += 1
+                        if self.story_calls == 1:
+                            # Trigger validation error via invalid speaker_id
+                            payload = json.dumps(
+                                {
+                                    "contents": [
+                                        {
+                                            "kind": "Dialogue",
+                                            "speaker_name": "Unknown",
+                                            "speaker_id": 99999,
+                                            "content": "Invalid speaker",
+                                        }
+                                    ],
+                                    "event_summary": "Invalid speaker spoke.",
+                                    "new_world_situation": "Updated",
+                                    "involved_character_ids": [alice.id],
+                                }
+                            )
+                        else:
+                            payload = json.dumps(
+                                {
+                                    "contents": [
+                                        {"kind": "Narration", "content": "문이 열렸다."}
+                                    ],
+                                    "event_summary": "등대 문이 열렸다.",
+                                    "new_world_situation": "등대 문이 열렸다.",
+                                    "involved_character_ids": [alice.id],
+                                }
+                            )
+                        return iter([{"choices": [{"delta": {"content": payload}}]}])
 
-                character_payload = json.dumps(
-                    {
-                        "new_status": "긴장한 채 안으로 들어선다.",
-                        "new_memory": "등대 문이 열리는 순간을 지켜봤다.",
-                        "opinion_alter": {"alter_data": []},
-                    }
-                )
-                return {"choices": [{"message": {"content": character_payload}}]}
+                    character_payload = json.dumps(
+                        {
+                            "new_status": "긴장한 채 안으로 들어선다.",
+                            "new_memory": "등대 문이 열리는 순간을 지켜봤다.",
+                            "opinion_alter": {"alter_data": []},
+                        }
+                    )
+                    return {"choices": [{"message": {"content": character_payload}}]}
 
-        engine.local_model_service.llm = RetryFakeLlama()
+            engine.local_model_service.llm = RetryFakeLlama()
 
-        async def collect():
-            return [
+            events = [
                 event
                 async for event in engine.stream_story_creation(
                     story.id,
                     "등대 문을 연다.",
                 )
             ]
+            assert any(e.type == StreamQueueItemType.error_retry for e in events)
+            assert events[-1].type == StreamQueueItemType.done
+            # Second story call must include Korean retry feedback.
+            assert "이전 JSON 응답이 스키마 검증에 실패했다." in captured_prompts[1]
 
-        events = asyncio.run(collect())
-        assert any(e.type == StreamQueueItemType.error_retry for e in events)
-        assert events[-1].type == StreamQueueItemType.done
-        # Second story call must include Korean retry feedback.
-        assert "이전 JSON 응답이 스키마 검증에 실패했다." in captured_prompts[1]
-    finally:
-        engine.close()
+    asyncio.run(run())
 
 
 def test_orm_models_removed_legacy_prompt_methods():
@@ -606,7 +608,7 @@ def test_default_context_and_max_tokens_config(tmp_path, monkeypatch):
         assert captured_llama_kwargs["n_ctx"] == 32768
         assert engine.local_model_service.max_tokens == 4096
     finally:
-        engine.close()
+        asyncio.run(engine.close())
 
 
 @pytest.mark.parametrize("language", ["en", "ko"])
@@ -702,72 +704,70 @@ def test_custom_prompt_pack_rejects_invalid_length_limits_fail_fast(
 
 
 def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path, monkeypatch):
-    engine = _create_engine(tmp_path, monkeypatch, language="ko")
-    try:
-        story, alice, _ = _seed_two_character_session(engine)
-        captured_prompts: list[str] = []
+    async def run():
+        async with _build_engine(tmp_path, monkeypatch, language="ko") as engine:
+            await engine.initialize()
+            story, alice, _ = _seed_two_character_session(engine)
+            captured_prompts: list[str] = []
 
-        class KoLengthFakeLlama:
-            def __init__(self):
-                self.story_calls = 0
-                self.char_calls = 0
+            class KoLengthFakeLlama:
+                def __init__(self):
+                    self.story_calls = 0
+                    self.char_calls = 0
 
-            def create_chat_completion(self, **kwargs):
-                captured_prompts.append(kwargs["messages"][0]["content"])
-                if kwargs.get("stream"):
-                    self.story_calls += 1
-                    # First attempt exceeds KO limit (200) while staying within global DB hard bound (400).
-                    summary = (
-                        "요" * (KO_PROMPT_PACK.max_turn_event_summary_length + 1)
-                        if self.story_calls == 1
-                        else "등대 문이 열렸다."
+                def create_chat_completion(self, **kwargs):
+                    captured_prompts.append(kwargs["messages"][0]["content"])
+                    if kwargs.get("stream"):
+                        self.story_calls += 1
+                        # First attempt exceeds KO limit (200) while staying within global DB hard bound (400).
+                        summary = (
+                            "요" * (KO_PROMPT_PACK.max_turn_event_summary_length + 1)
+                            if self.story_calls == 1
+                            else "등대 문이 열렸다."
+                        )
+                        payload = json.dumps(
+                            {
+                                "contents": [{"kind": "Narration", "content": "문이 열렸다."}],
+                                "event_summary": summary,
+                                "new_world_situation": "등대 문이 열렸다.",
+                                "involved_character_ids": [alice.id],
+                            }
+                        )
+                        return iter([{"choices": [{"delta": {"content": payload}}]}])
+
+                    self.char_calls += 1
+                    # First character update exceeds KO memory limit (250) while within global bound (500).
+                    memory = (
+                        "기" * (KO_PROMPT_PACK.max_memory_length + 1)
+                        if self.char_calls == 1
+                        else "등대 문이 열리는 순간을 지켜봤다."
                     )
-                    payload = json.dumps(
+                    character_payload = json.dumps(
                         {
-                            "contents": [{"kind": "Narration", "content": "문이 열렸다."}],
-                            "event_summary": summary,
-                            "new_world_situation": "등대 문이 열렸다.",
-                            "involved_character_ids": [alice.id],
+                            "new_status": "긴장한 채 안으로 들어선다.",
+                            "new_memory": memory,
+                            "opinion_alter": {"alter_data": []},
                         }
                     )
-                    return iter([{"choices": [{"delta": {"content": payload}}]}])
+                    return {"choices": [{"message": {"content": character_payload}}]}
 
-                self.char_calls += 1
-                # First character update exceeds KO memory limit (250) while within global bound (500).
-                memory = (
-                    "기" * (KO_PROMPT_PACK.max_memory_length + 1)
-                    if self.char_calls == 1
-                    else "등대 문이 열리는 순간을 지켜봤다."
-                )
-                character_payload = json.dumps(
-                    {
-                        "new_status": "긴장한 채 안으로 들어선다.",
-                        "new_memory": memory,
-                        "opinion_alter": {"alter_data": []},
-                    }
-                )
-                return {"choices": [{"message": {"content": character_payload}}]}
+            engine.local_model_service.llm = KoLengthFakeLlama()
 
-        engine.local_model_service.llm = KoLengthFakeLlama()
-
-        async def collect():
-            return [
+            events = [
                 event
                 async for event in engine.stream_story_creation(
                     story.id,
                     "등대 문을 연다.",
                 )
             ]
+            assert any(e.type == StreamQueueItemType.error_retry for e in events)
+            assert events[-1].type == StreamQueueItemType.done
+            # Story retry feedback must cite Korean limit (200).
+            assert f"at most {KO_PROMPT_PACK.max_turn_event_summary_length} characters" in captured_prompts[1]
+            # Character update retry feedback must cite Korean memory limit (250).
+            assert f"at most {KO_PROMPT_PACK.max_memory_length} characters" in captured_prompts[3]
 
-        events = asyncio.run(collect())
-        assert any(e.type == StreamQueueItemType.error_retry for e in events)
-        assert events[-1].type == StreamQueueItemType.done
-        # Story retry feedback must cite Korean limit (200).
-        assert f"at most {KO_PROMPT_PACK.max_turn_event_summary_length} characters" in captured_prompts[1]
-        # Character update retry feedback must cite Korean memory limit (250).
-        assert f"at most {KO_PROMPT_PACK.max_memory_length} characters" in captured_prompts[3]
-    finally:
-        engine.close()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("language", ["en", "ko"])

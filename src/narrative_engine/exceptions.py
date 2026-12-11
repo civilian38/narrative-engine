@@ -38,5 +38,9 @@ class ConfigurationError(NarrativeEngineError):
     """Raised when required application configuration is missing or invalid."""
 
 
+class ExceedMaxRetriesError(NarrativeEngineError):
+    """Raised when an exceeded max retries limit has been reached."""
+
+
 OuterAPIError = ExternalServiceError
 """Backward-compatible alias for ExternalServiceError."""

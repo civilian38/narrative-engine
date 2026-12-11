@@ -1,7 +1,7 @@
 import asyncio
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from narrative_engine.domain.models import DialogueType
 from narrative_engine.domain.schemas.llm_io import (
@@ -10,12 +10,17 @@ from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
 from narrative_engine.domain.schemas.session_dialogue import SessionDialogueCreate
+from narrative_engine.engine import NarrativeEngine
 from narrative_engine.exceptions import (
+    ExceedMaxRetriesError,
     ExternalServiceError,
     OuterAPIError,
 )
 from narrative_engine.services import local_model_service
-from narrative_engine.services.local_model_service import LLMTask
+from narrative_engine.services.local_model_service import (
+    StoryCreationTask,
+    USER_INPUT_PRIORITY,
+)
 
 
 def test_outer_api_error_remains_an_alias_for_external_service_error():
@@ -40,27 +45,26 @@ def _run_local_story_task(monkeypatch, model, *, max_retries=0):
         n_gpu_layers=0,
         n_ctx=128,
     )
-    task = LLMTask(
-        user_input="Continue the story.",
-        prompt="Return a story.",
-        response_model=StoryCreationResponse,
-        error_history="",
-        kwargs={"session_narrative_id": 1},
-        validation_context={"allowed_ids": set()},
-        max_retries=max_retries,
-    )
 
     async def run():
-        worker = asyncio.create_task(service.schedule_worker())
-        await service.queue.put(task)
+        stream_queue = asyncio.Queue()
+        task = StoryCreationTask(
+            priority=USER_INPUT_PRIORITY,
+            session_narrative_id=1,
+            user_input="Continue the story.",
+            prompt="Return a story.",
+            response_model=StoryCreationResponse,
+            error_history="",
+            stream_queue=stream_queue,
+            validation_context={"allowed_ids": set()},
+            max_retries=max_retries,
+        )
+        await service.start()
+        await service.task_queue.put(task)
         try:
-            return await asyncio.wait_for(service.stream_queue.get(), timeout=2)
+            return await asyncio.wait_for(stream_queue.get(), timeout=2)
         finally:
-            worker.cancel()
-            try:
-                await worker
-            except asyncio.CancelledError:
-                pass
+            await service.stop()
 
     return asyncio.run(run())
 
@@ -111,25 +115,10 @@ def test_local_model_character_update_retries_validation_failure(monkeypatch):
         n_gpu_layers=0,
         n_ctx=128,
     )
-    monkeypatch.setattr(
-        service.llm_service,
-        "create_character_update_prompt",
-        lambda *args, **kwargs: ([2], "Update this character."),
-    )
-
-    result = asyncio.run(
-        service._create_character_update(
-            1,
-            StoryCreationResponse.model_validate(
-                {
-                    "contents": [{"kind": "Narration", "content": "The gate opened."}],
-                    "event_summary": "The gate opened.",
-                    "new_world_situation": "The gate is open.",
-                    "involved_character_ids": [],
-                },
-                context={"allowed_ids": set()},
-            ),
-        )
+    result = service.generate_structured_output(
+        "Update this character.",
+        CharacterUpdateResponse,
+        validation_context={"allowed_ids": {2}},
     )
 
     assert isinstance(result, CharacterUpdateResponse)
@@ -137,6 +126,35 @@ def test_local_model_character_update_retries_validation_failure(monkeypatch):
     assert len(fake_model.messages) == 2
     assert fake_model.messages[0] == "Update this character."
     assert "failed schema validation" in fake_model.messages[1]
+
+
+def test_generate_structured_output_raises_exceed_max_retries_error(monkeypatch):
+    class AlwaysInvalidModel:
+        def __init__(self):
+            self.calls = 0
+
+        def create_chat_completion(self, **kwargs):
+            self.calls += 1
+            return {"choices": [{"message": {"content": '{"new_status": 123}'}}]}
+
+    fake_model = AlwaysInvalidModel()
+    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: fake_model)
+    service = local_model_service.LocalModelService(
+        database=None,
+        model_path="unused.gguf",
+        n_gpu_layers=0,
+        n_ctx=128,
+    )
+
+    with pytest.raises(ExceedMaxRetriesError, match="retry limit exceeded"):
+        service.generate_structured_output(
+            "Update this character.",
+            CharacterUpdateResponse,
+            max_retries=2,
+            validation_context={"allowed_ids": set()},
+        )
+
+    assert fake_model.calls == 3
 
 
 def test_local_model_discards_partial_character_updates_when_later_update_fails(engine, monkeypatch):
@@ -181,24 +199,25 @@ def test_local_model_discards_partial_character_updates_when_later_update_fails(
     )
 
     async def run_task():
-        worker = asyncio.create_task(service.schedule_worker())
-        await service.queue.put(LLMTask(
-            user_input="Open the gate.",
-            prompt="Continue the story.",
-            response_model=StoryCreationResponse,
-            error_history="",
-            kwargs={"session_narrative_id": story.id},
-            validation_context={"allowed_ids": {alice.id, bob.id}},
-            max_retries=0,
-        ))
+        stream_queue = asyncio.Queue()
+        await service.start()
+        await service.task_queue.put(
+            StoryCreationTask(
+                priority=USER_INPUT_PRIORITY,
+                session_narrative_id=story.id,
+                user_input="Open the gate.",
+                prompt="Continue the story.",
+                response_model=StoryCreationResponse,
+                error_history="",
+                stream_queue=stream_queue,
+                validation_context={"allowed_ids": {alice.id, bob.id}},
+                max_retries=0,
+            )
+        )
         try:
-            return [item async for item in service.pull_stream_output()]
+            return [item async for item in service.pull_stream_output(stream_queue)]
         finally:
-            worker.cancel()
-            try:
-                await worker
-            except asyncio.CancelledError:
-                pass
+            await service.stop()
 
     events = asyncio.run(run_task())
 
@@ -210,3 +229,61 @@ def test_local_model_discards_partial_character_updates_when_later_update_fails(
     assert engine.get_session_character(bob.id).status == "Calm"
     assert engine.list_session_character_memories_for_character(alice.id) == []
     assert engine.list_session_character_memories_for_character(bob.id) == []
+
+
+def test_engine_async_lifecycle_and_general_structured_output(tmp_path, monkeypatch):
+    class SummaryOutput(BaseModel):
+        mood: str
+        location: str
+
+    class FakeModel:
+        def __init__(self):
+            self.responses = iter([
+                '{"mood": 123}',
+                '{"mood": "tense", "location": "lighthouse"}',
+                '{"mood": 123}',
+                '{"mood": 456}',
+            ])
+
+        def create_chat_completion(self, **kwargs):
+            return {"choices": [{"message": {"content": next(self.responses)}}]}
+
+    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
+
+    async def run():
+        async with NarrativeEngine(
+            db_path=str(tmp_path / "async_test.db"),
+            repo_id="test/model",
+        ) as engine:
+            await engine.initialize()
+            assert engine.local_model_service._worker_task is not None
+            assert not engine.local_model_service._worker_task.done()
+
+            result = await engine.generate_structured_output(
+                user_input="Summarize the scene.",
+                response_model=SummaryOutput,
+                max_retries=1,
+            )
+            assert result == SummaryOutput(mood="tense", location="lighthouse")
+
+            with pytest.raises(ExceedMaxRetriesError):
+                await engine.generate_structured_output(
+                    user_input="Summarize again.",
+                    response_model=SummaryOutput,
+                    max_retries=1,
+                )
+
+            # Prompt construction failure on missing session produces error_fail.
+            events = [
+                event
+                async for event in engine.stream_story_creation(99999, "Continue.")
+            ]
+            assert [event.type for event in events] == [StreamQueueItemType.error_fail]
+
+        assert engine.local_model_service._worker_task is None
+
+    asyncio.run(run())

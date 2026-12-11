@@ -34,7 +34,7 @@ SessionNarrative (title, world_description, situation, user_note)
 
 ### Important Domain Rules
 
-- **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or `InvalidOperationError` will be raised.
+- **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or prompt construction will fail (`InvalidOperationError`, delivered as an `error_fail` stream event).
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
 - **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
@@ -46,14 +46,14 @@ SessionNarrative (title, world_description, situation, user_note)
 
 ## How Story Generation Works
 
-Calling `stream_story_creation(session_narrative_id, user_input)` runs a background pipeline and yields `StreamQueueItem` events with the following `StreamQueueItemType` values:
+Calling `stream_story_creation(session_narrative_id, user_input)` schedules a story turn on the background LLM worker (started by `await engine.initialize()`) and yields `StreamQueueItem` events with the following `StreamQueueItemType` values:
 
 1. **`content`** (`StoryContentItem`: `NarrationOutput` or `DialogueOutput`) — Emitted incrementally as each complete narration or dialogue item is parsed and validated from the model stream. These items are **provisional** until a `done` event arrives.
 2. **`error_retry`** (`content=None`) — Emitted if the story response failed schema/ID validation and the engine automatically queued a retry with error feedback. Keep consuming the iterator.
 3. **`done`** (`SessionTurnRetrieve`) — Terminal success event. Story generation and all involved character updates succeeded, and the entire turn + state update committed atomically to SQLite.
-4. **`error_fail`** (`content=None`) — Terminal failure event. Either story generation, a character update, or persistence failed; nothing was committed to the database.
+4. **`error_fail`** (`content=None`) — Terminal failure event. Either prompt construction, story generation, a character update, or persistence failed; nothing was committed to the database.
 
-Always consume the async iterator until `done` or `error_fail`. Closing it early cancels the background worker created for that call.
+Always consume the async iterator until `done` or `error_fail`, and use `async with NarrativeEngine(...) as engine:` (or call `await engine.close()`) on the same event loop to drain pending tasks and shut down the worker cleanly.
 
 ## Prompt Languages & Custom Prompt Packs
 
@@ -114,15 +114,15 @@ from narrative_engine.engine import NarrativeEngine
 
 
 async def run() -> None:
-    with NarrativeEngine(
+    async with NarrativeEngine(
         db_path="narrative.db",  # Or ":memory:" for an ephemeral SQLite DB
         repo_id="unsloth/gemma-4-E4B-it-GGUF",
         model_filename="gemma-4-E4B-it-Q8_0.gguf",
         model_revision="main",
         language="en",  # Default: "en" (built-in options: "en", "ko")
     ) as engine:
-        # Apply Alembic migrations before any database operation.
-        engine.initialize()
+        # Apply Alembic migrations and start the background LLM worker.
+        await engine.initialize()
 
         # 1. Author reusable templates.
         template = engine.create_template_narrative(
@@ -203,11 +203,12 @@ class SceneSummary(BaseModel):
 
 
 async def main() -> None:
-    with NarrativeEngine(
+    async with NarrativeEngine(
         ":memory:",
         repo_id="unsloth/gemma-4-E4B-it-GGUF",
         model_filename="gemma-4-E4B-it-Q8_0.gguf",
     ) as engine:
+        await engine.initialize()
         result = await engine.generate_structured_output(
             user_input="Summarize a tense midnight meeting inside an abandoned lighthouse.",
             response_model=SceneSummary,
@@ -249,7 +250,7 @@ engine = NarrativeEngine(
 
 | Category | Methods |
 | --- | --- |
-| **Lifecycle** | `initialize()`, `close()`, context manager (`with NarrativeEngine(...) as engine:`) |
+| **Lifecycle** | `await initialize()`, `await close()`, async context manager (`async with NarrativeEngine(...) as engine:`) |
 | **Narrative Templates** | `create_template_narrative`, `get_template_narrative`, `list_template_narratives`, `update_template_narrative`, `delete_template_narrative` |
 | **Character Templates** | `create_template_character`, `get_template_character`, `list_template_characters`, `update_template_character`, `delete_template_character` |
 | **Session Narratives** | `create_session_narrative`, `get_session_narrative`, `list_session_narratives`, `update_session_narrative`, `delete_session_narrative` |
@@ -265,7 +266,8 @@ engine = NarrativeEngine(
 Domain and service errors inherit from `NarrativeEngineError` in `narrative_engine.exceptions`:
 
 - `ResourceNotFoundError` — Requested record ID does not exist.
-- `InvalidOperationError` — Operation violates a domain invariant (e.g. duplicate or self-directed opinion, cross-session reference, deleting a character referenced by dialogue, missing opinions during prompt construction, or retry limit exceeded).
+- `InvalidOperationError` — Operation violates a domain invariant (e.g. duplicate or self-directed opinion, cross-session reference, deleting a character referenced by dialogue, or missing opinions during prompt construction).
+- `ExceedMaxRetriesError` — Structured model output failed validation after exhausting the configured retry limit.
 - `InvalidModelResponseError` — Model output is malformed or fails validation.
 - `ExternalServiceError` / `ConfigurationError` — External service failure or missing configuration.
 

@@ -5,7 +5,6 @@ narrative templates, playable session states, character relationships and
 memories, story turns, and local LLM-backed story generation.
 """
 
-import asyncio
 from types import TracebackType
 from pydantic import BaseModel
 from typing import Any, AsyncIterator, Self
@@ -72,9 +71,9 @@ class NarrativeEngine:
     sessions from them, and stream new story turns that atomically update the
     world situation and involved characters' states, memories, and opinions.
 
-    Use the engine as a context manager or call :meth:`close` explicitly when
-    finished, and call :meth:`initialize` before performing database operations
-    on a new database.
+    Use the engine as an async context manager (``async with``) or call
+    :meth:`close` explicitly when finished, and await :meth:`initialize` before
+    performing database or LLM operations.
 
     Attributes:
         database: SQLite database wrapper managing connections and migrations.
@@ -113,8 +112,9 @@ class NarrativeEngine:
         Resolves the active prompt pack first (failing fast on invalid language
         configuration before downloading or loading any model), then resolves
         the requested Hugging Face GGUF model and loads it into the local model
-        service. Database migrations are not run automatically; call
-        :meth:`initialize` before querying a new database.
+        service. Database migrations and the background LLM worker are not
+        started automatically; await :meth:`initialize` before querying a new
+        database or running model generation.
 
         Args:
             db_path: Filesystem path to the SQLite database file, or
@@ -174,29 +174,34 @@ class NarrativeEngine:
             prompt_pack=self.prompt_pack,
         )
 
-    def initialize(self) -> None:
-        """Apply pending Alembic database migrations up to the latest revision."""
+    async def initialize(self) -> None:
+        """Apply pending Alembic database migrations and start the LLM worker."""
         self.database.migrate()
+        await self.local_model_service.start()
 
-    def close(self) -> None:
-        """Dispose of the database engine and release its connections."""
+    async def close(self) -> None:
+        """Drain pending LLM tasks, stop the worker, and close the database."""
+        worker_task = self.local_model_service._worker_task
+        if worker_task is not None and not worker_task.done():
+            await self.local_model_service.task_queue.join()
+        await self.local_model_service.stop()
         self.database.close()
 
-    def __enter__(self) -> Self:
-        """Enter the runtime context and return this engine instance.
+    async def __aenter__(self) -> Self:
+        """Enter the async runtime context and return this engine instance.
 
         Returns:
             This :class:`NarrativeEngine` instance.
         """
         return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
+    async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_value: BaseException | None,
+            traceback: TracebackType | None,
     ) -> None:
-        """Exit the runtime context and close database resources.
+        """Exit the async runtime context and release worker and database resources.
 
         Args:
             exc_type: Exception class if an exception occurred within the
@@ -206,7 +211,7 @@ class NarrativeEngine:
             traceback: Traceback object if an exception occurred, otherwise
                 ``None``.
         """
-        self.close()
+        await self.close()
 
     # Narrative templates
 
@@ -1342,14 +1347,14 @@ class NarrativeEngine:
     ) -> AsyncIterator[StreamQueueItem]:
         """Generate a story turn and yield its progress and terminal events.
 
-        The method starts a background worker, schedules the requested story,
-        and yields events from the local model service until it reports
-        completion or failure. A ``done`` event means the new turn, world
-        situation, and all involved character updates (status, memories, and
-        opinions) were committed atomically; an ``error_fail`` event means the
-        operation did not complete and no changes were persisted. Consume the
-        iterator through a terminal event; closing it early cancels the worker
-        created for this call.
+        Requires :meth:`initialize` to have started the background LLM worker
+        on the active event loop. Schedules the requested story turn on the
+        local model service queue and yields events until it reports completion
+        or failure. A ``done`` event means the new turn, world situation, and
+        all involved character updates (status, memories, and opinions) were
+        committed atomically; an ``error_fail`` event means the operation did
+        not complete (including prompt construction, model, validation, or
+        persistence errors) and no changes were persisted.
 
         Args:
             session_narrative_id: Identifier of the session narrative to
@@ -1361,31 +1366,11 @@ class NarrativeEngine:
             story content (``content``), validation retry notices
             (``error_retry``), or a terminal success (``done``) or failure
             (``error_fail``) result.
-
-        Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``session_narrative_id``.
-            InvalidOperationError: If prompt construction fails because a
-                session character is missing required opinions toward other
-                characters in the session.
         """
         service = self.local_model_service
-        worker = asyncio.create_task(service.schedule_worker())
-        try:
-            await service.schedule_story_creation(
-                session_narrative_id,
-                user_input,
-            )
-            async for event in service.pull_stream_output():
-                yield event
 
-            await service.queue.join()
-        finally:
-            worker.cancel()
-            try:
-                await worker
-            except asyncio.CancelledError:
-                pass
+        async for item in service.stream_story_creation(session_narrative_id, user_input):
+            yield item
 
     async def generate_structured_output[T: BaseModel](
         self,
@@ -1397,12 +1382,14 @@ class NarrativeEngine:
         max_retries: int = 3,
         validation_context: Any | None = None,
     ) -> T:
-        """Generate and validate a structured response with the local model.
+        """Generate and validate a structured response via the background LLM worker.
 
-        The model call runs in a worker thread so it does not block the caller's
-        event loop. Output is constrained to the JSON schema of
-        ``response_model``, retried with validation feedback on schema errors,
-        and returned without being persisted to the database.
+        Requires :meth:`initialize` to have started the background LLM worker
+        on the active event loop. Schedules a general structured-generation
+        task on the local model service priority queue, constrains output to
+        the JSON schema of ``response_model``, retries with validation feedback
+        on schema errors, and returns the validated result without persisting
+        to the database.
 
         Args:
             user_input: Prompt text sent to the local language model.
@@ -1424,18 +1411,15 @@ class NarrativeEngine:
             output.
 
         Raises:
-            InvalidOperationError: If the model fails to produce a valid
+            ExceedMaxRetriesError: If the model fails to produce a valid
                 response after ``max_retries`` retries.
         """
-        return await asyncio.to_thread(
-            asyncio.run,
-            self.local_model_service.generate_structured_output(
-                user_input,
-                response_model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                repeat_penalty=repeat_penalty,
-                max_retries=max_retries,
-                validation_context=validation_context,
-            ),
+        return await self.local_model_service.schedule_general_task(
+            user_input=user_input,
+            response_model=response_model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            repeat_penalty=repeat_penalty,
+            max_retries=max_retries,
+            validation_context=validation_context,
         )

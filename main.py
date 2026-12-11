@@ -21,7 +21,7 @@ from narrative_engine.domain.models import (
     SessionNarrative,
     SessionTurn,
 )
-from narrative_engine.services.local_model_service import (
+from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
 from narrative_engine.engine import NarrativeEngine
@@ -373,6 +373,32 @@ def print_prompt_token_diagnostics(
     )
 
 
+def format_raw_model_output(raw_text: str) -> tuple[str, bool]:
+    """Pretty-print raw model JSON text without altering its values.
+
+    Returns a ``(formatted_text, is_valid_json)`` tuple. When ``raw_text`` is
+    not valid JSON (for example, truncated or malformed output), the original
+    raw text is returned unchanged.
+    """
+    if not raw_text:
+        return "(빈 응답)", False
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return raw_text, False
+
+    return json.dumps(parsed, ensure_ascii=False, indent=2), True
+
+
+def _extract_schema_title(kwargs: dict) -> str:
+    response_format = kwargs.get("response_format") or {}
+    schema = response_format.get("schema") if isinstance(response_format, dict) else None
+    if isinstance(schema, dict):
+        return str(schema.get("title", "Unknown"))
+    return "Unknown"
+
+
 def attach_prompt_printer(engine: NarrativeEngine) -> None:
     """Wrap the local LLM call so every prompt sent to the model is printed."""
     llm = engine.local_model_service.llm
@@ -387,13 +413,7 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
         if messages is None and args:
             messages = args[0]
 
-        response_format = kwargs.get("response_format") or {}
-        schema = response_format.get("schema") if isinstance(response_format, dict) else None
-        schema_title = (
-            schema.get("title", "Unknown")
-            if isinstance(schema, dict)
-            else "Unknown"
-        )
+        schema_title = _extract_schema_title(kwargs)
         total_prompt_tokens = sum(
             token_counter(message.get("content", ""))
             for message in (messages or [])
@@ -414,23 +434,86 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
     llm.create_chat_completion = wrapped_create_chat_completion
 
 
-def main(
+def attach_raw_output_printer(engine: NarrativeEngine) -> None:
+    """Wrap the local LLM call so every raw model output is formatted and printed."""
+    llm = engine.local_model_service.llm
+    token_counter = make_token_counter(engine)
+    original_create_chat_completion = llm.create_chat_completion
+    call_count = 0
+
+    def print_raw_output(
+        call_index: int,
+        schema_title: str,
+        mode: str,
+        raw_text: str,
+    ) -> None:
+        formatted_text, is_valid_json = format_raw_model_output(raw_text)
+        output_tokens = token_counter(raw_text) if raw_text else 0
+        format_note = "" if is_valid_json else " | raw (invalid JSON)"
+        print(
+            f"\n========== [LLM Raw 출력 #{call_index} | {schema_title} | "
+            f"{mode} | {output_tokens} tokens{format_note}] =========="
+        )
+        print(formatted_text)
+        print("=" * 64)
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        current_call = call_count
+        schema_title = _extract_schema_title(kwargs)
+
+        response = original_create_chat_completion(*args, **kwargs)
+
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            message = choices[0].get("message", {}) if choices else {}
+            raw_text = message.get("content") or ""
+            print_raw_output(current_call, schema_title, "non-stream", raw_text)
+            return response
+
+        def stream_wrapper():
+            chunks: list[str] = []
+            try:
+                for chunk in response:
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        content = choices[0].get("delta", {}).get("content")
+                        if content is not None:
+                            chunks.append(content)
+                    yield chunk
+            finally:
+                print_raw_output(
+                    current_call,
+                    schema_title,
+                    "stream",
+                    "".join(chunks),
+                )
+
+        return stream_wrapper()
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+
+
+async def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
     model_revision: str = MODEL_REVISION,
 ) -> None:
     # An in-memory database keeps this diagnostic example repeatable.
-    with NarrativeEngine(
+    async with NarrativeEngine(
         ":memory:",
         repo_id=repo_id,
         model_filename=model_filename,
         model_revision=model_revision,
         language="ko",
     ) as engine:
-        engine.initialize()
+        await engine.initialize()
 
         # uncomment to see prompt
         # attach_prompt_printer(engine)
+        # uncomment to see formatted raw model output
+        # attach_raw_output_printer(engine)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -685,8 +768,10 @@ def main(
             )
         }
 
-        turn_id, total_seconds = asyncio.run(
-            stream_story_turn(engine, story.id, user_input)
+        turn_id, total_seconds = await stream_story_turn(
+            engine,
+            story.id,
+            user_input,
         )
         if turn_id is None:
             print("\nDB 저장 결과: 생성된 이야기가 없어 확인할 SessionTurn이 없습니다.")
@@ -698,4 +783,4 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
