@@ -51,7 +51,7 @@ class _AttributeOverrideProxy:
 
 
 class PromptBuilder:
-    """Assemble localized story, character-update, and retry prompts."""
+    """Assemble localized prompts and compute context-budget token metrics."""
 
     def __init__(self, prompt_pack: PromptPack):
         self.prompt_pack = prompt_pack
@@ -242,11 +242,7 @@ class PromptBuilder:
         return "\n".join(result)
 
     def format_turn_summary(self, turn: SessionTurn) -> str:
-        """Render a single older turn as a dry objective event summary.
-
-        Falls back to the full turn dialogue if ``event_summary`` is empty
-        (for example, turns persisted prior to event summaries).
-        """
+        """Render a turn as an objective ``event_summary``, falling back to full turn text if empty."""
         summary = (turn.event_summary or "").strip()
         if not summary:
             return self.format_turn(turn, include_user_input=False)
@@ -263,18 +259,12 @@ class PromptBuilder:
         cutoff_index: int = 0,
         pre_cutoff_summary: str | None = None,
     ) -> str:
-        """Render persisted story turns with optional pre-cutoff and older-turn summaries.
+        """Render story turns with optional pre-cutoff and older-turn summaries.
 
-        When ``cutoff_index > 0``, turns with ``turn_index < cutoff_index`` are
-        omitted and replaced by ``pre_cutoff_summary`` (when non-empty). When
-        ``cutoff_index == 0``, ``pre_cutoff_summary`` is ignored and all turns
-        are included.
-
-        Among the remaining post-cutoff turns, when ``recent_full_turns`` is
-        ``None``, every turn is rendered verbatim. Otherwise, the most recent
-        ``recent_full_turns`` turns are rendered verbatim while earlier
-        post-cutoff turns are rendered as dry objective ``event_summary``
-        entries.
+        If ``cutoff_index > 0``, turns before it are replaced by ``pre_cutoff_summary``
+        (when non-empty). For remaining turns, ``recent_full_turns=None`` renders all
+        verbatim; otherwise only the most recent ``recent_full_turns`` stay verbatim
+        and earlier ones use ``event_summary``.
         """
         pack = self.prompt_pack
         parts: list[str] = []
@@ -393,14 +383,10 @@ class PromptBuilder:
         character: SessionCharacter,
         story_result: StoryCreationResponse,
     ) -> tuple[list[int], str]:
-        """Build a perspective-isolated character-update prompt.
+        """Build a perspective-isolated character-update prompt and return ``(allowed_target_ids, prompt)``.
 
-        Sections shared across all characters in the same turn (instructions,
-        world state, optional user note, story history, current turn, and
-        output rules) are placed first so future batched character updates can
-        maximize shared-prefix KV-cache reuse. Character-specific data
-        (profile, status, opinions, memories, and allowed target IDs) follows
-        at the end.
+        Places turn-wide shared context first (for KV-cache prefix reuse) and
+        character-specific data (profile, memories, status, opinions, allowed IDs) last.
         """
         pack = self.prompt_pack
         story = character.session_narrative
@@ -637,11 +623,9 @@ class PromptBuilder:
         story_cutoff_index: int | None = None,
         pre_cutoff_story_summary: str | None | object = _UNSET,
     ) -> int:
-        """Estimate next-turn story context usage including output, input delta, and safety margin.
+        """Estimate next-turn story context tokens (prompt + output + input delta + safety margin).
 
-        By default ``user_input`` is empty and ``projected_user_input_tokens`` accounts
-        for the upcoming turn's user input. Callers supplying an actual ``user_input``
-        may pass ``projected_user_input_tokens=0``.
+        Pass ``projected_user_input_tokens=0`` when supplying an actual ``user_input``.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -678,11 +662,9 @@ class PromptBuilder:
         memory_cutoff_index: int | None = None,
         pre_cutoff_memory_summary: str | None | object = _UNSET,
     ) -> int:
-        """Estimate next-turn character-update context usage including output, turn delta, and margin.
+        """Estimate next-turn character-update tokens (prompt + output + turn delta + safety margin).
 
-        By default ``story_result`` is ``None`` and ``projected_next_turn_tokens`` accounts
-        for the upcoming generated turn contents. Callers supplying an actual
-        ``story_result`` may pass ``projected_next_turn_tokens=0``.
+        Pass ``projected_next_turn_tokens=0`` when supplying an actual ``story_result``.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -718,14 +700,10 @@ class PromptBuilder:
         projected_user_input_tokens: int = PROJECTED_STORY_USER_INPUT_TOKENS,
         min_verbatim_turns: int = STORY_MIN_VERBATIM_TURNS,
     ) -> int:
-        """Find the smallest ``story_cutoff_index`` that brings projected tokens to ``target_context_ratio``.
+        """Return the smallest ``story_cutoff_index`` fitting within ``int(n_ctx * target_context_ratio)``.
 
-        Starts from the narrative's current ``story_cutoff_index``. If the current
-        projected token usage is already at or below ``int(n_ctx * target_context_ratio)``,
-        the current ``story_cutoff_index`` is returned unchanged. Otherwise, the cutoff
-        is incremented by 1 while assuming ``pre_cutoff_story_summary`` fills the active
-        ``PromptPack.max_story_summary_length`` until the target budget is reached or the
-        ``min_verbatim_turns`` floor is hit.
+        Advances from the current cutoff while assuming a max-length pre-cutoff
+        summary, stopping at ``min_verbatim_turns`` if the target cannot be met.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,
@@ -799,14 +777,10 @@ class PromptBuilder:
         projected_next_turn_tokens: int = PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
         min_verbatim_memories: int = CHARACTER_MIN_VERBATIM_MEMORIES,
     ) -> int:
-        """Find the smallest ``memory_cutoff_index`` that brings projected tokens to ``target_context_ratio``.
+        """Return the smallest ``memory_cutoff_index`` fitting within ``int(n_ctx * target_context_ratio)``.
 
-        Starts from the character's current ``memory_cutoff_index``. If the current
-        projected token usage is already at or below ``int(n_ctx * target_context_ratio)``,
-        the current ``memory_cutoff_index`` is returned unchanged. Otherwise, the cutoff
-        is incremented by 1 while assuming ``pre_cutoff_memory_summary`` fills the active
-        ``PromptPack.max_memory_summary_length`` until the target budget is reached or the
-        ``min_verbatim_memories`` floor is hit.
+        Advances from the current cutoff while assuming a max-length pre-cutoff
+        summary, stopping at ``min_verbatim_memories`` if the target cannot be met.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,

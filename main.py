@@ -374,12 +374,7 @@ def print_prompt_token_diagnostics(
 
 
 def format_raw_model_output(raw_text: str) -> tuple[str, bool]:
-    """Pretty-print raw model JSON text without altering its values.
-
-    Returns a ``(formatted_text, is_valid_json)`` tuple. When ``raw_text`` is
-    not valid JSON (for example, truncated or malformed output), the original
-    raw text is returned unchanged.
-    """
+    """Pretty-print raw JSON text, returning ``(text, is_valid_json)``."""
     if not raw_text:
         return "(빈 응답)", False
 

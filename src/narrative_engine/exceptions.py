@@ -39,7 +39,7 @@ class ConfigurationError(NarrativeEngineError):
 
 
 class ExceedMaxRetriesError(NarrativeEngineError):
-    """Raised when an exceeded max retries limit has been reached."""
+    """Raised when the maximum number of retry attempts is exceeded."""
 
 
 OuterAPIError = ExternalServiceError

@@ -24,8 +24,8 @@ TemplateNarrative (world_description, initial_situation)
        │
        │  create_session_narrative() snapshots world & clones characters
        ▼
-SessionNarrative (title, world_description, situation, user_note)
- ├── SessionCharacter (name, background_description, status)
+SessionNarrative (title, world_description, situation, user_note, story_cutoff_index, pre_cutoff_story_summary)
+ ├── SessionCharacter (name, background_description, status, memory_cutoff_index, pre_cutoff_memory_summary)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
  └── SessionTurn (turn_index, user_input, event_summary)
@@ -43,6 +43,8 @@ SessionNarrative (title, world_description, situation, user_note)
   - Character `memory`: **1–500** chars (`"en"` / DB hard bound), **1–250** chars (`"ko"` LLM output).
   - Turn `event_summary`: up to **400** chars (`"en"` / DB hard bound; `1–400` in `"en"` LLM output, `1–200` in `"ko"` LLM output).
   - Character `opinion`: **1–300** chars (`"en"` / DB hard bound), **1–150** chars (`"ko"` LLM output).
+  - Pre-cutoff story summary (`pre_cutoff_story_summary`): up to **1,200** chars (`"en"` / DB hard bound), **700** chars (`"ko"` `PromptPack` limit).
+  - Pre-cutoff memory summary (`pre_cutoff_memory_summary`): up to **900** chars (`"en"` / DB hard bound), **500** chars (`"ko"` `PromptPack` limit).
 
 ## How Story Generation Works
 
@@ -61,7 +63,8 @@ Prompt assembly is decoupled from the ORM models into `narrative_engine.prompts`
 
 - **Built-in languages**: `"en"` (default) and `"ko"`. Regional tags sharing a supported primary language subtag (such as `"en-US"` or `"ko-KR"`) are resolved automatically.
 - **Fail-fast validation**: Unsupported language codes or invalid `prompt_pack` values raise `ConfigurationError` immediately before resolving or downloading a GGUF model.
-- **Batch-friendly character update ordering & story history**: Story creation prompts render all persisted turns verbatim (without `event_summary` compression) and rely on each character's current `status` and `opinions` (omitting raw character memories). Character-update prompts keep the 2 most recent persisted turns verbatim and compress older turns into dry objective `event_summary` lines, placing turn-wide shared context (instructions, world state, tiered story history, current turn, and output rules) before character-specific data (background, memories that shaped their current state, status, opinions, and allowed IDs) to maximize shared-prefix KV-cache reuse.
+- **Cutoff-aware history & batch-friendly character updates**: When `story_cutoff_index > 0`, turns before the cutoff are replaced by `pre_cutoff_story_summary`. Story creation prompts render all post-cutoff turns verbatim and rely on each character's current `status` and `opinions` (omitting raw memories). Character-update prompts keep the 2 most recent post-cutoff turns verbatim, compress earlier post-cutoff turns into `event_summary` lines, apply `memory_cutoff_index` / `pre_cutoff_memory_summary` to character memories, and place turn-wide shared context before character-specific data to maximize KV-cache prefix reuse.
+- **Context-budget & cutoff helpers**: `PromptBuilder` provides tokenizer-backed helpers (`count_*_prompt_tokens`, `estimate_*_projected_tokens`, `find_target_story_cutoff_index`, `find_target_character_memory_cutoff_index`) to measure prompt size against `n_ctx` and compute target compaction cutoffs.
 - **Custom languages or styles**: Pass a custom `PromptPack` (for example, derived from `EN_PROMPT_PACK` or `KO_PROMPT_PACK` with `dataclasses.replace`) via `prompt_pack=...` to override the built-in templates:
 
 ```python
@@ -253,8 +256,8 @@ engine = NarrativeEngine(
 | **Lifecycle** | `await initialize()`, `await close()`, async context manager (`async with NarrativeEngine(...) as engine:`) |
 | **Narrative Templates** | `create_template_narrative`, `get_template_narrative`, `list_template_narratives`, `update_template_narrative`, `delete_template_narrative` |
 | **Character Templates** | `create_template_character`, `get_template_character`, `list_template_characters`, `update_template_character`, `delete_template_character` |
-| **Session Narratives** | `create_session_narrative`, `get_session_narrative`, `list_session_narratives`, `update_session_narrative`, `delete_session_narrative` |
-| **Session Characters** | `create_session_character`, `get_session_character`, `list_session_characters`, `update_session_character`, `delete_session_character` |
+| **Session Narratives** | `create_session_narrative`, `get_session_narrative`, `list_session_narratives`, `update_session_narrative`, `update_session_narrative_story_compaction`, `delete_session_narrative` |
+| **Session Characters** | `create_session_character`, `get_session_character`, `list_session_characters`, `update_session_character`, `update_session_character_memory_compaction`, `delete_session_character` |
 | **Character Opinions** | `create_session_character_opinion`, `get_session_character_opinion`, `list_session_character_opinions`, `update_session_character_opinion`, `delete_session_character_opinion` |
 | **Character Memories** | `create_session_character_memory`, `get_session_character_memory`, `list_session_character_memories_for_character`, `list_session_character_memories_for_turn`, `update_session_character_memory`, `delete_session_character_memory` |
 | **Story Turns** | `create_session_turn`, `get_session_turn`, `list_session_turns`, `update_session_turn`, `delete_session_turn` |
@@ -306,7 +309,7 @@ narrative_engine/
 
 ### Run the Diagnostic Example
 
-`main.py` creates an in-memory database, seeds a sample story and characters, streams one full turn through a local GGUF model, and prints timing metrics and resulting database records:
+`main.py` creates an in-memory database, seeds a sample story, characters, prior turns, and pre-cutoff summaries, streams one turn through a local GGUF model, and prints timing metrics, resulting database records, and next-turn prompt token/cutoff diagnostics:
 
 ```bash
 uv run python main.py
@@ -322,9 +325,8 @@ uv run python -m pytest tests/ -v
 
 ## Planned Features
 
-The following context-management and summarization features are planned for upcoming releases (baseline constants and ratios are pre-documented in `src/narrative_engine/config.py`):
+The database schema, compaction update APIs (`update_session_narrative_story_compaction`, `update_session_character_memory_compaction`), cutoff-aware prompt rendering, per-language summary limits, and `PromptBuilder` token-budgeting / cutoff-search helpers are already implemented. The following automated compaction workflows are planned for upcoming releases (constants are defined in `src/narrative_engine/config.py`):
 
-- **Story History Cutoff & Block Summarization**: Introduce a verbatim-turn cutoff in story-creation prompts so recent turns stay verbatim (preserving at least `STORY_MIN_VERBATIM_TURNS`) while older turns before the cutoff are summarized by the LLM into reusable summary blocks (up to `1,200` chars for `"en"` / `700` chars planned for `"ko"` per block). When accumulated story summary blocks exceed `STORY_SUMMARY_MAX_BUDGET_RATIO` (`25%` of usable input budget), the oldest summary blocks will be hierarchically merged.
-- **Character Memory Cutoff & Block Summarization**: Apply the same verbatim cutoff and LLM block summarization to per-character memories in character-update prompts (preserving at least `CHARACTER_MIN_VERBATIM_MEMORIES` verbatim memories; up to `900` chars for `"en"` / `500` chars planned for `"ko"` per block, capped at `MEMORY_SUMMARY_MAX_BUDGET_RATIO` = `15%` of usable input budget). Character updates will also reuse story summary blocks in `Story So Far` to keep the shared KV-cache prefix bounded over long sessions.
-- **`N_CTX`-Aware Dynamic Context Budgeting**: Measure prompt token counts directly against the configured `n_ctx` using the loaded model's tokenizer, factoring in `output_reserve`, retry/template `safety_margin`, and projected next-turn token deltas (`PROJECTED_STORY_USER_INPUT_TOKENS`, `PROJECTED_CHARACTER_NEXT_TURN_TOKENS`). Compaction triggers at `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%` of `n_ctx`) and compresses down to `SUMMARY_TARGET_CONTEXT_RATIO` (`60%` of `n_ctx`) for hysteresis, with an independent memory-section budget trigger (`30%` → `20%` of usable input budget) and a recommended output cap (`CHARACTER_UPDATE_MAX_TOKENS_CAP`) for character updates.
-- **Post-Turn Proactive Compaction Timing**: Run context checks and summarization proactively after a turn and its character updates commit (`done`), before the next user input arrives—executing story history compaction first and per-character memory compaction second so shared prefixes shrink before memory checks—with a pre-generation fallback check in case an unusually large input or manual edit pushes the prompt over budget.
+- **Automated Story & Memory Summarization**: Invoke the local LLM automatically to generate and update `pre_cutoff_story_summary` and `pre_cutoff_memory_summary` when compaction advances cutoffs, preserving at least `STORY_MIN_VERBATIM_TURNS` turns and `CHARACTER_MIN_VERBATIM_MEMORIES` memories.
+- **Post-Turn Proactive Compaction & Pre-Generation Fallback**: Check projected `n_ctx` usage automatically after a turn commits (`done`), triggering compaction at `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%`) down to `SUMMARY_TARGET_CONTEXT_RATIO` (`60%`)—compacting story history first and per-character memories second—with a pre-generation fallback when a large input or manual edit exceeds budget.
+- **Multi-Block & Section-Level Budgeting**: Support hierarchical merging of accumulated summary blocks when story or memory summaries exceed `STORY_SUMMARY_MAX_BUDGET_RATIO` (`25%`) / `MEMORY_SUMMARY_MAX_BUDGET_RATIO` (`15%`), plus an independent character-memory section trigger (`MEMORY_SECTION_TRIGGER_RATIO` `30%` → `MEMORY_SECTION_TARGET_RATIO` `20%`).

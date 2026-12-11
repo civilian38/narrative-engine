@@ -15,12 +15,7 @@ from narrative_engine.config import (
 
 @dataclass(frozen=True, slots=True)
 class PromptPack:
-    """Immutable bundle of localized prompt templates and structural labels.
-
-    All built-in and custom language packs provide the same set of fields so
-    :class:`PromptBuilder` can assemble story-generation prompts, character-
-    update prompts, and validation retry feedback consistently across locales.
-    """
+    """Immutable bundle of localized prompt templates, labels, and length limits."""
 
     language: str
 

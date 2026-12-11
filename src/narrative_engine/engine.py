@@ -1,9 +1,4 @@
-"""High-level public interface for the narrative engine package.
-
-This module exposes :class:`NarrativeEngine`, which coordinates persistent
-narrative templates, playable session states, character relationships and
-memories, story turns, and local LLM-backed story generation.
-"""
+"""High-level public interface (:class:`NarrativeEngine`) for narrative templates, sessions, and local LLM story generation."""
 
 from types import TracebackType
 from pydantic import BaseModel
@@ -63,36 +58,10 @@ from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 
 
 class NarrativeEngine:
-    """Public facade for narrative engine operations.
+    """Public facade unifying template authoring, session state CRUD, and local GGUF story generation.
 
-    ``NarrativeEngine`` unifies template authoring, session state management,
-    and local GGUF model inference behind a single entry point. Developers
-    define reusable world and character templates, instantiate playable
-    sessions from them, and stream new story turns that atomically update the
-    world situation and involved characters' states, memories, and opinions.
-
-    Use the engine as an async context manager (``async with``) or call
-    :meth:`close` explicitly when finished, and await :meth:`initialize` before
-    performing database or LLM operations.
-
-    Attributes:
-        database: SQLite database wrapper managing connections and migrations.
-        template_narrative_service: Service for narrative template CRUD operations.
-        template_character_service: Service for character template CRUD operations.
-        session_narrative_service: Service for session narrative CRUD operations.
-        session_character_service: Service for session character CRUD operations.
-        session_character_opinion_service: Service for directed character opinion
-            CRUD operations.
-        session_character_memory_service: Service for character memory CRUD
-            operations.
-        session_turn_service: Service for story turn CRUD operations.
-        session_dialogue_service: Service for dialogue and narration CRUD
-            operations.
-        local_model_service: Local LLM runtime coordinating structured output
-            and streamed story generation.
-        prompt_pack: Active :class:`PromptPack` used to assemble localized
-            prompts and validation retry feedback.
-        language: Language identifier of the active prompt pack.
+    Await :meth:`initialize` before database or LLM calls, and use ``async with``
+    or :meth:`close` to drain pending tasks and release resources.
     """
 
     def __init__(
@@ -107,43 +76,15 @@ class NarrativeEngine:
         language: str = DEFAULT_LANGUAGE,
         prompt_pack: PromptPack | None = None,
     ) -> None:
-        """Initialize the narrative engine, services, and local GGUF model.
+        """Initialize services, validate prompt configuration, and load the local GGUF model.
 
-        Resolves the active prompt pack first (failing fast on invalid language
-        configuration before downloading or loading any model), then resolves
-        the requested Hugging Face GGUF model and loads it into the local model
-        service. Database migrations and the background LLM worker are not
-        started automatically; await :meth:`initialize` before querying a new
-        database or running model generation.
-
-        Args:
-            db_path: Filesystem path to the SQLite database file, or
-                ``":memory:"`` for an in-memory database.
-            repo_id: Hugging Face repository identifier in the form
-                ``"organization/model"``.
-            model_filename: Relative path to a ``.gguf`` file within the
-                repository. May be omitted only if the repository contains
-                exactly one GGUF file.
-            model_revision: Git branch, tag, or commit hash to resolve from
-                Hugging Face Hub.
-            n_ctx: Context window size for the local model. Defaults to
-                ``config.N_CTX`` when ``None``.
-            max_tokens: Maximum tokens generated per model call. Defaults to
-                ``config.MAX_TOKENS`` when ``None``.
-            language: Built-in prompt language code (e.g. ``"en"``, ``"ko"``).
-                Defaults to ``config.DEFAULT_LANGUAGE`` (``"en"``). Ignored
-                when ``prompt_pack`` is provided.
-            prompt_pack: Optional custom :class:`PromptPack` overriding
-                ``language``.
+        Does not run migrations or start the background worker; call :meth:`initialize`.
+        ``prompt_pack`` overrides ``language`` (default ``"en"``). ``model_filename`` may
+        be omitted only if ``repo_id`` contains a single ``.gguf`` file.
 
         Raises:
-            ConfigurationError: If ``language`` is unsupported or
-                ``prompt_pack`` is invalid.
-            ValueError: If ``repo_id`` or ``model_filename`` is invalid, or if
-                ``model_filename`` is omitted and the repository contains zero
-                or multiple GGUF files.
-            Exception: If inspecting or downloading the model from Hugging Face
-                Hub fails, or if loading the GGUF model fails.
+            ConfigurationError: If ``language`` is unsupported or ``prompt_pack`` is invalid.
+            ValueError: If ``repo_id``/``model_filename`` is invalid or GGUF selection is ambiguous.
         """
         self.prompt_pack = resolve_prompt_pack(
             language=language,
@@ -188,11 +129,7 @@ class NarrativeEngine:
         self.database.close()
 
     async def __aenter__(self) -> Self:
-        """Enter the async runtime context and return this engine instance.
-
-        Returns:
-            This :class:`NarrativeEngine` instance.
-        """
+        """Enter the async context and return this engine instance."""
         return self
 
     async def __aexit__(
@@ -201,16 +138,7 @@ class NarrativeEngine:
             exc_value: BaseException | None,
             traceback: TracebackType | None,
     ) -> None:
-        """Exit the async runtime context and release worker and database resources.
-
-        Args:
-            exc_type: Exception class if an exception occurred within the
-                context block, otherwise ``None``.
-            exc_value: Exception instance if an exception occurred, otherwise
-                ``None``.
-            traceback: Traceback object if an exception occurred, otherwise
-                ``None``.
-        """
+        """Exit the async context and close the worker and database."""
         await self.close()
 
     # Narrative templates
@@ -222,21 +150,10 @@ class NarrativeEngine:
         initial_situation: str,
         template_description: str | None = None,
     ) -> TemplateNarrativeRetrieve:
-        """Create a reusable narrative template defining a world and starting point.
-
-        Args:
-            name: Template display name (1 to 100 characters).
-            world_description: Worldbuilding lore and setting description.
-            initial_situation: Starting situation copied into new session
-                narratives instantiated from this template.
-            template_description: Optional summary or authoring notes for the
-                template.
-
-        Returns:
-            The newly created narrative template.
+        """Create a narrative template (``name``: 1-100 chars, ``initial_situation``: <=1000 chars).
 
         Raises:
-            pydantic.ValidationError: If any field fails schema validation.
+            pydantic.ValidationError: If any field fails validation.
         """
         return self.template_narrative_service.create(
             name=name,
@@ -249,18 +166,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateNarrativeRetrieve:
-        """Retrieve a narrative template by its ID.
-
-        Args:
-            resource_id: Primary key of the narrative template.
-
-        Returns:
-            The narrative template, including its template characters and
-            derived session narratives.
+        """Return a narrative template with its template characters and derived sessions.
 
         Raises:
-            ResourceNotFoundError: If no narrative template exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.template_narrative_service.get(resource_id)
 
@@ -268,16 +177,7 @@ class NarrativeEngine:
         self,
         search_term: str | None = None,
     ) -> list[TemplateNarrativeList]:
-        """List narrative templates ordered by ID.
-
-        Args:
-            search_term: Optional substring matched against template names.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-
-        Returns:
-            A list of matching narrative template summaries.
-        """
+        """List narrative templates ordered by ID, optionally filtered by ``name`` substring."""
         return self.template_narrative_service.list(search_term)
 
     def update_template_narrative(
@@ -285,27 +185,14 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateNarrativeRetrieve:
-        """Partially update an existing narrative template.
+        """Partially update a narrative template.
 
-        Omitting all keyword arguments performs a no-op and returns the current
-        template.
-
-        Args:
-            resource_id: Primary key of the narrative template to update.
-            **kwargs: Fields to modify. Accepted keys are ``name`` (``str``,
-                1 to 100 characters), ``world_description`` (``str``),
-                ``initial_situation`` (``str``), and ``template_description``
-                (``str | None``). Only ``template_description`` may be ``None``;
-                unknown keys are rejected.
-
-        Returns:
-            The updated narrative template.
+        Accepted kwargs: ``name`` (1-100 chars), ``world_description``,
+        ``initial_situation`` (<=1000 chars), ``template_description`` (nullable).
 
         Raises:
-            ResourceNotFoundError: If no narrative template exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.template_narrative_service.update(
             resource_id, **kwargs
@@ -315,18 +202,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a narrative template by its ID.
-
-        Associated character templates are cascade-deleted, while existing
-        session narratives created from this template are preserved with their
-        ``template_narrative_id`` set to ``None``.
-
-        Args:
-            resource_id: Primary key of the narrative template to delete.
+        """Delete a narrative template, cascading to template characters while preserving sessions (``template_narrative_id = None``).
 
         Raises:
-            ResourceNotFoundError: If no narrative template exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.template_narrative_service.delete(resource_id)
 
@@ -339,22 +218,11 @@ class NarrativeEngine:
         background_description: str,
         initial_status: str,
     ) -> TemplateCharacterRetrieve:
-        """Create a reusable character template attached to a narrative template.
-
-        Args:
-            template_narrative_id: ID of the parent narrative template.
-            name: Character name (1 to 100 characters).
-            background_description: Character backstory and traits.
-            initial_status: Starting status copied when creating a session
-                narrative from the parent template.
-
-        Returns:
-            The newly created character template.
+        """Create a character template under a narrative template (``name``: 1-100 chars, ``initial_status``: <=500 chars).
 
         Raises:
-            pydantic.ValidationError: If any field fails schema validation.
-            sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does
-                not reference an existing narrative template.
+            pydantic.ValidationError: If any field fails validation.
+            sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does not exist.
         """
         return self.template_character_service.create(
             template_narrative_id=template_narrative_id,
@@ -367,17 +235,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateCharacterRetrieve:
-        """Retrieve a character template by its ID.
-
-        Args:
-            resource_id: Primary key of the character template.
-
-        Returns:
-            The requested character template.
+        """Return a character template by ID.
 
         Raises:
-            ResourceNotFoundError: If no character template exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.template_character_service.get(resource_id)
 
@@ -385,16 +246,7 @@ class NarrativeEngine:
         self,
         search_term: str | None = None,
     ) -> list[TemplateCharacterList]:
-        """List character templates ordered by ID.
-
-        Args:
-            search_term: Optional substring matched against character names.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-
-        Returns:
-            A list of matching character template summaries.
-        """
+        """List character templates ordered by ID, optionally filtered by ``name`` substring."""
         return self.template_character_service.list(search_term)
 
     def update_template_character(
@@ -402,23 +254,14 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateCharacterRetrieve:
-        """Partially update an existing character template.
+        """Partially update a character template.
 
-        Args:
-            resource_id: Primary key of the character template to update.
-            **kwargs: Fields to modify. Accepted keys are ``name`` (``str``,
-                1 to 100 characters), ``background_description`` (``str``), and
-                ``initial_status`` (``str``). None of these fields may be
-                ``None``; unknown keys are rejected.
-
-        Returns:
-            The updated character template.
+        Accepted kwargs: ``name`` (1-100 chars), ``background_description``,
+        ``initial_status`` (<=500 chars); none nullable.
 
         Raises:
-            ResourceNotFoundError: If no character template exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.template_character_service.update(
             resource_id, **kwargs
@@ -428,17 +271,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a character template by its ID.
-
-        Existing session characters previously cloned from this template are
-        not affected.
-
-        Args:
-            resource_id: Primary key of the character template to delete.
+        """Delete a character template without affecting cloned session characters.
 
         Raises:
-            ResourceNotFoundError: If no character template exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.template_character_service.delete(resource_id)
 
@@ -450,27 +286,14 @@ class NarrativeEngine:
         title: str | None = None,
         user_note: str | None = None,
     ) -> SessionNarrativeRetrieve:
-        """Create a playable session narrative snapshot from a narrative template.
+        """Create a playable session snapshot from a template and clone its characters.
 
-        Copies the template's world description and initial situation into a
-        new session narrative and clones all of the template's characters into
-        independent session characters.
-
-        Args:
-            template_narrative_id: ID of the source narrative template.
-            title: Optional title for the session (1 to 100 characters).
-                Defaults to the template's ``name`` when ``None``.
-            user_note: Optional user-authored notes or instructions injected
-                into story generation and character update prompts.
-
-        Returns:
-            The newly created session narrative, including its cloned session
-            characters.
+        ``title`` (1-100 chars) defaults to the template's ``name``. ``user_note``
+        is injected into story and character-update prompts when non-empty.
 
         Raises:
-            ResourceNotFoundError: If no narrative template exists with
-                ``template_narrative_id``.
-            pydantic.ValidationError: If ``title`` fails schema validation.
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            pydantic.ValidationError: If any field fails validation.
         """
         return self.session_narrative_service.create(
             template_narrative_id=template_narrative_id,
@@ -482,17 +305,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionNarrativeRetrieve:
-        """Retrieve a session narrative by its ID.
-
-        Args:
-            resource_id: Primary key of the session narrative.
-
-        Returns:
-            The session narrative along with its current session characters.
+        """Return a session narrative along with its session characters.
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_narrative_service.get(resource_id)
 
@@ -500,16 +316,7 @@ class NarrativeEngine:
         self,
         search_term: str | None = None,
     ) -> list[SessionNarrativeList]:
-        """List session narratives ordered by ID.
-
-        Args:
-            search_term: Optional substring matched against session titles.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-
-        Returns:
-            A list of matching session narrative summaries.
-        """
+        """List session narratives ordered by ID, optionally filtered by ``title`` substring."""
         return self.session_narrative_service.list(search_term)
 
     def update_session_narrative(
@@ -517,28 +324,15 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> SessionNarrativeRetrieve:
-        """Partially update an existing session narrative.
+        """Partially update a session narrative.
 
-        Args:
-            resource_id: Primary key of the session narrative to update.
-            **kwargs: Fields to modify. Accepted keys are ``title`` (``str``,
-                1 to 100 characters), ``world_description`` (``str``),
-                ``situation`` (``str``), and ``user_note`` (``str | None``).
-                ``title``, ``world_description``, and ``situation`` may not be
-                ``None``; ``user_note`` may be set to ``None`` to clear it.
-                ``story_cutoff_index`` and ``pre_cutoff_story_summary`` are not
-                editable through this method; use
-                :meth:`update_session_narrative_story_compaction` instead.
-                Unknown keys are rejected.
-
-        Returns:
-            The updated session narrative.
+        Accepted kwargs: ``title`` (1-100 chars), ``world_description``,
+        ``situation`` (<=1000 chars), ``user_note`` (nullable). Use
+        :meth:`update_session_narrative_story_compaction` for compaction fields.
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.session_narrative_service.update(
             resource_id, **kwargs
@@ -550,39 +344,15 @@ class NarrativeEngine:
         story_cutoff_index: int,
         pre_cutoff_story_summary: str | None,
     ) -> SessionNarrativeRetrieve:
-        """Atomically update a session narrative's story cutoff index and pre-cutoff summary.
-
-        Intended primarily for LLM context compaction workflows and developer
-        inspection/maintenance tools, as well as explicit manual overrides of
-        ``pre_cutoff_story_summary`` when needed.
+        """Atomically update ``story_cutoff_index`` (>=0) and ``pre_cutoff_story_summary`` (<=1200 chars or ``None``).
 
         Warning:
-            Both ``pre_cutoff_story_summary`` and ``story_cutoff_index`` affect
-            the context sent to the model, so neither is editable via
-            :meth:`update_session_narrative`. In particular, arbitrarily
-            modifying ``story_cutoff_index`` can misalign
-            ``pre_cutoff_story_summary`` with the remaining verbatim turns
-            (omitting, duplicating, or overflowing context) and degrade LLM
-            response quality. A warning log is emitted whenever
-            ``story_cutoff_index`` changes (updating only
-            ``pre_cutoff_story_summary`` with the same ``story_cutoff_index``
-            does not emit a warning log).
-
-        Args:
-            resource_id: Primary key of the session narrative to update.
-            story_cutoff_index: Non-negative turn-index cutoff boundary before
-                which turns are represented by ``pre_cutoff_story_summary``.
-            pre_cutoff_story_summary: Summary text covering pre-cutoff turns
-                (up to 1200 characters), or ``None`` to clear it.
-
-        Returns:
-            The updated session narrative.
+            Changing ``story_cutoff_index`` emits a warning log; arbitrary edits
+            can misalign the summary with remaining verbatim turns.
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``resource_id``.
-            pydantic.ValidationError: If ``story_cutoff_index`` is negative or
-                ``pre_cutoff_story_summary`` exceeds the maximum length.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: If ``story_cutoff_index < 0`` or summary exceeds 1200 chars.
         """
         return self.session_narrative_service.update_story_compaction(
             resource_id,
@@ -594,18 +364,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a session narrative and all of its session data.
-
-        Cascades deletion to all session characters, character opinions,
-        story turns, dialogues, and character memories belonging to this
-        session.
-
-        Args:
-            resource_id: Primary key of the session narrative to delete.
+        """Delete a session narrative, cascading to all characters, opinions, turns, dialogues, and memories.
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_narrative_service.delete(resource_id)
 
@@ -618,21 +380,11 @@ class NarrativeEngine:
         background_description: str,
         status: str,
     ) -> SessionCharacterRetrieve:
-        """Add a new character directly to an existing session narrative.
-
-        Args:
-            session_narrative_id: ID of the parent session narrative.
-            name: Character name (1 to 100 characters).
-            background_description: Character backstory and traits.
-            status: Current status of the character within the session.
-
-        Returns:
-            The newly created session character.
+        """Add a character to a session narrative (``name``: 1-100 chars, ``status``: <=500 chars).
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``session_narrative_id``.
-            pydantic.ValidationError: If any field fails schema validation.
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            pydantic.ValidationError: If any field fails validation.
         """
         return self.session_character_service.create(
             session_narrative_id=session_narrative_id,
@@ -642,18 +394,10 @@ class NarrativeEngine:
         )
 
     def get_session_character(self, resource_id: int) -> SessionCharacterRetrieve:
-        """Retrieve a session character by its ID.
-
-        Args:
-            resource_id: Primary key of the session character.
-
-        Returns:
-            The session character along with its outgoing and incoming
-            character opinions.
+        """Return a session character along with its outgoing and incoming opinions.
 
         Raises:
-            ResourceNotFoundError: If no session character exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_character_service.get(resource_id)
 
@@ -662,18 +406,7 @@ class NarrativeEngine:
         search_term: str | None = None,
         session_narrative_id: int | None = None,
     ) -> list[SessionCharacterList]:
-        """List session characters ordered by ID.
-
-        Args:
-            search_term: Optional substring matched against character names.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-            session_narrative_id: Optional session narrative ID used to
-                restrict results to characters in that session.
-
-        Returns:
-            A list of matching session character summaries.
-        """
+        """List session characters ordered by ID, optionally filtered by ``name`` substring and/or session ID."""
         return self.session_character_service.list(
             search_term=search_term,
             session_narrative_id=session_narrative_id,
@@ -682,26 +415,15 @@ class NarrativeEngine:
     def update_session_character(
         self, resource_id: int, **kwargs,
     ) -> SessionCharacterRetrieve:
-        """Partially update an existing session character.
+        """Partially update a session character.
 
-        Args:
-            resource_id: Primary key of the session character to update.
-            **kwargs: Fields to modify. Accepted keys are ``name`` (``str``,
-                1 to 100 characters), ``background_description`` (``str``), and
-                ``status`` (``str``). None of these fields may be ``None``.
-                ``memory_cutoff_index`` and ``pre_cutoff_memory_summary`` are
-                not editable through this method; use
-                :meth:`update_session_character_memory_compaction` instead.
-                Unknown keys are rejected.
-
-        Returns:
-            The updated session character.
+        Accepted kwargs: ``name`` (1-100 chars), ``background_description``,
+        ``status`` (<=500 chars); none nullable. Use
+        :meth:`update_session_character_memory_compaction` for compaction fields.
 
         Raises:
-            ResourceNotFoundError: If no session character exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.session_character_service.update(resource_id, **kwargs)
 
@@ -711,39 +433,15 @@ class NarrativeEngine:
         memory_cutoff_index: int,
         pre_cutoff_memory_summary: str | None,
     ) -> SessionCharacterRetrieve:
-        """Atomically update a session character's memory cutoff index and pre-cutoff summary.
-
-        Intended primarily for LLM context compaction workflows and developer
-        inspection/maintenance tools, as well as explicit manual overrides of
-        ``pre_cutoff_memory_summary`` when needed.
+        """Atomically update ``memory_cutoff_index`` (>=0) and ``pre_cutoff_memory_summary`` (<=900 chars or ``None``).
 
         Warning:
-            Both ``pre_cutoff_memory_summary`` and ``memory_cutoff_index``
-            affect the context sent to the model, so neither is editable via
-            :meth:`update_session_character`. In particular, arbitrarily
-            modifying ``memory_cutoff_index`` can misalign
-            ``pre_cutoff_memory_summary`` with the remaining verbatim character
-            memories (omitting, duplicating, or overflowing context) and degrade
-            LLM response quality. A warning log is emitted whenever
-            ``memory_cutoff_index`` changes (updating only
-            ``pre_cutoff_memory_summary`` with the same ``memory_cutoff_index``
-            does not emit a warning log).
-
-        Args:
-            resource_id: Primary key of the session character to update.
-            memory_cutoff_index: Non-negative turn-index cutoff boundary before
-                which memories are represented by ``pre_cutoff_memory_summary``.
-            pre_cutoff_memory_summary: Summary text covering pre-cutoff
-                memories (up to 900 characters), or ``None`` to clear it.
-
-        Returns:
-            The updated session character.
+            Changing ``memory_cutoff_index`` emits a warning log; arbitrary edits
+            can misalign the summary with remaining verbatim memories.
 
         Raises:
-            ResourceNotFoundError: If no session character exists with
-                ``resource_id``.
-            pydantic.ValidationError: If ``memory_cutoff_index`` is negative or
-                ``pre_cutoff_memory_summary`` exceeds the maximum length.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: If ``memory_cutoff_index < 0`` or summary exceeds 900 chars.
         """
         return self.session_character_service.update_memory_compaction(
             resource_id,
@@ -752,21 +450,13 @@ class NarrativeEngine:
         )
 
     def delete_session_character(self, resource_id: int) -> None:
-        """Delete a session character by its ID if no dialogue references it.
+        """Delete a session character and cascade to its opinions and memories.
 
-        Deleting a character cascades to its opinions and memories. To preserve
-        story history, a character still referenced as the speaker of any
-        ``SessionDialogue`` cannot be deleted until those dialogues are removed
-        or the entire session narrative is deleted.
-
-        Args:
-            resource_id: Primary key of the session character to delete.
+        Blocked if any ``SessionDialogue`` references this character as speaker.
 
         Raises:
-            ResourceNotFoundError: If no session character exists with
-                ``resource_id``.
-            InvalidOperationError: If one or more dialogues reference this
-                character as their speaker.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If referenced by any dialogue.
         """
         self.session_character_service.delete(resource_id)
 
@@ -779,30 +469,12 @@ class NarrativeEngine:
         to_character_id: int,
         opinion: str,
     ) -> SessionCharacterOpinionRetrieve:
-        """Create a directed opinion from one session character toward another.
-
-        Both characters must belong to ``session_narrative_id``, self-opinions
-        are forbidden, and at most one opinion may exist per directed
-        ``(from_character_id, to_character_id)`` pair.
-
-        Args:
-            session_narrative_id: ID of the session narrative containing both
-                characters.
-            from_character_id: Positive ID of the character holding the opinion.
-            to_character_id: Positive ID of the target character.
-            opinion: Opinion text (1 to 300 characters).
-
-        Returns:
-            The newly created character opinion.
+        """Create a unique directed opinion (1-300 chars) between two distinct characters in the same session.
 
         Raises:
-            ResourceNotFoundError: If the session narrative or either character
-                does not exist.
-            InvalidOperationError: If ``from_character_id == to_character_id``,
-                either character belongs to a different session narrative, or an
-                opinion already exists for this directed pair.
-            pydantic.ValidationError: If ``opinion`` length or character ID
-                validation fails.
+            ResourceNotFoundError: If the session or either character does not exist.
+            InvalidOperationError: On self-opinion, cross-session character, or duplicate pair.
+            pydantic.ValidationError: If ``opinion`` length or positive character ID validation fails.
         """
         return self.session_character_opinion_service.create(
             session_narrative_id=session_narrative_id,
@@ -815,17 +487,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionCharacterOpinionRetrieve:
-        """Retrieve a session character opinion by its ID.
-
-        Args:
-            resource_id: Primary key of the character opinion.
-
-        Returns:
-            The requested character opinion.
+        """Return a character opinion by ID.
 
         Raises:
-            ResourceNotFoundError: If no character opinion exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_character_opinion_service.get(
             resource_id
@@ -836,25 +501,11 @@ class NarrativeEngine:
         session_narrative_id: int,
         character_id: int | None = None,
     ) -> list[SessionCharacterOpinionList]:
-        """List character opinions within a session narrative, ordered by ID.
-
-        When ``character_id`` is provided, only opinions where that character is
-        either the source (``from_character_id``) or the target
-        (``to_character_id``) are returned.
-
-        Args:
-            session_narrative_id: ID of the session narrative to query.
-            character_id: Optional ID of a character in the session to filter
-                opinions involving that character.
-
-        Returns:
-            A list of matching character opinions.
+        """List opinions in a session ordered by ID, optionally filtered to those involving ``character_id``.
 
         Raises:
-            ResourceNotFoundError: If the session narrative or specified
-                character does not exist.
-            InvalidOperationError: If ``character_id`` does not belong to
-                ``session_narrative_id``.
+            ResourceNotFoundError: If the session or ``character_id`` does not exist.
+            InvalidOperationError: If ``character_id`` belongs to another session.
         """
         return self.session_character_opinion_service.list(
             session_narrative_id=session_narrative_id,
@@ -866,22 +517,11 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> SessionCharacterOpinionRetrieve:
-        """Update an existing session character opinion.
-
-        Args:
-            resource_id: Primary key of the character opinion to update.
-            **kwargs: Fields to modify. The only accepted key is ``opinion``
-                (``str``, 1 to 300 characters, cannot be ``None``); unknown
-                keys are rejected.
-
-        Returns:
-            The updated character opinion.
+        """Update a character opinion. Accepted kwarg: ``opinion`` (1-300 chars, non-null).
 
         Raises:
-            ResourceNotFoundError: If no character opinion exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.session_character_opinion_service.update(
             resource_id,
@@ -892,14 +532,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a session character opinion by its ID.
-
-        Args:
-            resource_id: Primary key of the character opinion to delete.
+        """Delete a character opinion by ID.
 
         Raises:
-            ResourceNotFoundError: If no character opinion exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_character_opinion_service.delete(
             resource_id
@@ -913,29 +549,12 @@ class NarrativeEngine:
         session_turn_id: int,
         memory: str,
     ) -> SessionCharacterMemoryRetrieve:
-        """Record a character's memory of a specific story turn.
-
-        The character and turn must belong to the same session narrative, and at
-        most one memory may exist per ``(session_character_id, session_turn_id)``
-        pair.
-
-        Args:
-            session_character_id: Positive ID of the session character.
-            session_turn_id: Positive ID of the story turn being remembered.
-            memory: Non-empty text (1 to 500 characters) describing the turn
-                from the character's perspective.
-
-        Returns:
-            The newly created character memory.
+        """Record a character's memory (1-500 chars) for a turn in the same session (unique per pair).
 
         Raises:
-            ResourceNotFoundError: If the character or story turn does not
-                exist.
-            InvalidOperationError: If the character and turn belong to
-                different session narratives, or if a memory already exists for
-                this character and turn.
-            pydantic.ValidationError: If ``memory`` is empty or either ID is
-                non-positive.
+            ResourceNotFoundError: If the character or turn does not exist.
+            InvalidOperationError: On cross-session reference or duplicate ``(character, turn)`` pair.
+            pydantic.ValidationError: If ``memory`` length or positive ID validation fails.
         """
         return self.session_character_memory_service.create(
             session_character_id=session_character_id,
@@ -947,17 +566,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionCharacterMemoryRetrieve:
-        """Retrieve a session character memory by its ID.
-
-        Args:
-            resource_id: Primary key of the character memory.
-
-        Returns:
-            The requested character memory.
+        """Return a character memory by ID.
 
         Raises:
-            ResourceNotFoundError: If no character memory exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_character_memory_service.get(resource_id)
 
@@ -965,20 +577,10 @@ class NarrativeEngine:
         self,
         session_character_id: int,
     ) -> list[SessionCharacterMemoryList]:
-        """List all memories for a character in chronological turn order.
-
-        Results are ordered by ``SessionTurn.turn_index`` and then
-        ``SessionTurn.id``.
-
-        Args:
-            session_character_id: ID of the session character.
-
-        Returns:
-            A chronologically ordered list of the character's memories.
+        """List a character's memories ordered by ``(SessionTurn.turn_index, SessionTurn.id)``.
 
         Raises:
-            ResourceNotFoundError: If no session character exists with
-                ``session_character_id``.
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
         """
         return self.session_character_memory_service.list_for_character(
             session_character_id
@@ -988,19 +590,10 @@ class NarrativeEngine:
         self,
         session_turn_id: int,
     ) -> list[SessionCharacterMemoryList]:
-        """List all character memories recorded for a specific story turn.
-
-        Results are ordered by ``session_character_id`` and memory ``id``.
-
-        Args:
-            session_turn_id: ID of the session turn.
-
-        Returns:
-            A list of character memories associated with the turn.
+        """List character memories for a turn ordered by ``(session_character_id, id)``.
 
         Raises:
-            ResourceNotFoundError: If no session turn exists with
-                ``session_turn_id``.
+            ResourceNotFoundError: If ``session_turn_id`` does not exist.
         """
         return self.session_character_memory_service.list_for_turn(
             session_turn_id
@@ -1011,22 +604,11 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> SessionCharacterMemoryRetrieve:
-        """Update an existing session character memory.
-
-        Args:
-            resource_id: Primary key of the character memory to update.
-            **kwargs: Fields to modify. The only accepted key is ``memory``
-                (``str``, 1 to 500 characters, cannot be ``None``); unknown
-                keys are rejected.
-
-        Returns:
-            The updated character memory.
+        """Update a character memory. Accepted kwarg: ``memory`` (1-500 chars, non-null).
 
         Raises:
-            ResourceNotFoundError: If no character memory exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.session_character_memory_service.update(
             resource_id,
@@ -1037,14 +619,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a session character memory by its ID.
-
-        Args:
-            resource_id: Primary key of the character memory to delete.
+        """Delete a character memory by ID.
 
         Raises:
-            ResourceNotFoundError: If no character memory exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_character_memory_service.delete(resource_id)
 
@@ -1057,30 +635,12 @@ class NarrativeEngine:
             session_dialogues: list[SessionDialogue],
             event_summary: str = "",
     ) -> SessionTurnRetrieve:
-        """Append a new story turn to a session narrative.
-
-        Automatically assigns the next sequential zero-based ``turn_index``
-        within the session narrative and persists any supplied dialogue and
-        narration rows together with the turn.
-
-        Args:
-            session_narrative_id: ID of the parent session narrative.
-            user_input: Event description or direction supplied for this turn.
-            session_dialogues: List of :class:`SessionDialogue` ORM instances
-                to persist under the new turn.
-            event_summary: Optional dry, factual summary of events in this turn
-                (up to 400 characters; defaults to ``""``).
-
-        Returns:
-            The newly created story turn, including its attached dialogues.
+        """Append a turn with the next sequential zero-based ``turn_index``, attached dialogues, and ``event_summary`` (<=400 chars).
 
         Raises:
-            ResourceNotFoundError: If no session narrative exists with
-                ``session_narrative_id``.
-            pydantic.ValidationError: If turn fields fail schema validation.
-            sqlalchemy.exc.IntegrityError: If any attached dialogue violates
-                database constraints (such as duplicate or negative positions,
-                or invalid speaker associations).
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            pydantic.ValidationError: If turn fields fail validation.
+            sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
         return self.session_turn_service.create(
             session_narrative_id=session_narrative_id,
@@ -1093,17 +653,10 @@ class NarrativeEngine:
             self,
             resource_id: int,
     ) -> SessionTurnRetrieve:
-        """Retrieve a story turn by its ID.
-
-        Args:
-            resource_id: Primary key of the session turn.
-
-        Returns:
-            The story turn along with its ordered ``session_dialogues``.
+        """Return a story turn along with its ordered ``session_dialogues``.
 
         Raises:
-            ResourceNotFoundError: If no session turn exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_turn_service.get(resource_id)
 
@@ -1112,18 +665,7 @@ class NarrativeEngine:
             search_term: str | None = None,
             session_narrative_id: int | None = None,
     ) -> list[SessionTurnList]:
-        """List story turns ordered by session narrative ID and turn index.
-
-        Args:
-            search_term: Optional substring matched against ``user_input``.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-            session_narrative_id: Optional session narrative ID used to
-                restrict results to turns in that session.
-
-        Returns:
-            A list of matching story turn summaries.
-        """
+        """List story turns ordered by ``(session_narrative_id, turn_index)``, optionally filtered by ``user_input`` substring and/or session ID."""
         return self.session_turn_service.list(
             search_term=search_term,
             session_narrative_id=session_narrative_id,
@@ -1134,23 +676,13 @@ class NarrativeEngine:
             resource_id: int,
             **kwargs,
     ) -> SessionTurnRetrieve:
-        """Partially update an existing story turn.
+        """Partially update a story turn.
 
-        Args:
-            resource_id: Primary key of the session turn to update.
-            **kwargs: Fields to modify. Accepted keys are ``user_input``
-                (``str``, cannot be ``None``) and ``event_summary`` (``str``,
-                at most 400 characters, cannot be ``None``); unknown keys are
-                rejected.
-
-        Returns:
-            The updated story turn.
+        Accepted kwargs: ``user_input``, ``event_summary`` (<=400 chars); neither nullable.
 
         Raises:
-            ResourceNotFoundError: If no session turn exists with
-                ``resource_id``.
-            pydantic.ValidationError: If unknown fields or invalid values are
-                provided.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.session_turn_service.update(
             resource_id, **kwargs
@@ -1160,17 +692,10 @@ class NarrativeEngine:
             self,
             resource_id: int,
     ) -> None:
-        """Delete a story turn by its ID.
-
-        Cascades deletion to all dialogues and character memories associated
-        with the turn.
-
-        Args:
-            resource_id: Primary key of the session turn to delete.
+        """Delete a story turn, cascading to its dialogues and character memories.
 
         Raises:
-            ResourceNotFoundError: If no session turn exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_turn_service.delete(resource_id)
 
@@ -1184,34 +709,15 @@ class NarrativeEngine:
         kind: DialogueType,
         speaker_id: int | None = None,
     ) -> SessionDialogueRetrieve:
-        """Create a dialogue or narration entry within an existing story turn.
+        """Create a dialogue or narration entry at a unique non-negative ``position`` within a turn.
 
-        For ``DialogueType.Dialogue``, ``speaker_id`` must be provided and
-        reference a character belonging to the same session narrative as the
-        turn. For ``DialogueType.Narration``, ``speaker_id`` must be ``None``.
-
-        Args:
-            session_turn_id: ID of the parent story turn.
-            content: Spoken dialogue line or narration text.
-            position: Non-negative zero-based ordering index unique within the
-                turn.
-            kind: Entry kind (``DialogueType.Dialogue`` or
-                ``DialogueType.Narration``).
-            speaker_id: ID of the speaking session character for dialogue
-                entries, or ``None`` for narration.
-
-        Returns:
-            The newly created session dialogue entry.
+        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires ``speaker_id=None``.
 
         Raises:
-            ResourceNotFoundError: If the story turn or specified speaker does
-                not exist.
-            InvalidOperationError: If ``speaker_id`` belongs to a different
-                session narrative than the turn.
-            pydantic.ValidationError: If ``position`` is negative or the
-                ``kind``/``speaker_id`` combination is invalid.
-            sqlalchemy.exc.IntegrityError: If ``position`` conflicts with an
-                existing entry in the same turn.
+            ResourceNotFoundError: If the turn or speaker does not exist.
+            InvalidOperationError: If the speaker belongs to another session.
+            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id`` mismatch.
+            sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         return self.session_dialogue_service.create(
             session_turn_id=session_turn_id,
@@ -1225,17 +731,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionDialogueRetrieve:
-        """Retrieve a session dialogue or narration entry by its ID.
-
-        Args:
-            resource_id: Primary key of the session dialogue entry.
-
-        Returns:
-            The requested session dialogue entry.
+        """Return a session dialogue entry by ID.
 
         Raises:
-            ResourceNotFoundError: If no session dialogue exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         return self.session_dialogue_service.get(resource_id)
 
@@ -1244,20 +743,7 @@ class NarrativeEngine:
         session_turn_id: int,
         search_term: str | None = None,
     ) -> list[SessionDialogueList]:
-        """List dialogue and narration entries for a single story turn.
-
-        Results are ordered by ``position`` and then ``id``. Returns an empty
-        list if no entries exist for ``session_turn_id``.
-
-        Args:
-            session_turn_id: ID of the session turn to query.
-            search_term: Optional substring matched against entry ``content``.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-
-        Returns:
-            An ordered list of matching dialogue and narration entries.
-        """
+        """List entries for a turn ordered by ``(position, id)``, optionally filtered by ``content`` substring."""
         return self.session_dialogue_service.list_for_session_turn(
             session_turn_id=session_turn_id,
             search_term=search_term,
@@ -1268,21 +754,7 @@ class NarrativeEngine:
         session_narrative_id: int,
         search_term: str | None = None,
     ) -> list[SessionDialogueList]:
-        """List all dialogue and narration entries across a session narrative.
-
-        Results are ordered chronologically by ``SessionTurn.turn_index``,
-        ``SessionDialogue.position``, and ``SessionDialogue.id``.
-
-        Args:
-            session_narrative_id: ID of the session narrative to query.
-            search_term: Optional substring matched against entry ``content``.
-                Leading and trailing whitespace is stripped; blank strings are
-                ignored.
-
-        Returns:
-            A chronologically ordered list of matching entries across all turns
-            in the session narrative.
-        """
+        """List all entries across a session ordered by ``(turn_index, position, id)``, optionally filtered by ``content`` substring."""
         return self.session_dialogue_service.list_for_session_narrative(
             session_narrative_id=session_narrative_id,
             search_term=search_term,
@@ -1293,31 +765,15 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> SessionDialogueRetrieve:
-        """Partially update an existing dialogue or narration entry.
+        """Partially update a dialogue entry and validate the merged ``kind``/``speaker_id`` state.
 
-        The resulting merged record is validated as a whole to ensure that
-        ``kind`` and ``speaker_id`` remain consistent and that any speaker
-        belongs to the turn's session narrative.
-
-        Args:
-            resource_id: Primary key of the session dialogue entry to update.
-            **kwargs: Fields to modify. Accepted keys are ``content`` (``str``),
-                ``position`` (non-negative ``int``), ``kind``
-                (:class:`DialogueType`), and ``speaker_id`` (``int | None``).
-                Only ``speaker_id`` may be ``None``; unknown keys are rejected.
-
-        Returns:
-            The updated session dialogue entry.
+        Accepted kwargs: ``content``, ``position`` (>=0), ``kind``, ``speaker_id`` (nullable).
 
         Raises:
-            ResourceNotFoundError: If the dialogue entry, its parent turn, or
-                the specified speaker does not exist.
-            InvalidOperationError: If the speaker does not belong to the same
-                session narrative as the turn.
-            pydantic.ValidationError: If unknown fields are provided or the
-                resulting state violates validation rules.
-            sqlalchemy.exc.IntegrityError: If the updated ``position`` conflicts
-                with another entry in the same turn.
+            ResourceNotFoundError: If the dialogue, parent turn, or speaker does not exist.
+            InvalidOperationError: If the speaker belongs to another session.
+            pydantic.ValidationError: On unknown keys or invalid resulting state.
+            sqlalchemy.exc.IntegrityError: If ``position`` conflicts within the turn.
         """
         return self.session_dialogue_service.update(
             resource_id, **kwargs
@@ -1327,14 +783,10 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a session dialogue or narration entry by its ID.
-
-        Args:
-            resource_id: Primary key of the session dialogue entry to delete.
+        """Delete a session dialogue entry by ID.
 
         Raises:
-            ResourceNotFoundError: If no session dialogue exists with
-                ``resource_id``.
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_dialogue_service.delete(resource_id)
 
@@ -1345,27 +797,11 @@ class NarrativeEngine:
         session_narrative_id: int,
         user_input: str,
     ) -> AsyncIterator[StreamQueueItem]:
-        """Generate a story turn and yield its progress and terminal events.
+        """Stream a story turn from the background LLM worker (requires :meth:`initialize`).
 
-        Requires :meth:`initialize` to have started the background LLM worker
-        on the active event loop. Schedules the requested story turn on the
-        local model service queue and yields events until it reports completion
-        or failure. A ``done`` event means the new turn, world situation, and
-        all involved character updates (status, memories, and opinions) were
-        committed atomically; an ``error_fail`` event means the operation did
-        not complete (including prompt construction, model, validation, or
-        persistence errors) and no changes were persisted.
-
-        Args:
-            session_narrative_id: Identifier of the session narrative to
-                continue.
-            user_input: Direction or event supplied for the next story turn.
-
-        Yields:
-            Stream events (:class:`StreamQueueItem`) containing provisional
-            story content (``content``), validation retry notices
-            (``error_retry``), or a terminal success (``done``) or failure
-            (``error_fail``) result.
+        Yields provisional ``content`` items, ``error_retry`` notices, and a
+        terminal ``done`` (turn, world situation, and involved character updates
+        committed atomically) or ``error_fail`` (nothing persisted) event.
         """
         service = self.local_model_service
 
@@ -1382,37 +818,12 @@ class NarrativeEngine:
         max_retries: int = 3,
         validation_context: Any | None = None,
     ) -> T:
-        """Generate and validate a structured response via the background LLM worker.
+        """Run a schema-constrained local LLM call via the worker (requires :meth:`initialize`) without DB persistence.
 
-        Requires :meth:`initialize` to have started the background LLM worker
-        on the active event loop. Schedules a general structured-generation
-        task on the local model service priority queue, constrains output to
-        the JSON schema of ``response_model``, retries with validation feedback
-        on schema errors, and returns the validated result without persisting
-        to the database.
-
-        Args:
-            user_input: Prompt text sent to the local language model.
-            response_model: Pydantic ``BaseModel`` subclass defining the
-                expected JSON schema and validation rules.
-            max_tokens: Optional per-call token limit overriding the service
-                default.
-            temperature: Optional sampling temperature overriding the service
-                default.
-            repeat_penalty: Optional repetition penalty overriding the service
-                default.
-            max_retries: Maximum number of retry attempts after validation
-                failures.
-            validation_context: Optional context dictionary forwarded to
-                Pydantic validators during response validation.
-
-        Returns:
-            An instance of ``response_model`` validated from the model's JSON
-            output.
+        Retries with validation feedback up to ``max_retries`` times.
 
         Raises:
-            ExceedMaxRetriesError: If the model fails to produce a valid
-                response after ``max_retries`` retries.
+            ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
         """
         return await self.local_model_service.schedule_general_task(
             user_input=user_input,

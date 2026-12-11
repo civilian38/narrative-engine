@@ -51,15 +51,10 @@ class SessionNarrativeUpdate(BaseModel):
 
 
 class SessionNarrativeStoryCompactionUpdate(BaseModel):
-    """Payload for atomically updating story compaction state.
+    """Atomic update payload for ``story_cutoff_index`` and ``pre_cutoff_story_summary``.
 
-    Warning:
-        Both ``story_cutoff_index`` and ``pre_cutoff_story_summary`` directly
-        shape the compressed history sent to the LLM, so neither is editable
-        through :class:`SessionNarrativeUpdate`. In particular, arbitrarily
-        modifying ``story_cutoff_index`` outside the compaction workflow can
-        desynchronize the summary from remaining verbatim turns and degrade LLM
-        response quality.
+    Kept separate from :class:`SessionNarrativeUpdate` to avoid accidental
+    misalignment between the summary and remaining verbatim turns.
     """
 
     model_config = ConfigDict(extra="forbid")

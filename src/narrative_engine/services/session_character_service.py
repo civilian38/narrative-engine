@@ -143,16 +143,10 @@ class SessionCharacterService:
         memory_cutoff_index: int,
         pre_cutoff_memory_summary: str | None,
     ) -> SessionCharacterRetrieve:
-        """Atomically update memory cutoff index and pre-cutoff memory summary.
+        """Atomically update ``memory_cutoff_index`` and ``pre_cutoff_memory_summary``.
 
-        Warning:
-            Both ``pre_cutoff_memory_summary`` and ``memory_cutoff_index``
-            affect the context passed to the LLM and cannot be modified through
-            :meth:`update`. In particular, arbitrarily changing
-            ``memory_cutoff_index`` can misalign ``pre_cutoff_memory_summary``
-            with the verbatim character memories (causing missing, duplicated,
-            or over-budget context) and degrade LLM response quality; a warning
-            log is emitted whenever ``memory_cutoff_index`` changes.
+        Not editable via :meth:`update`. Changing ``memory_cutoff_index`` emits a
+        warning log because misalignment with verbatim memories can degrade LLM output.
         """
         data = SessionCharacterMemoryCompactionUpdate(
             memory_cutoff_index=memory_cutoff_index,

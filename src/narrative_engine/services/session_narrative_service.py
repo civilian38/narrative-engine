@@ -156,16 +156,10 @@ class SessionNarrativeService:
         story_cutoff_index: int,
         pre_cutoff_story_summary: str | None,
     ) -> SessionNarrativeRetrieve:
-        """Atomically update story cutoff index and pre-cutoff story summary.
+        """Atomically update ``story_cutoff_index`` and ``pre_cutoff_story_summary``.
 
-        Warning:
-            Both ``pre_cutoff_story_summary`` and ``story_cutoff_index`` affect
-            the context passed to the LLM and cannot be modified through
-            :meth:`update`. In particular, arbitrarily changing
-            ``story_cutoff_index`` can misalign ``pre_cutoff_story_summary``
-            with the verbatim turn history (causing missing, duplicated, or
-            over-budget context) and degrade LLM response quality; a warning log
-            is emitted whenever ``story_cutoff_index`` changes.
+        Not editable via :meth:`update`. Changing ``story_cutoff_index`` emits a
+        warning log because misalignment with verbatim turns can degrade LLM output.
         """
         data = SessionNarrativeStoryCompactionUpdate(
             story_cutoff_index=story_cutoff_index,

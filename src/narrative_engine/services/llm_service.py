@@ -25,7 +25,7 @@ from narrative_engine.services.session_dialogue_service import SessionDialogueSe
 
 
 class LLMService:
-    """Build prompts for story and character-state generation."""
+    """Build localized LLM prompts, validation contexts, and persist generation results."""
 
     def __init__(
         self,

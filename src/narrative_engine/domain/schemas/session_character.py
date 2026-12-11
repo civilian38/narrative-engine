@@ -54,15 +54,10 @@ class SessionCharacterUpdate(BaseModel):
 
 
 class SessionCharacterMemoryCompactionUpdate(BaseModel):
-    """Payload for atomically updating character memory compaction state.
+    """Atomic update payload for ``memory_cutoff_index`` and ``pre_cutoff_memory_summary``.
 
-    Warning:
-        Both ``memory_cutoff_index`` and ``pre_cutoff_memory_summary`` directly
-        shape the compressed memories sent to the LLM, so neither is editable
-        through :class:`SessionCharacterUpdate`. In particular, arbitrarily
-        modifying ``memory_cutoff_index`` outside the compaction workflow can
-        desynchronize the summary from remaining verbatim memories and degrade
-        LLM response quality.
+    Kept separate from :class:`SessionCharacterUpdate` to avoid accidental
+    misalignment between the summary and remaining verbatim memories.
     """
 
     model_config = ConfigDict(extra="forbid")

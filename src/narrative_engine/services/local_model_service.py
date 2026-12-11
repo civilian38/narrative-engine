@@ -30,22 +30,16 @@ WAIT_PRIORITY = 2
 USER_INPUT_PRIORITY = 3
 
 class StreamJsonParser:
-    """Parse streamed story JSON and emit validated content items as they complete.
+    """Incrementally parse streamed story JSON, yielding validated content items.
 
-    The parser retains the complete response so :meth:`finish` can validate the
-    final document after its individual content items have been streamed.
+    Buffers the full stream so :meth:`finish` can validate the complete response.
     """
 
     def __init__(
         self,
         validation_context: Any | None = None,
     ):
-        """Initialize the parser with an optional Pydantic validation context.
-
-        Args:
-            validation_context: Context passed to Pydantic when validating story
-                content and the completed story response.
-        """
+        """Initialize the parser with an optional Pydantic validation context."""
         self.stack: list[str] = []
         self.raw_response: list[str] = []
         self.in_string = False
@@ -58,17 +52,10 @@ class StreamJsonParser:
         self,
         chunk: str,
     ) -> Iterator[StoryContentItem]:
-        """Consume a response chunk and yield each complete story content item.
-
-        Args:
-            chunk: The next text fragment from the model's streamed response.
-
-        Yields:
-            Validated narration or dialogue items completed by this chunk.
+        """Consume a streamed text chunk and yield any completed story content items.
 
         Raises:
-            InvalidModelResponseError: If the chunk completes malformed JSON or
-                an invalid story content item.
+            InvalidModelResponseError: On malformed JSON or an invalid content item.
         """
         self.raw_response.append(chunk)
 
@@ -150,13 +137,12 @@ class StreamJsonParser:
                 self.stack[-1] += c
 
     def finish(self) -> StoryCreationResponse:
-        """Validate and return the complete story response.
+        """Validate and return the buffered story response.
 
         Raises:
-            InvalidModelResponseError: If the response is incomplete.
-            InvalidOperationError: If no response chunks were received.
-            pydantic.ValidationError: If the complete JSON document does not
-                match the story response schema.
+            InvalidModelResponseError: If the JSON document is incomplete.
+            InvalidOperationError: If no chunks were received.
+            pydantic.ValidationError: If the document fails schema validation.
         """
         if self.stack or self.in_string:
             raise InvalidModelResponseError(
@@ -232,11 +218,10 @@ class CharacterUpdateTask(LLMTask):
 
 
 class LocalModelService:
-    """Coordinate local model calls, streamed output, and atomic story updates.
+    """Run local GGUF inference via a priority worker queue with atomic DB commits.
 
-    Story content is streamed as it is generated. Character updates are collected
-    in memory and persisted together with the story after all required model
-    responses have been validated.
+    Streams story items as they arrive, collects character updates in memory,
+    and commits all turn and character changes together after validation.
     """
 
     def __init__(
@@ -252,21 +237,9 @@ class LocalModelService:
         language: str | None = None,
         prompt_pack: PromptPack | None = None,
     ):
-        """Create the local model service and initialize its work queues.
+        """Load the local GGUF model and initialize the prompt service and task queue.
 
-        Args:
-            database: Database used to build prompts and persist generated data.
-            model_path: Filesystem path to the local language model.
-            n_gpu_layers: Number of model layers to place on the GPU.
-            n_ctx: Context window size configured for the model.
-            verbose: Whether the model runtime should emit verbose logs.
-            max_tokens: Maximum number of tokens requested per generation.
-            temperature: Sampling temperature used for model generation.
-            repeat_penalty: Penalty applied to repeated tokens.
-            language: Optional built-in prompt language code (e.g. ``"en"``,
-                ``"ko"``). Ignored when ``prompt_pack`` is provided.
-            prompt_pack: Optional custom :class:`PromptPack` overriding
-                ``language``.
+        ``prompt_pack`` takes precedence over ``language`` when provided.
         """
         self._worker_task = None
         self.prompt_pack = resolve_prompt_pack(

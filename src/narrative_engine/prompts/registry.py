@@ -59,13 +59,10 @@ def normalize_language_code(language: str) -> str:
 
 
 def get_prompt_pack(language: str) -> PromptPack:
-    """Look up a built-in :class:`PromptPack` by language code.
-
-    Supports exact codes (e.g. ``"en"``, ``"ko"``) as well as regional tags
-    sharing a supported primary language subtag (e.g. ``"en-US"``, ``"ko-KR"``).
+    """Return a built-in :class:`PromptPack` for an exact or regional language tag (e.g. ``"en"``, ``"ko-KR"``).
 
     Raises:
-        ConfigurationError: If ``language`` is empty or not supported.
+        ConfigurationError: If ``language`` is empty or unsupported.
     """
     normalized = normalize_language_code(language)
     if normalized in BUILTIN_PROMPT_PACKS:
@@ -87,15 +84,10 @@ def resolve_prompt_pack(
     language: str | None = None,
     prompt_pack: PromptPack | None = None,
 ) -> PromptPack:
-    """Resolve the active :class:`PromptPack` from ``prompt_pack`` or ``language``.
-
-    When ``prompt_pack`` is provided, it takes precedence over ``language``.
-    When both are omitted, :data:`narrative_engine.config.DEFAULT_LANGUAGE` is used.
+    """Resolve and validate the active :class:`PromptPack` (``prompt_pack`` overrides ``language``; defaults to ``DEFAULT_LANGUAGE``).
 
     Raises:
-        ConfigurationError: If ``prompt_pack`` is not a :class:`PromptPack`
-            instance, violates global DB length hard bounds, or if ``language``
-            is unsupported.
+        ConfigurationError: If ``prompt_pack`` is invalid or violates length bounds, or if ``language`` is unsupported.
     """
     if prompt_pack is not None:
         if not isinstance(prompt_pack, PromptPack):
