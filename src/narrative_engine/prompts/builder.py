@@ -1,6 +1,9 @@
-"""Prompt assembly built from domain ORM entities and a PromptPack."""
+"""Prompt assembly built from immutable prompt input DTOs and a PromptPack."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from enum import Enum
+from typing import Literal
 
 from narrative_engine.config import (
     CHARACTER_MIN_VERBATIM_MEMORIES,
@@ -15,15 +18,6 @@ from narrative_engine.config import (
     STORY_MIN_VERBATIM_TURNS,
     SUMMARY_TARGET_CONTEXT_RATIO,
 )
-from narrative_engine.domain.models import (
-    DialogueType,
-    SessionCharacter,
-    SessionCharacterMemory,
-    SessionCharacterOpinion,
-    SessionDialogue,
-    SessionNarrative,
-    SessionTurn,
-)
 from narrative_engine.domain.schemas.llm_io import (
     DialogueOutput,
     NarrationOutput,
@@ -32,22 +26,28 @@ from narrative_engine.domain.schemas.llm_io import (
 )
 from narrative_engine.exceptions import InvalidOperationError
 from narrative_engine.prompts.base import PromptPack
+from narrative_engine.prompts.inputs import (
+    CharacterIdentityInput,
+    CharacterMemoryInput,
+    CharacterMemorySummaryInput,
+    CharacterOpinionInput,
+    CharacterPromptInput,
+    CharacterUpdatePromptInput,
+    DialogueInput,
+    NarrativeContextInput,
+    StoryPromptInput,
+    TurnInput,
+    TurnMemoryPairInput,
+)
 
 TokenCounter = Callable[[str], int]
-_UNSET = object()
 
 
-class _AttributeOverrideProxy:
-    """Read-only proxy that overrides specific attributes without mutating ORM objects."""
+class _UnsetType(Enum):
+    UNSET = "UNSET"
 
-    def __init__(self, target: object, **overrides: object):
-        self._target = target
-        self._overrides = overrides
 
-    def __getattr__(self, name: str) -> object:
-        if name in self._overrides:
-            return self._overrides[name]
-        return getattr(self._target, name)
+_UNSET: Literal[_UnsetType.UNSET] = _UnsetType.UNSET
 
 
 class PromptBuilder:
@@ -64,62 +64,78 @@ class PromptBuilder:
     @classmethod
     def format_character_name_id_pairs(
         cls,
-        session_narrative: SessionNarrative,
+        characters: Sequence[CharacterIdentityInput | CharacterPromptInput],
         *,
-        exclude_ids: list[int] | None = None,
+        exclude_ids: Sequence[int] | None = None,
     ) -> list[str]:
-        """Format all character ``name(id:N)`` pairs for a session narrative."""
+        """Format all character ``name(id:N)`` pairs for a character sequence."""
         excluded = set(exclude_ids or ())
         return [
             cls.format_name_id(character.name, character.id)
-            for character in session_narrative.session_characters
+            for character in characters
             if character.id not in excluded
         ]
 
-    def format_narrative(self, session_narrative: SessionNarrative) -> str:
+    def format_narrative(self, narrative: NarrativeContextInput) -> str:
         """Render the world title, world setting, and current situation."""
         pack = self.prompt_pack
         return "\n".join(
             [
-                pack.world_header_template.format(title=session_narrative.title),
-                f"{pack.world_description_label}: {session_narrative.world_description}",
-                f"{pack.world_situation_label}: {session_narrative.situation}",
+                pack.world_header_template.format(title=narrative.title),
+                f"{pack.world_description_label}: {narrative.world_description}",
+                f"{pack.world_situation_label}: {narrative.situation}",
             ]
         )
 
-    def format_user_note(self, session_narrative: SessionNarrative) -> str | None:
+    def format_user_note(self, narrative: NarrativeContextInput) -> str | None:
         """Render the optional user-authored note when non-empty."""
-        note = session_narrative.user_note
+        note = narrative.user_note
         if not note or not note.strip():
             return None
         return f"{self.prompt_pack.user_note_header}\n{note.strip()}"
 
-    def format_opinion_to_someone(self, opinion: SessionCharacterOpinion) -> str:
+    def format_opinion_to_someone(self, opinion: CharacterOpinionInput) -> str:
         """Render an outgoing opinion from a character toward another character."""
-        name_id = self.format_name_id(opinion.to_character.name, opinion.to_character.id)
+        name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_to_someone_template.format(
             name_id=name_id,
             opinion=opinion.opinion,
         )
 
-    def format_opinion_from_someone(self, opinion: SessionCharacterOpinion) -> str:
+    def format_opinion_from_someone(self, opinion: CharacterOpinionInput) -> str:
         """Render an incoming opinion from another character toward this character."""
-        name_id = self.format_name_id(opinion.from_character.name, opinion.from_character.id)
+        name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_from_someone_template.format(
             name_id=name_id,
             opinion=opinion.opinion,
         )
 
-    def format_memory(self, memory: SessionCharacterMemory) -> str:
+    def format_memory(self, memory: CharacterMemoryInput) -> str:
         """Render a single turn memory entry for a character."""
         return self.prompt_pack.memory_entry_template.format(
-            turn_index=memory.session_turn.turn_index,
+            turn_index=memory.turn_index,
             memory=memory.memory,
+        )
+
+    def format_character_memory_turn_pair(self, pair: TurnMemoryPairInput) -> str:
+        """Render a turn's objective ``event_summary`` paired with the character's memory."""
+        event_summary = (pair.event_summary or "").strip()
+        if not event_summary:
+            if pair.dialogues:
+                event_summary = "\n".join(
+                    self.format_dialogue(dialogue) for dialogue in pair.dialogues
+                )
+            else:
+                event_summary = self.prompt_pack.memory_summary_no_event_summary
+        return self.prompt_pack.memory_summary_turn_pair_template.format(
+            turn_index=pair.turn_index,
+            event_summary=event_summary,
+            memory=pair.memory,
         )
 
     def format_character(
         self,
-        character: SessionCharacter,
+        character: CharacterPromptInput,
         *,
         opinion_to_ids: list[int] | None = None,
         opinion_from_ids: list[int] | None = None,
@@ -137,15 +153,19 @@ class PromptBuilder:
         if enable_history and max_memory_length != 0:
             cutoff_index = character.memory_cutoff_index
             pre_cutoff_summary = ""
+            ordered_memories = sorted(
+                character.memories,
+                key=lambda memory: memory.turn_index,
+            )
             if cutoff_index > 0:
                 memories = [
                     memory
-                    for memory in character.session_character_memories
-                    if memory.session_turn.turn_index >= cutoff_index
+                    for memory in ordered_memories
+                    if memory.turn_index >= cutoff_index
                 ]
                 pre_cutoff_summary = (character.pre_cutoff_memory_summary or "").strip()
             else:
-                memories = character.session_character_memories
+                memories = ordered_memories
 
             if max_memory_length > 0:
                 memories = memories[-max_memory_length:]
@@ -172,7 +192,7 @@ class PromptBuilder:
             to_ids_set = set(opinion_to_ids)
             opinion_to_result = [pack.opinions_to_others_header]
             for opinion in character.opinions_to_others:
-                if opinion.to_character_id in to_ids_set:
+                if opinion.character_id in to_ids_set:
                     opinion_to_result.append(self.format_opinion_to_someone(opinion))
 
             if len(opinion_to_result) < len(to_ids_set) + 1:
@@ -187,7 +207,7 @@ class PromptBuilder:
             from_ids_set = set(opinion_from_ids)
             opinion_from_result = [pack.opinions_from_others_header]
             for opinion in character.opinions_from_others:
-                if opinion.from_character_id in from_ids_set:
+                if opinion.character_id in from_ids_set:
                     opinion_from_result.append(self.format_opinion_from_someone(opinion))
 
             if len(opinion_from_result) < len(from_ids_set) + 1:
@@ -200,14 +220,17 @@ class PromptBuilder:
 
         return "\n".join(result)
 
-    def format_dialogue(self, dialogue: SessionDialogue) -> str:
+    def format_dialogue(self, dialogue: DialogueInput) -> str:
         """Render a persisted narration or dialogue entry."""
         pack = self.prompt_pack
-        if dialogue.kind == DialogueType.Narration:
+        if dialogue.kind == "Narration":
             return pack.narration_entry_template.format(content=dialogue.content)
 
-        assert dialogue.speaker is not None
-        name_id = self.format_name_id(dialogue.speaker.name, dialogue.speaker.id)
+        if dialogue.speaker_id is None or dialogue.speaker_name is None:
+            raise InvalidOperationError(
+                "Dialogue entry requires both speaker_id and speaker_name."
+            )
+        name_id = self.format_name_id(dialogue.speaker_name, dialogue.speaker_id)
         return pack.dialogue_entry_template.format(
             name_id=name_id,
             content=dialogue.content,
@@ -228,7 +251,7 @@ class PromptBuilder:
             f"Unsupported story content type: {type(item).__name__}"
         )
 
-    def format_turn(self, turn: SessionTurn, *, include_user_input: bool = False) -> str:
+    def format_turn(self, turn: TurnInput, *, include_user_input: bool = False) -> str:
         """Render one persisted story turn and its ordered dialogue items."""
         pack = self.prompt_pack
         result = [pack.turn_header_template.format(turn_index=turn.turn_index)]
@@ -236,12 +259,12 @@ class PromptBuilder:
         if include_user_input:
             result.append(turn.user_input)
 
-        for dialogue in turn.session_dialogues:
+        for dialogue in turn.dialogues:
             result.append(self.format_dialogue(dialogue))
 
         return "\n".join(result)
 
-    def format_turn_summary(self, turn: SessionTurn) -> str:
+    def format_turn_summary(self, turn: TurnInput) -> str:
         """Render a turn as an objective ``event_summary``, falling back to full turn text if empty."""
         summary = (turn.event_summary or "").strip()
         if not summary:
@@ -253,7 +276,7 @@ class PromptBuilder:
 
     def format_story_history(
         self,
-        turns: list[SessionTurn],
+        turns: Sequence[TurnInput],
         *,
         recent_full_turns: int | None = RECENT_FULL_TURNS_COUNT,
         cutoff_index: int = 0,
@@ -268,10 +291,11 @@ class PromptBuilder:
         """
         pack = self.prompt_pack
         parts: list[str] = []
+        ordered_turns = sorted(turns, key=lambda turn: turn.turn_index)
 
         if cutoff_index > 0:
             active_turns = [
-                turn for turn in turns if turn.turn_index >= cutoff_index
+                turn for turn in ordered_turns if turn.turn_index >= cutoff_index
             ]
             summary_text = (pre_cutoff_summary or "").strip()
             if summary_text:
@@ -282,13 +306,13 @@ class PromptBuilder:
                 )
                 parts.append(f"{summary_header}\n{summary_text}")
         else:
-            active_turns = turns
+            active_turns = ordered_turns
 
         if not active_turns:
             return "\n\n".join(parts)
 
         if recent_full_turns is None:
-            older_turns: list[SessionTurn] = []
+            older_turns: list[TurnInput] = []
             recent_turns = active_turns
         elif recent_full_turns <= 0:
             older_turns = active_turns
@@ -325,14 +349,14 @@ class PromptBuilder:
 
     def build_story_prompt(
         self,
-        session_narrative: SessionNarrative,
+        story_input: StoryPromptInput,
         user_input: str,
     ) -> tuple[list[int], str]:
         """Build the story-generation prompt and return ``(allowed_ids, prompt)``."""
         pack = self.prompt_pack
-        character_ids = [
-            character.id for character in session_narrative.session_characters
-        ]
+        narrative = story_input.narrative
+        characters = story_input.characters
+        character_ids = [character.id for character in characters]
         character_text = "\n\n".join(
             self.format_character(
                 character,
@@ -343,16 +367,16 @@ class PromptBuilder:
                 ],
                 enable_history=False,
             )
-            for character in session_narrative.session_characters
+            for character in characters
         )
         history_text = self.format_story_history(
-            session_narrative.session_turns,
+            narrative.turns,
             recent_full_turns=None,
-            cutoff_index=session_narrative.story_cutoff_index,
-            pre_cutoff_summary=session_narrative.pre_cutoff_story_summary,
+            cutoff_index=narrative.story_cutoff_index,
+            pre_cutoff_summary=narrative.pre_cutoff_story_summary,
         )
         allowed_id_pair = "|".join(
-            self.format_character_name_id_pairs(session_narrative)
+            self.format_character_name_id_pairs(characters)
         )
 
         output_instructions = pack.story_output_instructions_template.format(
@@ -362,9 +386,9 @@ class PromptBuilder:
 
         sections = [
             pack.story_intro,
-            self.format_narrative(session_narrative),
+            self.format_narrative(narrative),
         ]
-        user_note_section = self.format_user_note(session_narrative)
+        user_note_section = self.format_user_note(narrative)
         if user_note_section is not None:
             sections.append(user_note_section)
         sections.extend(
@@ -380,7 +404,7 @@ class PromptBuilder:
 
     def build_character_update_prompt(
         self,
-        character: SessionCharacter,
+        update_input: CharacterUpdatePromptInput,
         story_result: StoryCreationResponse,
     ) -> tuple[list[int], str]:
         """Build a perspective-isolated character-update prompt and return ``(allowed_target_ids, prompt)``.
@@ -389,25 +413,26 @@ class PromptBuilder:
         character-specific data (profile, memories, status, opinions, allowed IDs) last.
         """
         pack = self.prompt_pack
-        story = character.session_narrative
+        narrative = update_input.narrative
+        character = update_input.character
         other_character_ids = [
             other.id
-            for other in story.session_characters
+            for other in update_input.other_characters
             if other.id != character.id
         ]
 
-        turns = story.session_turns
         history_parts: list[str] = []
         prior_history = self.format_story_history(
-            turns,
-            cutoff_index=story.story_cutoff_index,
-            pre_cutoff_summary=story.pre_cutoff_story_summary,
+            narrative.turns,
+            cutoff_index=narrative.story_cutoff_index,
+            pre_cutoff_summary=narrative.pre_cutoff_story_summary,
         )
         if prior_history:
             history_parts.append(prior_history)
-        current_turn_lines = list()
-        for content in story_result.contents:
-            current_turn_lines.append(self.format_story_content_item(content))
+        current_turn_lines = [
+            self.format_story_content_item(content)
+            for content in story_result.contents
+        ]
 
         history_parts.append(
             f"{pack.character_update_current_turn_header}\n"
@@ -430,15 +455,18 @@ class PromptBuilder:
             enable_history=True,
         )
         allowed_id_pair = "|".join(
-            self.format_character_name_id_pairs(story, exclude_ids=[character.id])
+            self.format_character_name_id_pairs(
+                update_input.other_characters,
+                exclude_ids=[character.id],
+            )
         )
 
         sections = [
             # Shared across all characters updated in this turn
             pack.character_update_intro,
-            self.format_narrative(story),
+            self.format_narrative(narrative),
         ]
-        user_note_section = self.format_user_note(story)
+        user_note_section = self.format_user_note(narrative)
         if user_note_section is not None:
             sections.append(user_note_section)
         sections.extend(
@@ -451,6 +479,192 @@ class PromptBuilder:
             ]
         )
         return other_character_ids, "\n\n".join(sections)
+
+    def build_character_memory_summary_prompt(
+        self,
+        summary_input: CharacterMemorySummaryInput,
+        target_turn_index: int,
+        token_counter: TokenCounter,
+        n_ctx: int = N_CTX,
+        *,
+        max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    ) -> str:
+        """Build a character memory compaction prompt summarizing history up through ``target_turn_index``.
+
+        By default, includes all chronological ``(event_summary, memory)`` pairs
+        from the character's oldest memory through ``target_turn_index``. If the
+        assembled prompt exceeds the available context budget derived from
+        ``n_ctx``, falls back to incorporating the character's existing
+        ``pre_cutoff_memory_summary`` (when valid for ``target_turn_index``) and
+        packs as many recent turns backward from ``target_turn_index`` as fit.
+
+        Raises:
+            ValueError: If numeric arguments are invalid.
+            InvalidOperationError: If there are no memories/summary up through
+                ``target_turn_index``, or if even the minimal prompt cannot fit
+                within the available token budget.
+        """
+        if (
+            isinstance(target_turn_index, bool)
+            or not isinstance(target_turn_index, int)
+            or target_turn_index < 0
+        ):
+            raise ValueError("target_turn_index must be a non-negative integer.")
+
+        self._validate_compaction_budget_args(
+            target_context_ratio=1.0,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=0,
+            min_verbatim_count=0,
+        )
+
+        pack = self.prompt_pack
+        safety_margin = self.calculate_context_safety_margin(n_ctx)
+        max_prompt_tokens = n_ctx - max_output_tokens - safety_margin
+
+        ordered_pairs = sorted(
+            (
+                pair
+                for pair in summary_input.turn_pairs
+                if pair.turn_index <= target_turn_index
+            ),
+            key=lambda pair: pair.turn_index,
+        )
+        formatted_pairs = [
+            self.format_character_memory_turn_pair(pair)
+            for pair in ordered_pairs
+        ]
+
+        cutoff_index = summary_input.memory_cutoff_index
+        existing_summary = (summary_input.pre_cutoff_memory_summary or "").strip()
+        use_existing_summary = (
+                0 < cutoff_index <= target_turn_index + 1
+                and bool(existing_summary)
+        )
+
+        intro_section = pack.memory_summary_intro_template.format(
+            target_turn_index=target_turn_index,
+        )
+        name_id = self.format_name_id(
+            summary_input.character_name,
+            summary_input.character_id,
+        )
+        character_profile = "\n".join(
+            [
+                pack.character_header_template.format(name_id=name_id),
+                f"{pack.character_background_label}: {summary_input.background_description}",
+            ]
+        )
+        character_section = f"{pack.memory_summary_character_header}\n{character_profile}"
+        output_instructions_section = (
+            pack.memory_summary_output_instructions_template.format(
+                target_turn_index=target_turn_index,
+                max_memory_summary_length=pack.max_memory_summary_length,
+            )
+        )
+
+        existing_summary_section: str | None = None
+        if use_existing_summary:
+            last_summarized_turn_index = cutoff_index - 1
+            existing_header = (
+                pack.memory_summary_existing_summary_header_template.format(
+                    cutoff_index=cutoff_index,
+                    last_summarized_turn_index=last_summarized_turn_index,
+                )
+            )
+            existing_guidance = (
+                pack.memory_summary_existing_summary_guidance_template.format(
+                    cutoff_index=cutoff_index,
+                    last_summarized_turn_index=last_summarized_turn_index,
+                )
+            )
+            existing_summary_section = (
+                f"{existing_header}\n{existing_guidance}\n\n{existing_summary}"
+            )
+
+        def _render(
+            *,
+            include_existing_summary: bool,
+            selected_pair_texts: list[str],
+        ) -> str:
+            sections = [intro_section, character_section]
+            if include_existing_summary and existing_summary_section is not None:
+                sections.append(existing_summary_section)
+            if selected_pair_texts:
+                sections.append(
+                    f"{pack.memory_summary_turn_pairs_header}\n"
+                    + "\n\n".join(selected_pair_texts)
+                )
+            sections.append(output_instructions_section)
+            return "\n\n".join(sections)
+
+        if not formatted_pairs:
+            if not use_existing_summary:
+                raise InvalidOperationError(
+                    f"Character {summary_input.character_name!r} "
+                    f"(id={summary_input.character_id}) has no memories "
+                    f"up to turn {target_turn_index} to summarize."
+                )
+            summary_only_prompt = _render(
+                include_existing_summary=True,
+                selected_pair_texts=[],
+            )
+            if token_counter(summary_only_prompt) > max_prompt_tokens:
+                raise InvalidOperationError(
+                    f"Cannot fit character memory summary prompt for "
+                    f"{summary_input.character_name!r} (id={summary_input.character_id}) "
+                    f"within the available token budget "
+                    f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+                )
+            return summary_only_prompt
+
+        full_prompt = _render(
+            include_existing_summary=False,
+            selected_pair_texts=formatted_pairs,
+        )
+        if token_counter(full_prompt) <= max_prompt_tokens:
+            return full_prompt
+
+        if use_existing_summary:
+            zero_pair_prompt = _render(
+                include_existing_summary=True,
+                selected_pair_texts=[],
+            )
+            if token_counter(zero_pair_prompt) > max_prompt_tokens:
+                raise InvalidOperationError(
+                    f"Cannot fit character memory summary prompt for "
+                    f"{summary_input.character_name!r} (id={summary_input.character_id}) "
+                    f"within the available token budget "
+                    f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+                )
+            best_prompt: str | None = zero_pair_prompt
+        else:
+            best_prompt = None
+
+        lo = 1
+        hi = len(formatted_pairs)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = _render(
+                include_existing_summary=use_existing_summary,
+                selected_pair_texts=formatted_pairs[-mid:],
+            )
+            if token_counter(candidate) <= max_prompt_tokens:
+                best_prompt = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best_prompt is None:
+            raise InvalidOperationError(
+                f"Cannot fit character memory summary prompt for "
+                f"{summary_input.character_name!r} (id={summary_input.character_id}) "
+                f"within the available token budget "
+                f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+            )
+
+        return best_prompt
 
     def build_validation_retry_feedback(self, error_summary: str) -> str:
         """Render localized schema-validation feedback appended on retries."""
@@ -532,68 +746,108 @@ class PromptBuilder:
 
     def count_story_prompt_tokens(
         self,
-        session_narrative: SessionNarrative,
+        story_input: StoryPromptInput,
         token_counter: TokenCounter,
         *,
         user_input: str = "",
         story_cutoff_index: int | None = None,
-        pre_cutoff_story_summary: str | None | object = _UNSET,
+        pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
         """Count the token length of the assembled story-generation prompt."""
-        narrative_view: object = session_narrative
-        if story_cutoff_index is not None or pre_cutoff_story_summary is not _UNSET:
-            overrides: dict[str, object] = {}
-            if story_cutoff_index is not None:
-                if story_cutoff_index < 0:
-                    raise ValueError("story_cutoff_index must be non-negative.")
-                overrides["story_cutoff_index"] = story_cutoff_index
-            if pre_cutoff_story_summary is not _UNSET:
-                overrides["pre_cutoff_story_summary"] = pre_cutoff_story_summary
-            narrative_view = _AttributeOverrideProxy(session_narrative, **overrides)
+        effective_input = story_input
+        if story_cutoff_index is not None or not isinstance(
+            pre_cutoff_story_summary, _UnsetType
+        ):
+            if story_cutoff_index is not None and (
+                isinstance(story_cutoff_index, bool) or story_cutoff_index < 0
+            ):
+                raise ValueError("story_cutoff_index must be non-negative.")
+            narrative = story_input.narrative
+            effective_narrative = replace(
+                narrative,
+                story_cutoff_index=(
+                    narrative.story_cutoff_index
+                    if story_cutoff_index is None
+                    else story_cutoff_index
+                ),
+                pre_cutoff_story_summary=(
+                    narrative.pre_cutoff_story_summary
+                    if isinstance(pre_cutoff_story_summary, _UnsetType)
+                    else pre_cutoff_story_summary
+                ),
+            )
+            effective_input = replace(story_input, narrative=effective_narrative)
 
-        _, prompt = self.build_story_prompt(
-            narrative_view,  # type: ignore[arg-type]
-            user_input,
-        )
+        _, prompt = self.build_story_prompt(effective_input, user_input)
         return token_counter(prompt)
 
     def count_character_update_prompt_tokens(
         self,
-        character: SessionCharacter,
+        update_input: CharacterUpdatePromptInput,
         token_counter: TokenCounter,
         *,
         story_result: StoryCreationResponse | None = None,
         story_cutoff_index: int | None = None,
-        pre_cutoff_story_summary: str | None | object = _UNSET,
+        pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
         memory_cutoff_index: int | None = None,
-        pre_cutoff_memory_summary: str | None | object = _UNSET,
+        pre_cutoff_memory_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
         """Count the token length of the assembled character-update prompt."""
-        character_overrides: dict[str, object] = {}
-        if story_cutoff_index is not None or pre_cutoff_story_summary is not _UNSET:
-            story_overrides: dict[str, object] = {}
-            if story_cutoff_index is not None:
-                if story_cutoff_index < 0:
-                    raise ValueError("story_cutoff_index must be non-negative.")
-                story_overrides["story_cutoff_index"] = story_cutoff_index
-            if pre_cutoff_story_summary is not _UNSET:
-                story_overrides["pre_cutoff_story_summary"] = pre_cutoff_story_summary
-            character_overrides["session_narrative"] = _AttributeOverrideProxy(
-                character.session_narrative,
-                **story_overrides,
+        effective_narrative = update_input.narrative
+        if story_cutoff_index is not None or not isinstance(
+            pre_cutoff_story_summary, _UnsetType
+        ):
+            if story_cutoff_index is not None and (
+                isinstance(story_cutoff_index, bool) or story_cutoff_index < 0
+            ):
+                raise ValueError("story_cutoff_index must be non-negative.")
+            effective_narrative = replace(
+                effective_narrative,
+                story_cutoff_index=(
+                    effective_narrative.story_cutoff_index
+                    if story_cutoff_index is None
+                    else story_cutoff_index
+                ),
+                pre_cutoff_story_summary=(
+                    effective_narrative.pre_cutoff_story_summary
+                    if isinstance(pre_cutoff_story_summary, _UnsetType)
+                    else pre_cutoff_story_summary
+                ),
             )
 
-        if memory_cutoff_index is not None:
-            if memory_cutoff_index < 0:
+        effective_character = update_input.character
+        if memory_cutoff_index is not None or not isinstance(
+            pre_cutoff_memory_summary, _UnsetType
+        ):
+            if memory_cutoff_index is not None and (
+                isinstance(memory_cutoff_index, bool) or memory_cutoff_index < 0
+            ):
                 raise ValueError("memory_cutoff_index must be non-negative.")
-            character_overrides["memory_cutoff_index"] = memory_cutoff_index
-        if pre_cutoff_memory_summary is not _UNSET:
-            character_overrides["pre_cutoff_memory_summary"] = pre_cutoff_memory_summary
+            effective_character = replace(
+                effective_character,
+                memory_cutoff_index=(
+                    effective_character.memory_cutoff_index
+                    if memory_cutoff_index is None
+                    else memory_cutoff_index
+                ),
+                pre_cutoff_memory_summary=(
+                    effective_character.pre_cutoff_memory_summary
+                    if isinstance(pre_cutoff_memory_summary, _UnsetType)
+                    else pre_cutoff_memory_summary
+                ),
+            )
 
-        character_view: object = (
-            _AttributeOverrideProxy(character, **character_overrides)
-            if character_overrides
-            else character
+        effective_input = (
+            replace(
+                update_input,
+                narrative=effective_narrative,
+                character=effective_character,
+            )
+            if (
+                effective_narrative is not update_input.narrative
+                or effective_character is not update_input.character
+            )
+            else update_input
         )
         effective_story_result = (
             story_result
@@ -606,14 +860,14 @@ class PromptBuilder:
             )
         )
         _, prompt = self.build_character_update_prompt(
-            character_view,  # type: ignore[arg-type]
+            effective_input,
             effective_story_result,
         )
         return token_counter(prompt)
 
     def estimate_story_projected_tokens(
         self,
-        session_narrative: SessionNarrative,
+        story_input: StoryPromptInput,
         token_counter: TokenCounter,
         *,
         n_ctx: int = N_CTX,
@@ -621,7 +875,7 @@ class PromptBuilder:
         projected_user_input_tokens: int = PROJECTED_STORY_USER_INPUT_TOKENS,
         user_input: str = "",
         story_cutoff_index: int | None = None,
-        pre_cutoff_story_summary: str | None | object = _UNSET,
+        pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
         """Estimate next-turn story context tokens (prompt + output + input delta + safety margin).
 
@@ -635,7 +889,7 @@ class PromptBuilder:
             min_verbatim_count=0,
         )
         prompt_tokens = self.count_story_prompt_tokens(
-            session_narrative,
+            story_input,
             token_counter,
             user_input=user_input,
             story_cutoff_index=story_cutoff_index,
@@ -650,7 +904,7 @@ class PromptBuilder:
 
     def estimate_character_update_projected_tokens(
         self,
-        character: SessionCharacter,
+        update_input: CharacterUpdatePromptInput,
         token_counter: TokenCounter,
         *,
         n_ctx: int = N_CTX,
@@ -658,9 +912,9 @@ class PromptBuilder:
         projected_next_turn_tokens: int = PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
         story_result: StoryCreationResponse | None = None,
         story_cutoff_index: int | None = None,
-        pre_cutoff_story_summary: str | None | object = _UNSET,
+        pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
         memory_cutoff_index: int | None = None,
-        pre_cutoff_memory_summary: str | None | object = _UNSET,
+        pre_cutoff_memory_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
         """Estimate next-turn character-update tokens (prompt + output + turn delta + safety margin).
 
@@ -674,7 +928,7 @@ class PromptBuilder:
             min_verbatim_count=0,
         )
         prompt_tokens = self.count_character_update_prompt_tokens(
-            character,
+            update_input,
             token_counter,
             story_result=story_result,
             story_cutoff_index=story_cutoff_index,
@@ -691,7 +945,7 @@ class PromptBuilder:
 
     def find_target_story_cutoff_index(
         self,
-        session_narrative: SessionNarrative,
+        story_input: StoryPromptInput,
         token_counter: TokenCounter,
         target_context_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
         n_ctx: int = N_CTX,
@@ -713,11 +967,11 @@ class PromptBuilder:
             min_verbatim_count=min_verbatim_turns,
         )
         target_tokens = int(n_ctx * target_context_ratio)
-        current_cutoff = session_narrative.story_cutoff_index
+        current_cutoff = story_input.narrative.story_cutoff_index
 
         if (
             self.estimate_story_projected_tokens(
-                session_narrative,
+                story_input,
                 token_counter,
                 n_ctx=n_ctx,
                 max_output_tokens=max_output_tokens,
@@ -728,7 +982,7 @@ class PromptBuilder:
             return current_cutoff
 
         ordered_turns = sorted(
-            session_narrative.session_turns,
+            story_input.narrative.turns,
             key=lambda turn: turn.turn_index,
         )
         if not ordered_turns:
@@ -750,7 +1004,7 @@ class PromptBuilder:
         )
         for candidate_cutoff in range(current_cutoff + 1, max_cutoff + 1):
             projected_tokens = self.estimate_story_projected_tokens(
-                session_narrative,
+                story_input,
                 token_counter,
                 n_ctx=n_ctx,
                 max_output_tokens=max_output_tokens,
@@ -765,14 +1019,14 @@ class PromptBuilder:
 
     def find_target_character_memory_cutoff_index(
         self,
-        character: SessionCharacter,
+        update_input: CharacterUpdatePromptInput,
         token_counter: TokenCounter,
         target_context_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
         n_ctx: int = N_CTX,
         *,
         story_result: StoryCreationResponse | None = None,
         story_cutoff_index: int | None = None,
-        pre_cutoff_story_summary: str | None | object = _UNSET,
+        pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
         max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
         projected_next_turn_tokens: int = PROJECTED_CHARACTER_NEXT_TURN_TOKENS,
         min_verbatim_memories: int = CHARACTER_MIN_VERBATIM_MEMORIES,
@@ -790,11 +1044,11 @@ class PromptBuilder:
             min_verbatim_count=min_verbatim_memories,
         )
         target_tokens = int(n_ctx * target_context_ratio)
-        current_cutoff = character.memory_cutoff_index
+        current_cutoff = update_input.character.memory_cutoff_index
 
         if (
             self.estimate_character_update_projected_tokens(
-                character,
+                update_input,
                 token_counter,
                 n_ctx=n_ctx,
                 max_output_tokens=max_output_tokens,
@@ -808,18 +1062,18 @@ class PromptBuilder:
             return current_cutoff
 
         ordered_memories = sorted(
-            character.session_character_memories,
-            key=lambda memory: memory.session_turn.turn_index,
+            update_input.character.memories,
+            key=lambda memory: memory.turn_index,
         )
         if not ordered_memories:
             return current_cutoff
 
         if min_verbatim_memories == 0:
-            floor_cutoff = ordered_memories[-1].session_turn.turn_index + 1
+            floor_cutoff = ordered_memories[-1].turn_index + 1
         elif len(ordered_memories) <= min_verbatim_memories:
             return current_cutoff
         else:
-            floor_cutoff = ordered_memories[-min_verbatim_memories].session_turn.turn_index
+            floor_cutoff = ordered_memories[-min_verbatim_memories].turn_index
 
         max_cutoff = max(current_cutoff, floor_cutoff)
         if max_cutoff <= current_cutoff:
@@ -830,7 +1084,7 @@ class PromptBuilder:
         )
         for candidate_cutoff in range(current_cutoff + 1, max_cutoff + 1):
             projected_tokens = self.estimate_character_update_projected_tokens(
-                character,
+                update_input,
                 token_counter,
                 n_ctx=n_ctx,
                 max_output_tokens=max_output_tokens,

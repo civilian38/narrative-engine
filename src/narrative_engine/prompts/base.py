@@ -62,6 +62,16 @@ class PromptPack:
     character_update_rules_and_output_instructions_template: str
     character_update_target_header: str
 
+    # Character memory summary prompt (context compaction)
+    memory_summary_intro_template: str
+    memory_summary_character_header: str
+    memory_summary_existing_summary_header_template: str
+    memory_summary_existing_summary_guidance_template: str
+    memory_summary_turn_pairs_header: str
+    memory_summary_turn_pair_template: str
+    memory_summary_no_event_summary: str
+    memory_summary_output_instructions_template: str
+
     # Shared labels & retry feedback
     allowed_ids_label: str
     validation_retry_feedback_template: str

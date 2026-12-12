@@ -2,9 +2,8 @@
 
 import asyncio
 import json
+import sys
 import time
-
-from sqlalchemy.orm import selectinload
 
 from narrative_engine.config import (
     CHARACTER_UPDATE_MAX_TOKENS_CAP,
@@ -25,6 +24,13 @@ from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
 from narrative_engine.engine import NarrativeEngine
+from narrative_engine.exceptions import ResourceNotFoundError
+from narrative_engine.prompts import (
+    CharacterMemorySummaryInput,
+    PromptBuilder,
+    TurnMemoryPairInput,
+    resolve_prompt_pack,
+)
 
 MODEL_REPO_ID = "unsloth/gemma-4-E4B-it-GGUF"
 MODEL_FILENAME = "gemma-4-E4B-it-Q8_0.gguf"
@@ -267,7 +273,8 @@ def print_prompt_token_diagnostics(
     title: str = "다음 턴 프롬프트 토큰 크기 및 압축 진단",
 ) -> None:
     """Measure next-turn story and character-update prompt tokens via PromptBuilder helpers."""
-    builder = engine.local_model_service.llm_service.prompt_builder
+    llm_service = engine.local_model_service.llm_service
+    builder = llm_service.prompt_builder
     token_counter = make_token_counter(engine)
     n_ctx = engine.local_model_service.llm.n_ctx()
     story_max_output_tokens = engine.local_model_service.max_tokens
@@ -278,79 +285,63 @@ def print_prompt_token_diagnostics(
     trigger_tokens = int(n_ctx * SUMMARY_TRIGGER_CONTEXT_RATIO)
     target_tokens = int(n_ctx * SUMMARY_TARGET_CONTEXT_RATIO)
 
-    with engine.database.session() as session:
-        narrative = session.get(
-            SessionNarrative,
-            session_narrative_id,
-            options=[
-                selectinload(SessionNarrative.session_characters).options(
-                    selectinload(SessionCharacter.session_narrative),
-                    selectinload(SessionCharacter.opinions_to_others).selectinload(
-                        SessionCharacterOpinion.to_character
-                    ),
-                    selectinload(
-                        SessionCharacter.session_character_memories
-                    ).selectinload(SessionCharacterMemory.session_turn),
-                ),
-                selectinload(SessionNarrative.session_turns)
-                .selectinload(SessionTurn.session_dialogues)
-                .selectinload(SessionDialogue.speaker),
-            ],
-        )
-        if narrative is None:
-            print(f"\n--- 프롬프트 토큰 진단 실패: SessionNarrative id={session_narrative_id} 없음 ---")
-            return
+    try:
+        story_input = llm_service.load_story_prompt_input(session_narrative_id)
+    except ResourceNotFoundError:
+        print(f"\n--- 프롬프트 토큰 진단 실패: SessionNarrative id={session_narrative_id} 없음 ---")
+        return
 
-        current_story_cutoff_index = narrative.story_cutoff_index
-        story_prompt_tokens = builder.count_story_prompt_tokens(
-            narrative,
+    current_story_cutoff_index = story_input.narrative.story_cutoff_index
+    story_prompt_tokens = builder.count_story_prompt_tokens(
+        story_input,
+        token_counter,
+    )
+    story_projected_tokens = builder.estimate_story_projected_tokens(
+        story_input,
+        token_counter,
+        n_ctx=n_ctx,
+        max_output_tokens=story_max_output_tokens,
+    )
+    target_story_cutoff = builder.find_target_story_cutoff_index(
+        story_input,
+        token_counter,
+        target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
+        n_ctx=n_ctx,
+        max_output_tokens=story_max_output_tokens,
+    )
+
+    character_reports = []
+    for character in story_input.characters:
+        update_input = llm_service.load_character_update_prompt_input(character.id)
+        char_prompt_tokens = builder.count_character_update_prompt_tokens(
+            update_input,
             token_counter,
         )
-        story_projected_tokens = builder.estimate_story_projected_tokens(
-            narrative,
+        char_projected_tokens = builder.estimate_character_update_projected_tokens(
+            update_input,
             token_counter,
             n_ctx=n_ctx,
-            max_output_tokens=story_max_output_tokens,
+            max_output_tokens=character_max_output_tokens,
         )
-        target_story_cutoff = builder.find_target_story_cutoff_index(
-            narrative,
+        target_memory_cutoff = builder.find_target_character_memory_cutoff_index(
+            update_input,
             token_counter,
             target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
             n_ctx=n_ctx,
-            max_output_tokens=story_max_output_tokens,
+            max_output_tokens=character_max_output_tokens,
         )
-
-        character_reports = []
-        for character in narrative.session_characters:
-            char_prompt_tokens = builder.count_character_update_prompt_tokens(
-                character,
-                token_counter,
-            )
-            char_projected_tokens = builder.estimate_character_update_projected_tokens(
-                character,
-                token_counter,
-                n_ctx=n_ctx,
-                max_output_tokens=character_max_output_tokens,
-            )
-            target_memory_cutoff = builder.find_target_character_memory_cutoff_index(
-                character,
-                token_counter,
-                target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
-                n_ctx=n_ctx,
-                max_output_tokens=character_max_output_tokens,
-            )
-            character_reports.append(
-                {
-                    "character_id": character.id,
-                    "name": character.name,
-                    "prompt_tokens": char_prompt_tokens,
-                    "projected_tokens": char_projected_tokens,
-                    "projected_ratio": round(char_projected_tokens / n_ctx, 4),
-                    "exceeds_trigger": char_projected_tokens >= trigger_tokens,
-                    "current_memory_cutoff_index": character.memory_cutoff_index,
-                    "target_memory_cutoff_index": target_memory_cutoff,
-                }
-            )
+        character_reports.append(
+            {
+                "character_id": character.id,
+                "name": character.name,
+                "prompt_tokens": char_prompt_tokens,
+                "projected_tokens": char_projected_tokens,
+                "projected_ratio": round(char_projected_tokens / n_ctx, 4),
+                "exceeds_trigger": char_projected_tokens >= trigger_tokens,
+                "current_memory_cutoff_index": character.memory_cutoff_index,
+                "target_memory_cutoff_index": target_memory_cutoff,
+            }
+        )
 
     print_json_block(
         title,
@@ -371,6 +362,118 @@ def print_prompt_token_diagnostics(
             "character_update_prompts": character_reports,
         },
     )
+
+
+def print_character_memory_summary_prompt_preview(
+    engine: NarrativeEngine,
+    session_character_id: int,
+    target_turn_index: int,
+    *,
+    n_ctx_override: int | None = None,
+    max_output_tokens: int | None = None,
+    title: str = "캐릭터 기억 요약 프롬프트 미리보기",
+) -> None:
+    """Build and print a character memory summary prompt using the engine's DB and tokenizer."""
+    llm_service = engine.local_model_service.llm_service
+    token_counter = make_token_counter(engine)
+    effective_n_ctx = (
+        engine.local_model_service.llm.n_ctx()
+        if n_ctx_override is None
+        else n_ctx_override
+    )
+    effective_max_output = (
+        min(engine.local_model_service.max_tokens, CHARACTER_UPDATE_MAX_TOKENS_CAP)
+        if max_output_tokens is None
+        else max_output_tokens
+    )
+    prompt = llm_service.create_character_memory_summary_prompt(
+        session_character_id,
+        target_turn_index=target_turn_index,
+        token_counter=token_counter,
+        n_ctx=effective_n_ctx,
+        max_output_tokens=effective_max_output,
+    )
+    prompt_tokens = token_counter(prompt)
+    print(
+        f"\n========== [{title} | character_id={session_character_id} | "
+        f"target_turn={target_turn_index} | {prompt_tokens} tokens / n_ctx={effective_n_ctx}] =========="
+    )
+    print(prompt)
+    print("=" * 72)
+
+
+def test_character_memory_summary_prompt(language: str = "ko") -> None:
+    """Print assembled character memory summary prompts (normal & n_ctx-overflow) without loading a GGUF model."""
+    pack = resolve_prompt_pack(language=language)
+    builder = PromptBuilder(pack)
+
+    sample_input = CharacterMemorySummaryInput(
+        character_id=1,
+        character_name="미라",
+        background_description="항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있다.",
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary=(
+            "사흘째 꺼진 등대와 정체불명의 배 때문에 불안하던 차에 왕실 경비대원 도윤이 "
+            "동행을 제안해 안도감을 느꼈고, 옛 북부 항로 문양이 새겨진 황동 열쇠를 발견하며 "
+            "도윤을 든든한 동료로 신뢰하게 되었다."
+        ),
+        turn_pairs=(
+            TurnMemoryPairInput(
+                turn_index=0,
+                event_summary="북쪽 선착장에 깃발 없는 배가 정박했고, 미라와 도윤이 합류해 등대 쪽을 함께 조사하기로 했다.",
+                memory="사흘째 꺼진 등대 때문에 불안했는데, 왕실 경비대원인 도윤이 먼저 합류를 제안해 큰 안도감을 느꼈다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=1,
+                event_summary="미라가 등대 계단 아래에서 항로 문양이 새겨진 황동 열쇠를 발견해 챙겼고, 도윤이 그 문양을 확인했다.",
+                memory="옛 항로 문양이 새겨진 황동 열쇠를 손에 쥐자 등대 아래 숨겨진 진실에 가까워진 기분이 들었다. 도윤도 수사에 진심인 듯 보였다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=2,
+                event_summary="미라가 황동 열쇠를 꺼내 보였고, 도윤은 입구의 젖은 발자국을 살핀 뒤 아래쪽 통로를 확인하자고 제안했다.",
+                memory="도윤이 젖은 발자국과 밀물 시간까지 챙겨주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 확신했다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=3,
+                event_summary="미라와 도윤이 등대 지하 계단으로 내려갔고, 지하 수로 너머에서 낯선 사람들의 목소리가 들렸다.",
+                memory="어두운 지하 수로에서 낯선 목소리가 들려 등골이 서늘했지만, 도윤이 앞장서서 나를 보호하려 한다고 느껴 열쇠를 더 단단히 쥐었다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=4,
+                event_summary="수로 너머 선원들이 도윤의 이름을 부르며 열쇠 인계를 요구했고, 도윤이 미라 앞을 막아서며 열쇠를 내놓으라 했다.",
+                memory="믿었던 도윤이 밀수 조직과 한패였다는 사실에 큰 배신감과 충격을 받았고, 이제 누구도 쉽게 믿어선 안 된다고 깨달았다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=5,
+                event_summary="미라가 안개 낀 비상 수로 쪽으로 몸을 던져 도주했고, 떨어뜨린 지도 조각 하나가 선원들의 손에 넘어갔다.",
+                memory="간신히 빠져나왔지만 북부 항로 일부가 적힌 지도 조각을 잃어버려 불안하다. 열쇠를 지키며 도윤보다 먼저 지하 수로의 끝을 찾아야 한다.",
+            ),
+        ),
+    )
+
+    full_prompt = builder.build_character_memory_summary_prompt(
+        sample_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=32768,
+    )
+    print(f"\n========== [CASE 1: 기본 (전체 턴 포함) | {len(full_prompt)} chars] ==========")
+    print(full_prompt)
+
+    tight_n_ctx = len(full_prompt) + builder.calculate_context_safety_margin(len(full_prompt)) - 10
+    overflow_prompt = builder.build_character_memory_summary_prompt(
+        sample_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=0,
+    )
+    print(
+        f"\n========== [CASE 2: N_CTX 초과 폴백 (기존 요약 + 최근 턴 최대 포함) | "
+        f"{len(overflow_prompt)} chars / tight_n_ctx={tight_n_ctx}] =========="
+    )
+    print(overflow_prompt)
+    print("=" * 72)
 
 
 def format_raw_model_output(raw_text: str) -> tuple[str, bool]:
@@ -774,8 +877,13 @@ async def main(
 
         print_database_results(engine, story.id, turn_id, previous_opinions)
         print_prompt_token_diagnostics(engine, story.id)
+        # uncomment to inspect the live DB/tokenizer character memory summary prompt
+        # print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
         print(f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지): {total_seconds:.3f}초")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if "--test-memory-summary" in sys.argv:
+        test_character_memory_summary_prompt(language="ko")
+    else:
+        asyncio.run(main())

@@ -90,6 +90,42 @@ KO_PROMPT_PACK = PromptPack(
         "`new_memory`, `new_opinion`, `new_status`는 한국어로 작성하라."
     ),
     character_update_target_header="===상태를 갱신할 등장인물===",
+    # Character memory summary prompt (context compaction)
+    memory_summary_intro_template=(
+        "아래 등장인물의 Turn {target_turn_index}까지의 과거 사건과 주관적 기억을 "
+        "하나의 압축된 기억 요약으로 정리하라.\n"
+        "이 요약은 향후 프롬프트 컨텍스트 크기를 관리하면서도 이 인물의 일관된 서사와 "
+        "성격을 유지하기 위해 사용된다."
+    ),
+    memory_summary_character_header="===요약 대상 등장인물===",
+    memory_summary_existing_summary_header_template=(
+        "===기존 이전 기억 요약 (Turn {cutoff_index} 이전 / Turn {last_summarized_turn_index}까지)==="
+    ),
+    memory_summary_existing_summary_guidance_template=(
+        "아래 내용은 Turn {last_summarized_turn_index}까지(Turn {cutoff_index} 이전)의 기억을 "
+        "기존에 요약해 둔 기록이다. 이 요약에 담긴 내면의 변화와 핵심 복선·떡밥을 이어받아 "
+        "이어지는 턴별 사건·기억 기록과 시간순으로 통합하라. "
+        "턴별 기록과 겹치는 구간이 있다면 턴별 기록의 구체적 내용을 우선하되 중복 서술하지 말라."
+    ),
+    memory_summary_turn_pairs_header="===턴별 사건 요약 및 인물의 기억===",
+    memory_summary_turn_pair_template=(
+        "=Turn {turn_index}=\n"
+        "사건 요약: {event_summary}\n"
+        "인물의 기억: {memory}"
+    ),
+    memory_summary_no_event_summary="(사건 요약 없음)",
+    memory_summary_output_instructions_template=(
+        "요약 작성 지침:\n"
+        "- 단순한 사건 나열이 아니라, 과거의 어떤 사건으로 인해 이 인물의 내면"
+        "(감정, 신념, 타인에 대한 신뢰나 의심, 동기, 태도 등)이 어떻게 변화해 왔는지를 "
+        "인과적 흐름 중심으로 압축하여 서술하라.\n"
+        "- 향후 이야기의 복선이나 떡밥이 될 만한 단서, 비밀, 미해결 의문, 약속, 주요 물건, "
+        "의심스러운 정황 등은 생략하지 말고 반드시 남겨라.\n"
+        "- 이 인물이 직접 보고 듣거나 겪은 관점만 반영하고, 알 수 없는 외부 사실이나 "
+        "타인의 속마음을 임의로 추측해 덧붙이지 말라.\n"
+        "- Turn {target_turn_index}까지의 기억을 공백 포함 1자 이상 "
+        "{max_memory_summary_length}자 이내의 한국어 요약문으로 작성하라."
+    ),
     # Shared labels & retry feedback
     allowed_ids_label="사용할 수 있는 ID 목록",
     validation_retry_feedback_template=(

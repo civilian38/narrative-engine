@@ -95,6 +95,43 @@ EN_PROMPT_PACK = PromptPack(
         "Write `new_memory`, `new_opinion`, and `new_status` in English."
     ),
     character_update_target_header="===Target Character to Update===",
+    # Character memory summary prompt (context compaction)
+    memory_summary_intro_template=(
+        "Consolidate the designated character's past events and subjective memories up through "
+        "Turn {target_turn_index} into a single compressed memory summary.\n"
+        "This summary manages prompt context size while preserving the character's continuity "
+        "and psychological arc for future turns."
+    ),
+    memory_summary_character_header="===Target Character===",
+    memory_summary_existing_summary_header_template=(
+        "===Existing Earlier Memory Summary (Before Turn {cutoff_index} / Through Turn {last_summarized_turn_index})==="
+    ),
+    memory_summary_existing_summary_guidance_template=(
+        "The summary below covers this character's earlier memories through Turn {last_summarized_turn_index} "
+        "(before Turn {cutoff_index}). Carry forward the inner changes and unresolved clues or foreshadowing "
+        "captured here, and integrate them chronologically with the turn-by-turn records below. "
+        "If any turn records overlap with this earlier range, prioritize the detailed turn records "
+        "without duplicating events."
+    ),
+    memory_summary_turn_pairs_header="===Turn-by-Turn Event Summaries and Character Memories===",
+    memory_summary_turn_pair_template=(
+        "=Turn {turn_index}=\n"
+        "Event Summary: {event_summary}\n"
+        "Character Memory: {memory}"
+    ),
+    memory_summary_no_event_summary="(No event summary)",
+    memory_summary_output_instructions_template=(
+        "Summarization guidelines:\n"
+        "- Do not merely list events chronologically. Focus on how specific past events caused "
+        "this character's inner state (emotions, beliefs, trust or suspicion toward others, "
+        "motivations, and attitudes) to evolve over time.\n"
+        "- Preserve potential foreshadowing, plot hooks, clues, secrets, unresolved questions, "
+        "promises, key objects, and suspicious details that may matter in future turns.\n"
+        "- Reflect only what this character directly observed, experienced, or knew; do not "
+        "inject outside facts or other characters' private thoughts.\n"
+        "- Write the consolidated memory summary through Turn {target_turn_index} in English "
+        "as a non-empty string of at most {max_memory_summary_length} characters."
+    ),
     # Shared labels & retry feedback
     allowed_ids_label="Allowed IDs",
     validation_retry_feedback_template=(

@@ -253,6 +253,7 @@ class LocalModelService:
             n_ctx=n_ctx,
             verbose=verbose,
         )
+        self.n_ctx = n_ctx
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty

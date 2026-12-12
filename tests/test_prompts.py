@@ -4,7 +4,6 @@ import json
 import re
 
 import pytest
-from sqlalchemy.orm import selectinload
 
 from narrative_engine.config import (
     CHARACTER_MIN_VERBATIM_MEMORIES,
@@ -44,10 +43,12 @@ from narrative_engine.domain.schemas.llm_io import (
 from narrative_engine.engine import NarrativeEngine
 from narrative_engine.exceptions import ConfigurationError, InvalidOperationError
 from narrative_engine.prompts import (
+    CharacterMemorySummaryInput,
     EN_PROMPT_PACK,
     KO_PROMPT_PACK,
     PromptBuilder,
     PromptPack,
+    TurnMemoryPairInput,
     list_supported_languages,
 )
 from narrative_engine.services.llm_service import LLMService
@@ -1012,31 +1013,13 @@ def test_memory_cutoff_index_and_pre_cutoff_memory_summary_in_prompts(
     assert pack.memories_header not in empty_cut_alice_prompt
 
 
-def _load_narrative_and_character(engine: NarrativeEngine, story_id: int, character_id: int):
-    """Load ORM SessionNarrative and SessionCharacter with all prompt relationships eager-loaded."""
-    with engine.database.session() as session:
-        narrative = session.get(
-            SessionNarrative,
-            story_id,
-            options=[
-                selectinload(SessionNarrative.session_characters).options(
-                    selectinload(SessionCharacter.session_narrative),
-                    selectinload(SessionCharacter.opinions_to_others).selectinload(
-                        SessionCharacterOpinion.to_character
-                    ),
-                    selectinload(
-                        SessionCharacter.session_character_memories
-                    ).selectinload(SessionCharacterMemory.session_turn),
-                ),
-                selectinload(SessionNarrative.session_turns)
-                .selectinload(SessionTurn.session_dialogues)
-                .selectinload(SessionDialogue.speaker),
-            ],
-        )
-        assert narrative is not None
-        character = next(c for c in narrative.session_characters if c.id == character_id)
-        session.expunge_all()
-        return narrative, character
+def _load_prompt_inputs(engine: NarrativeEngine, story_id: int, character_id: int):
+    """Load immutable StoryPromptInput and CharacterUpdatePromptInput snapshots via LLMService."""
+    service = LLMService(engine.database)
+    return (
+        service.load_story_prompt_input(story_id),
+        service.load_character_update_prompt_input(character_id),
+    )
 
 
 def test_prompt_pack_per_language_summary_length_limits():
@@ -1081,20 +1064,20 @@ def test_summary_placeholder_uses_prompt_pack_sample_and_scales_to_any_language(
 @pytest.mark.parametrize("language", ["en", "ko"])
 def test_prompt_builder_token_counting_and_projected_estimation(engine, language):
     story, alice, bob = _seed_two_character_session(engine)
-    narrative, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+    story_input, alice_update_input = _load_prompt_inputs(engine, story.id, alice.id)
 
     pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
     builder = PromptBuilder(pack)
     char_counter = len
 
     # 1. Raw prompt token counts match assembled prompts directly.
-    _, story_prompt = builder.build_story_prompt(narrative, "")
-    assert builder.count_story_prompt_tokens(narrative, char_counter) == len(story_prompt)
+    _, story_prompt = builder.build_story_prompt(story_input, "")
+    assert builder.count_story_prompt_tokens(story_input, char_counter) == len(story_prompt)
 
-    _, story_prompt_with_input = builder.build_story_prompt(narrative, "Inspect the pier.")
+    _, story_prompt_with_input = builder.build_story_prompt(story_input, "Inspect the pier.")
     assert (
         builder.count_story_prompt_tokens(
-            narrative,
+            story_input,
             char_counter,
             user_input="Inspect the pier.",
         )
@@ -1108,10 +1091,10 @@ def test_prompt_builder_token_counting_and_projected_estimation(engine, language
         involved_character_ids=[],
     )
     _, char_prompt_empty_turn = builder.build_character_update_prompt(
-        alice_orm,
+        alice_update_input,
         empty_story_result,
     )
-    assert builder.count_character_update_prompt_tokens(alice_orm, char_counter) == len(
+    assert builder.count_character_update_prompt_tokens(alice_update_input, char_counter) == len(
         char_prompt_empty_turn
     )
     assert pack.character_update_current_turn_header in char_prompt_empty_turn
@@ -1125,10 +1108,12 @@ def test_prompt_builder_token_counting_and_projected_estimation(engine, language
         },
         context={"allowed_ids": {alice.id, bob.id}},
     )
-    _, char_prompt_with_turn = builder.build_character_update_prompt(alice_orm, story_result)
+    _, char_prompt_with_turn = builder.build_character_update_prompt(
+        alice_update_input, story_result
+    )
     assert (
         builder.count_character_update_prompt_tokens(
-            alice_orm,
+            alice_update_input,
             char_counter,
             story_result=story_result,
         )
@@ -1144,22 +1129,28 @@ def test_prompt_builder_token_counting_and_projected_estimation(engine, language
     assert builder.calculate_context_safety_margin(N_CTX) == expected_margin_default
     assert builder.calculate_context_safety_margin(4096) == CONTEXT_SAFETY_MARGIN_MIN_TOKENS
 
-    assert builder.estimate_story_projected_tokens(narrative, char_counter) == (
+    assert builder.estimate_story_projected_tokens(story_input, char_counter) == (
         len(story_prompt)
         + MAX_TOKENS
         + PROJECTED_STORY_USER_INPUT_TOKENS
         + expected_margin_default
     )
-    assert builder.estimate_character_update_projected_tokens(alice_orm, char_counter) == (
+    assert builder.estimate_character_update_projected_tokens(alice_update_input, char_counter) == (
         len(char_prompt_empty_turn)
         + CHARACTER_UPDATE_MAX_TOKENS_CAP
         + PROJECTED_CHARACTER_NEXT_TURN_TOKENS
         + expected_margin_default
     )
 
-    # 3. Override arguments work cleanly (including explicit None summary) without mutating ORM.
-    narrative.story_cutoff_index = 1
-    narrative.pre_cutoff_story_summary = "Existing summary."
+    # 3. Override arguments work cleanly (including explicit None summary) without mutating DTOs.
+    story_input_with_summary = replace(
+        story_input,
+        narrative=replace(
+            story_input.narrative,
+            story_cutoff_index=1,
+            pre_cutoff_story_summary="Existing summary.",
+        ),
+    )
     captured_prompts: list[str] = []
 
     def capture_counter(text: str) -> int:
@@ -1167,14 +1158,14 @@ def test_prompt_builder_token_counting_and_projected_estimation(engine, language
         return len(text)
 
     builder.count_story_prompt_tokens(
-        narrative,
+        story_input_with_summary,
         capture_counter,
         story_cutoff_index=1,
         pre_cutoff_story_summary=None,
     )
     assert "Existing summary." not in captured_prompts[-1]
-    assert narrative.story_cutoff_index == 1
-    assert narrative.pre_cutoff_story_summary == "Existing summary."
+    assert story_input_with_summary.narrative.story_cutoff_index == 1
+    assert story_input_with_summary.narrative.pre_cutoff_story_summary == "Existing summary."
 
 
 @pytest.mark.parametrize("language", ["en", "ko"])
@@ -1204,7 +1195,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
             DialogueType.Narration,
         )
 
-    narrative, _ = _load_narrative_and_character(engine, story.id, alice.id)
+    story_input, _ = _load_prompt_inputs(engine, story.id, alice.id)
     pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
     builder = PromptBuilder(pack)
     counter = len
@@ -1215,7 +1206,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
     # 1. Already within target ratio -> returns current cutoff (0) unchanged.
     assert (
         builder.find_target_story_cutoff_index(
-            narrative,
+            story_input,
             counter,
             SUMMARY_TARGET_CONTEXT_RATIO,
             N_CTX,
@@ -1227,7 +1218,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
     n_ctx = 16000
     projected_by_cutoff = {
         cutoff: builder.estimate_story_projected_tokens(
-            narrative,
+            story_input,
             counter,
             n_ctx=n_ctx,
             story_cutoff_index=cutoff,
@@ -1241,20 +1232,20 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
     assert projected_by_cutoff[3] <= int(n_ctx * target_ratio)
 
     chosen_cutoff = builder.find_target_story_cutoff_index(
-        narrative,
+        story_input,
         counter,
         target_ratio,
         n_ctx,
     )
     assert chosen_cutoff == 3
-    # ORM entity must remain unmodified.
-    assert narrative.story_cutoff_index == 0
-    assert narrative.pre_cutoff_story_summary is None
+    # Input DTO must remain unmodified.
+    assert story_input.narrative.story_cutoff_index == 0
+    assert story_input.narrative.pre_cutoff_story_summary is None
 
     # 3. Unreachable tight budget clamps to min_verbatim_turns floor (6 turns -> keep turns 4, 5 -> cutoff 4).
     assert STORY_MIN_VERBATIM_TURNS == 2
     clamped_cutoff = builder.find_target_story_cutoff_index(
-        narrative,
+        story_input,
         counter,
         0.5,
         1000,
@@ -1263,7 +1254,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
 
     # 4. With min_verbatim_turns=0, cutoff can advance past the final turn (last_turn_index + 1 = 6).
     unclamped_cutoff = builder.find_target_story_cutoff_index(
-        narrative,
+        story_input,
         counter,
         0.5,
         1000,
@@ -1289,7 +1280,7 @@ def test_find_target_story_cutoff_reflects_per_language_summary_length(engine):
             DialogueType.Narration,
         )
 
-    narrative, _ = _load_narrative_and_character(engine, story.id, alice.id)
+    story_input, _ = _load_prompt_inputs(engine, story.id, alice.id)
     en_builder = PromptBuilder(EN_PROMPT_PACK)
     ko_builder = PromptBuilder(KO_PROMPT_PACK)
     # Use a custom KO-sized pack with EN template strings so the only difference is max_story_summary_length.
@@ -1311,14 +1302,14 @@ def test_find_target_story_cutoff_reflects_per_language_summary_length(engine):
 
     # Target sits between the projected tokens at cutoff=2 with 700-char vs 1200-char summary.
     proj_short_at_2 = shorter_builder.estimate_story_projected_tokens(
-        narrative,
+        story_input,
         len,
         n_ctx=n_ctx,
         story_cutoff_index=2,
         pre_cutoff_story_summary=ko_placeholder,
     )
     proj_en_at_2 = en_builder.estimate_story_projected_tokens(
-        narrative,
+        story_input,
         len,
         n_ctx=n_ctx,
         story_cutoff_index=2,
@@ -1328,10 +1319,10 @@ def test_find_target_story_cutoff_reflects_per_language_summary_length(engine):
 
     target_ratio = (proj_short_at_2 + 50) / n_ctx
     assert (
-        shorter_builder.find_target_story_cutoff_index(narrative, len, target_ratio, n_ctx)
+        shorter_builder.find_target_story_cutoff_index(story_input, len, target_ratio, n_ctx)
         == 2
     )
-    assert en_builder.find_target_story_cutoff_index(narrative, len, target_ratio, n_ctx) > 2
+    assert en_builder.find_target_story_cutoff_index(story_input, len, target_ratio, n_ctx) > 2
     assert (
         len(ko_builder._build_max_length_summary_placeholder(KO_PROMPT_PACK.max_story_summary_length))
         == 700
@@ -1366,7 +1357,7 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
                 f"Alice memory on turn {i}: " + ("clue " * 90),
             )
 
-    _, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+    _, alice_update_input = _load_prompt_inputs(engine, story.id, alice.id)
     pack = EN_PROMPT_PACK if language == "en" else KO_PROMPT_PACK
     builder = PromptBuilder(pack)
     counter = len
@@ -1377,7 +1368,7 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
     # 1. Already below target ratio -> returns current memory_cutoff_index (0).
     assert (
         builder.find_target_character_memory_cutoff_index(
-            alice_orm,
+            alice_update_input,
             counter,
             SUMMARY_TARGET_CONTEXT_RATIO,
             N_CTX,
@@ -1388,19 +1379,19 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
     # 2. Target achieved once turns 0, 2, and 4 memories are compacted (cutoff=5 keeps [6, 8, 10, 12]).
     n_ctx = 16000
     proj_at_0 = builder.estimate_character_update_projected_tokens(
-        alice_orm,
+        alice_update_input,
         counter,
         n_ctx=n_ctx,
     )
     proj_at_3 = builder.estimate_character_update_projected_tokens(
-        alice_orm,
+        alice_update_input,
         counter,
         n_ctx=n_ctx,
         memory_cutoff_index=3,
         pre_cutoff_memory_summary=placeholder,
     )
     proj_at_5 = builder.estimate_character_update_projected_tokens(
-        alice_orm,
+        alice_update_input,
         counter,
         n_ctx=n_ctx,
         memory_cutoff_index=5,
@@ -1413,21 +1404,21 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
     assert int(n_ctx * target_ratio) < proj_at_3
 
     chosen_cutoff = builder.find_target_character_memory_cutoff_index(
-        alice_orm,
+        alice_update_input,
         counter,
         target_ratio,
         n_ctx,
     )
     assert chosen_cutoff == 5
-    assert alice_orm.memory_cutoff_index == 0
-    assert alice_orm.pre_cutoff_memory_summary is None
+    assert alice_update_input.character.memory_cutoff_index == 0
+    assert alice_update_input.character.pre_cutoff_memory_summary is None
 
     # 3. Tight unreachable budget clamps at CHARACTER_MIN_VERBATIM_MEMORIES (3) floor:
     # Alice's memories are [0, 2, 4, 6, 8, 10, 12], so keeping last 3 ([8, 10, 12]) caps cutoff at 8.
     assert CHARACTER_MIN_VERBATIM_MEMORIES == 3
     assert (
         builder.find_target_character_memory_cutoff_index(
-            alice_orm,
+            alice_update_input,
             counter,
             0.5,
             1000,
@@ -1438,7 +1429,7 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
     # 4. With min_verbatim_memories=0, cutoff can advance past final memory turn (12 + 1 = 13).
     assert (
         builder.find_target_character_memory_cutoff_index(
-            alice_orm,
+            alice_update_input,
             counter,
             0.5,
             1000,
@@ -1449,12 +1440,12 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
 
     # 5. Story cutoff override is respected during character memory cutoff evaluation.
     base_proj = builder.estimate_character_update_projected_tokens(
-        alice_orm,
+        alice_update_input,
         counter,
         n_ctx=n_ctx,
     )
     compacted_story_proj = builder.estimate_character_update_projected_tokens(
-        alice_orm,
+        alice_update_input,
         counter,
         n_ctx=n_ctx,
         story_cutoff_index=8,
@@ -1477,25 +1468,25 @@ def test_find_target_cutoff_edge_cases_and_validation(engine):
         engine.create_session_dialogue(turn.id, f"Scene {i}.", 0, DialogueType.Narration)
         engine.create_session_character_memory(alice.id, turn.id, f"Memory {i}.")
 
-    narrative, alice_orm = _load_narrative_and_character(engine, story.id, alice.id)
+    story_input, alice_update_input = _load_prompt_inputs(engine, story.id, alice.id)
     builder = PromptBuilder(EN_PROMPT_PACK)
 
     # Even with tiny n_ctx, cannot advance cutoff past floor when <= min_verbatim items exist.
-    assert builder.find_target_story_cutoff_index(narrative, len, 0.5, 500) == 0
-    assert builder.find_target_character_memory_cutoff_index(alice_orm, len, 0.5, 500) == 0
+    assert builder.find_target_story_cutoff_index(story_input, len, 0.5, 500) == 0
+    assert builder.find_target_character_memory_cutoff_index(alice_update_input, len, 0.5, 500) == 0
 
     # Invalid numeric parameters raise ValueError.
     with pytest.raises(ValueError, match="n_ctx"):
-        builder.find_target_story_cutoff_index(narrative, len, 0.6, 0)
+        builder.find_target_story_cutoff_index(story_input, len, 0.6, 0)
     with pytest.raises(ValueError, match="n_ctx"):
-        builder.find_target_story_cutoff_index(narrative, len, 0.6, True)  # type: ignore[arg-type]
+        builder.find_target_story_cutoff_index(story_input, len, 0.6, True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="target_context_ratio"):
-        builder.find_target_story_cutoff_index(narrative, len, 0.0, 4096)
+        builder.find_target_story_cutoff_index(story_input, len, 0.0, 4096)
     with pytest.raises(ValueError, match="target_context_ratio"):
-        builder.find_target_story_cutoff_index(narrative, len, 1.5, 4096)
+        builder.find_target_story_cutoff_index(story_input, len, 1.5, 4096)
     with pytest.raises(ValueError, match="max_output_tokens"):
         builder.find_target_character_memory_cutoff_index(
-            alice_orm,
+            alice_update_input,
             len,
             0.6,
             4096,
@@ -1503,9 +1494,370 @@ def test_find_target_cutoff_edge_cases_and_validation(engine):
         )
     with pytest.raises(ValueError, match="min_verbatim_count"):
         builder.find_target_story_cutoff_index(
-            narrative,
+            story_input,
             len,
             0.6,
             4096,
             min_verbatim_turns=-1,
         )
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_character_memory_summary_prompt_includes_all_pairs_in_order_when_within_budget(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(
+        story.id,
+        "Alice",
+        "A cautious cartographer tracing lost sea routes.",
+        "FUTURE_STATUS_SHOULD_NOT_LEAK",
+    )
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "FUTURE_OPINION_SHOULD_NOT_LEAK")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Skeptical")
+
+    # 6 turns total; Alice participates in turns [0, 2, 3, 5], Bob in all turns.
+    for i in range(6):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Objective event {i}.",
+        )
+        engine.create_session_dialogue(turn.id, f"Narration {i}.", 0, DialogueType.Narration)
+        if i in {0, 2, 3, 5}:
+            engine.create_session_character_memory(
+                alice.id,
+                turn.id,
+                f"Alice subjective reaction {i}.",
+            )
+        engine.create_session_character_memory(bob.id, turn.id, f"Bob private memory {i}.")
+
+    # Even when an existing pre_cutoff_memory_summary is present, it is NOT used if all pairs fit.
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=2,
+        pre_cutoff_memory_summary="OLD_COMPACTED_SUMMARY_SHOULD_BE_SKIPPED",
+    )
+
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+
+    prompt = service.create_character_memory_summary_prompt(
+        alice.id,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+
+    assert f"Alice(id:{alice.id})" in prompt
+    assert "A cautious cartographer tracing lost sea routes." in prompt
+    assert "FUTURE_STATUS_SHOULD_NOT_LEAK" not in prompt
+    assert "FUTURE_OPINION_SHOULD_NOT_LEAK" not in prompt
+    assert "OLD_COMPACTED_SUMMARY_SHOULD_BE_SKIPPED" not in prompt
+    assert "Bob private memory" not in prompt
+
+    # Turns 0, 2, 3 (Alice's memories <= 3) appear chronologically with both event_summary and memory.
+    for turn_idx in (0, 2, 3):
+        assert f"=Turn {turn_idx}=" in prompt
+        assert f"Objective event {turn_idx}." in prompt
+        assert f"Alice subjective reaction {turn_idx}." in prompt
+    assert prompt.index("=Turn 0=") < prompt.index("=Turn 2=") < prompt.index("=Turn 3=")
+
+    # Turn 1 (no Alice memory) and Turn 5 (> target_turn_index=3) are excluded.
+    assert "=Turn 1=" not in prompt
+    assert "Objective event 1." not in prompt
+    assert "=Turn 5=" not in prompt
+    assert "Objective event 5." not in prompt
+    assert "Alice subjective reaction 5." not in prompt
+
+    # Verify length limit and inner-change / foreshadowing guidance are present.
+    assert str(pack.max_memory_summary_length) in prompt
+    if language == "en":
+        assert re.search(r"[\uAC00-\uD7A3]", prompt) is None
+        assert "inner state" in prompt
+        assert "foreshadowing" in prompt
+    else:
+        assert "내면" in prompt
+        assert "복선" in prompt
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_character_memory_summary_prompt_overflow_uses_existing_summary_and_maximizes_recent_turns(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+
+    # 8 turns (0..7), each pair ~260 chars so full prompt clearly exceeds a tuned n_ctx.
+    for i in range(8):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Turn {i} event: " + (f"evt{i} " * 20),
+        )
+        engine.create_session_character_memory(
+            alice.id,
+            turn.id,
+            f"Turn {i} memory: " + (f"mem{i} " * 25),
+        )
+
+    existing_summary = "Existing summary covering Alice's early suspicion and the brass key."
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary=existing_summary,
+    )
+
+    service = LLMService(engine.database, language=language)
+    summary_input = service.load_character_memory_summary_input(
+        alice.id,
+        target_turn_index=7,
+    )
+    pack = service.prompt_pack
+    builder = service.prompt_builder
+
+    # Measure full prompt size (all 8 pairs, no existing summary).
+    full_prompt = builder.build_character_memory_summary_prompt(
+        summary_input,
+        target_turn_index=7,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert existing_summary not in full_prompt
+    for i in range(8):
+        assert f"=Turn {i}=" in full_prompt
+
+    # Choose a tight n_ctx smaller than full_prompt + reserves, but big enough for
+    # existing_summary + several trailing turns ending at Turn 7.
+    max_output = 500
+    full_total_needed = len(full_prompt) + max_output + CONTEXT_SAFETY_MARGIN_MIN_TOKENS
+    tight_n_ctx = full_total_needed - 450
+    safety_margin = builder.calculate_context_safety_margin(tight_n_ctx)
+    max_prompt_tokens = tight_n_ctx - max_output - safety_margin
+
+    overflow_prompt = builder.build_character_memory_summary_prompt(
+        summary_input,
+        target_turn_index=7,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=max_output,
+    )
+
+    assert len(overflow_prompt) <= max_prompt_tokens
+    assert existing_summary in overflow_prompt
+    expected_existing_header = pack.memory_summary_existing_summary_header_template.format(
+        cutoff_index=3,
+        last_summarized_turn_index=2,
+    )
+    assert expected_existing_header in overflow_prompt
+    assert "=Turn 7=" in overflow_prompt
+    assert "=Turn 0=" not in overflow_prompt
+
+    included_turns = [i for i in range(8) if f"=Turn {i}=" in overflow_prompt]
+    # Included turns must be a contiguous suffix ending at target_turn_index (7), in ascending order.
+    assert included_turns == list(range(included_turns[0], 8))
+    assert len(included_turns) >= 2
+    for prev_turn, next_turn in zip(included_turns, included_turns[1:]):
+        assert overflow_prompt.index(f"=Turn {prev_turn}=") < overflow_prompt.index(
+            f"=Turn {next_turn}="
+        )
+    assert overflow_prompt.index(expected_existing_header) < overflow_prompt.index(
+        f"=Turn {included_turns[0]}="
+    )
+
+    # Verify maximality: adding one more earlier turn would exceed max_prompt_tokens.
+    next_earlier_turn = included_turns[0] - 1
+    assert next_earlier_turn >= 0
+    extra_pair_text = builder.format_character_memory_turn_pair(
+        summary_input.turn_pairs[next_earlier_turn]
+    )
+    assert len(overflow_prompt) + len("\n\n") + len(extra_pair_text) > max_prompt_tokens
+
+    # Input DTO is immutable and unchanged.
+    assert summary_input.memory_cutoff_index == 3
+    assert summary_input.pre_cutoff_memory_summary == existing_summary
+
+
+def test_character_memory_summary_prompt_overflow_without_usable_existing_summary(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+
+    for i in range(6):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Event {i}: " + ("detail " * 25),
+        )
+        engine.create_session_character_memory(
+            alice.id,
+            turn.id,
+            f"Memory {i}: " + ("thought " * 25),
+        )
+
+    service = LLMService(engine.database, language="en")
+    builder = service.prompt_builder
+
+    # 1. No existing summary (memory_cutoff_index == 0) -> packs as many trailing turns as fit.
+    summary_input = service.load_character_memory_summary_input(alice.id, target_turn_index=5)
+    full_prompt = builder.build_character_memory_summary_prompt(
+        summary_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=N_CTX,
+        max_output_tokens=0,
+    )
+    tight_n_ctx = len(full_prompt) + CONTEXT_SAFETY_MARGIN_MIN_TOKENS - 300
+    prompt_no_summary = builder.build_character_memory_summary_prompt(
+        summary_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=0,
+    )
+    assert len(prompt_no_summary) <= tight_n_ctx - builder.calculate_context_safety_margin(tight_n_ctx)
+    assert "=Turn 5=" in prompt_no_summary
+    assert "=Turn 0=" not in prompt_no_summary
+
+    # 2. Existing summary whose cutoff_index > target_turn_index + 1 covers future turns -> must NOT be used.
+    future_summary = "SUMMARY_COVERING_FUTURE_TURNS_0_TO_4"
+    engine.update_session_character_memory_compaction(
+        alice.id,
+        memory_cutoff_index=5,
+        pre_cutoff_memory_summary=future_summary,
+    )
+    summary_input_3 = service.load_character_memory_summary_input(alice.id, target_turn_index=3)
+    full_up_to_3 = builder.build_character_memory_summary_prompt(
+        summary_input_3,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=N_CTX,
+        max_output_tokens=0,
+    )
+    tight_for_3 = len(full_up_to_3) + CONTEXT_SAFETY_MARGIN_MIN_TOKENS - 250
+    prompt_up_to_3 = builder.build_character_memory_summary_prompt(
+        summary_input_3,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=tight_for_3,
+        max_output_tokens=0,
+    )
+    assert future_summary not in prompt_up_to_3
+    assert "=Turn 3=" in prompt_up_to_3
+    assert "=Turn 0=" not in prompt_up_to_3
+
+
+def test_character_memory_summary_prompt_empty_event_summary_and_edge_cases(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+
+    # Turn 0 has empty event_summary with a dialogue -> falls back to dialogue text.
+    t0 = engine.create_session_turn(story.id, "Move 0", [], event_summary="")
+    engine.create_session_dialogue(t0.id, "Fallback dialogue line.", 0, DialogueType.Narration)
+    engine.create_session_character_memory(alice.id, t0.id, "Alice memory 0.")
+
+    # Turn 1 has empty event_summary and no dialogues -> falls back to localized placeholder.
+    t1 = engine.create_session_turn(story.id, "Move 1", [], event_summary="")
+    engine.create_session_character_memory(alice.id, t1.id, "Alice memory 1.")
+
+    service = LLMService(engine.database, language="en")
+    alice_summary_input = service.load_character_memory_summary_input(alice.id, target_turn_index=1)
+    builder = service.prompt_builder
+
+    prompt = builder.build_character_memory_summary_prompt(
+        alice_summary_input,
+        target_turn_index=1,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "Fallback dialogue line." in prompt
+    assert EN_PROMPT_PACK.memory_summary_no_event_summary in prompt
+    assert "Alice memory 0." in prompt
+    assert "Alice memory 1." in prompt
+
+    # Validation errors on bad numeric arguments.
+    with pytest.raises(ValueError, match="target_turn_index"):
+        builder.build_character_memory_summary_prompt(alice_summary_input, -1, len)
+    with pytest.raises(ValueError, match="target_turn_index"):
+        builder.build_character_memory_summary_prompt(alice_summary_input, True, len)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_ctx"):
+        builder.build_character_memory_summary_prompt(alice_summary_input, 1, len, n_ctx=0)
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        builder.build_character_memory_summary_prompt(
+            alice_summary_input, 1, len, max_output_tokens=-1
+        )
+
+    # Budget too small to fit even a single turn raises InvalidOperationError.
+    with pytest.raises(InvalidOperationError, match="available token budget"):
+        builder.build_character_memory_summary_prompt(
+            alice_summary_input,
+            target_turn_index=1,
+            token_counter=len,
+            n_ctx=600,
+            max_output_tokens=0,
+        )
+
+    # Character with no memories and no summary raises InvalidOperationError.
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    bob_summary_input = service.load_character_memory_summary_input(bob.id, target_turn_index=1)
+    with pytest.raises(InvalidOperationError, match="no memories"):
+        builder.build_character_memory_summary_prompt(
+            bob_summary_input, target_turn_index=1, token_counter=len
+        )
+
+    # Character with no memories <= target_turn_index but usable pre_cutoff_memory_summary still succeeds.
+    engine.update_session_character_memory_compaction(
+        bob.id,
+        memory_cutoff_index=2,
+        pre_cutoff_memory_summary="Bob's prior summary through turn 1.",
+    )
+    summary_only_prompt = service.create_character_memory_summary_prompt(
+        bob.id,
+        target_turn_index=1,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "Bob's prior summary through turn 1." in summary_only_prompt
+    assert EN_PROMPT_PACK.memory_summary_turn_pairs_header not in summary_only_prompt
+
+
+def test_prompt_builder_works_purely_with_dtos_without_database():
+    builder = PromptBuilder(KO_PROMPT_PACK)
+    summary_input = CharacterMemorySummaryInput(
+        character_id=42,
+        character_name="미라",
+        background_description="항구 지도 제작자",
+        memory_cutoff_index=1,
+        pre_cutoff_memory_summary="초기 불안감이 도윤에 대한 신뢰로 바뀌었다.",
+        turn_pairs=(
+            TurnMemoryPairInput(
+                turn_index=2,
+                event_summary="미라가 황동 열쇠를 발견했다.",
+                memory="열쇠의 문양이 옛 항로와 겹쳐 강한 호기심을 느꼈다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=0,
+                event_summary="선착장에 정체불명의 배가 정박했다.",
+                memory="꺼진 등대와 맞물려 불길함을 느꼈다.",
+            ),
+        ),
+    )
+
+    prompt = builder.build_character_memory_summary_prompt(
+        summary_input,
+        target_turn_index=2,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "미라(id:42)" in prompt
+    assert prompt.index("=Turn 0=") < prompt.index("=Turn 2=")
+    assert "열쇠의 문양이 옛 항로와 겹쳐 강한 호기심을 느꼈다." in prompt

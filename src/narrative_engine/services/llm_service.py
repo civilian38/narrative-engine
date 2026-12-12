@@ -1,13 +1,18 @@
 from typing import cast
 
-from sqlalchemy import select, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy import func, select
+from sqlalchemy.orm import raiseload, selectinload
 
+from narrative_engine.config import CHARACTER_UPDATE_MAX_TOKENS_CAP, N_CTX
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
+    DialogueType,
     SessionCharacter,
+    SessionCharacterMemory,
+    SessionCharacterOpinion,
+    SessionDialogue,
     SessionNarrative,
-    SessionTurn, DialogueType, SessionDialogue, SessionCharacterOpinion, SessionCharacterMemory,
+    SessionTurn,
 )
 from narrative_engine.domain.schemas.llm_io import (
     CharacterUpdateResponse,
@@ -19,13 +24,30 @@ from narrative_engine.domain.schemas.session_character_memory import SessionChar
 from narrative_engine.domain.schemas.session_character_opinion import SessionCharacterOpinionCreate
 from narrative_engine.domain.schemas.session_dialogue import SessionDialogueCreate
 from narrative_engine.domain.schemas.session_turn import SessionTurnCreate, SessionTurnRetrieve
-from narrative_engine.exceptions import ResourceNotFoundError, InvalidOperationError
-from narrative_engine.prompts import PromptBuilder, PromptPack, resolve_prompt_pack
+from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
+from narrative_engine.prompts import (
+    CharacterIdentityInput,
+    CharacterMemoryInput,
+    CharacterMemorySummaryInput,
+    CharacterOpinionInput,
+    CharacterPromptInput,
+    CharacterUpdatePromptInput,
+    DialogueInput,
+    DialogueKind,
+    NarrativeContextInput,
+    PromptBuilder,
+    PromptPack,
+    StoryPromptInput,
+    TokenCounter,
+    TurnInput,
+    TurnMemoryPairInput,
+    resolve_prompt_pack,
+)
 from narrative_engine.services.session_dialogue_service import SessionDialogueService
 
 
 class LLMService:
-    """Build localized LLM prompts, validation contexts, and persist generation results."""
+    """Load prompt snapshots cleanly from SQLite, build localized prompts, and persist results."""
 
     def __init__(
         self,
@@ -74,23 +96,114 @@ class LLMService:
             prompt_pack=self.prompt_pack,
         )
 
-    def create_story_prompt(
+    @staticmethod
+    def _to_dialogue_input(dialogue: SessionDialogue) -> DialogueInput:
+        kind = cast(DialogueKind, dialogue.kind.value)
+        if dialogue.kind == DialogueType.Narration:
+            return DialogueInput(kind=kind, content=dialogue.content)
+
+        if dialogue.speaker is None:
+            raise InvalidOperationError(
+                f"Dialogue {dialogue.id} is missing its speaker."
+            )
+        return DialogueInput(
+            kind=kind,
+            content=dialogue.content,
+            speaker_id=dialogue.speaker.id,
+            speaker_name=dialogue.speaker.name,
+        )
+
+    @classmethod
+    def _to_turn_input(cls, turn: SessionTurn) -> TurnInput:
+        return TurnInput(
+            turn_index=turn.turn_index,
+            event_summary=turn.event_summary,
+            dialogues=tuple(
+                cls._to_dialogue_input(dialogue)
+                for dialogue in turn.session_dialogues
+            ),
+            user_input=turn.user_input,
+        )
+
+    @classmethod
+    def _to_narrative_context_input(
+        cls,
+        session_narrative: SessionNarrative,
+    ) -> NarrativeContextInput:
+        return NarrativeContextInput(
+            title=session_narrative.title,
+            world_description=session_narrative.world_description,
+            situation=session_narrative.situation,
+            user_note=session_narrative.user_note,
+            story_cutoff_index=session_narrative.story_cutoff_index,
+            pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
+            turns=tuple(
+                cls._to_turn_input(turn)
+                for turn in session_narrative.session_turns
+            ),
+        )
+
+    @staticmethod
+    def _to_character_prompt_input(
+        character: SessionCharacter,
+        *,
+        include_memories: bool,
+    ) -> CharacterPromptInput:
+        memories = (
+            tuple(
+                CharacterMemoryInput(
+                    turn_index=memory.session_turn.turn_index,
+                    memory=memory.memory,
+                )
+                for memory in character.session_character_memories
+            )
+            if include_memories
+            else ()
+        )
+        opinions_to_others = tuple(
+            CharacterOpinionInput(
+                character_id=opinion.to_character.id,
+                character_name=opinion.to_character.name,
+                opinion=opinion.opinion,
+            )
+            for opinion in character.opinions_to_others
+        )
+        return CharacterPromptInput(
+            id=character.id,
+            name=character.name,
+            background_description=character.background_description,
+            status=character.status,
+            memory_cutoff_index=character.memory_cutoff_index,
+            pre_cutoff_memory_summary=character.pre_cutoff_memory_summary,
+            memories=memories,
+            opinions_to_others=opinions_to_others,
+        )
+
+    def load_story_prompt_input(
         self,
         session_narrative_id: int,
-        user_input: str,
-        return_allowed_ids: bool = False,
-    ) -> tuple[list[int], str] | str:
-        """Create a story-generation prompt from the current session state."""
+    ) -> StoryPromptInput:
+        """Load an immutable :class:`StoryPromptInput` snapshot without lazy queries."""
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
                 session_narrative_id,
                 options=[
                     selectinload(SessionNarrative.session_characters).options(
-                        selectinload(SessionCharacter.opinions_to_others),
+                        selectinload(SessionCharacter.opinions_to_others).options(
+                            selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
                     ),
-                    selectinload(SessionNarrative.session_turns)
-                    .selectinload(SessionTurn.session_dialogues),
+                    selectinload(SessionNarrative.session_turns).options(
+                        selectinload(SessionTurn.session_dialogues).options(
+                            selectinload(SessionDialogue.speaker).raiseload("*"),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    raiseload("*"),
                 ],
             )
             if session_narrative is None:
@@ -99,13 +212,181 @@ class LLMService:
                     resource_id=session_narrative_id,
                 )
 
-            character_ids, prompt = self.prompt_builder.build_story_prompt(
-                session_narrative,
-                user_input,
+            return StoryPromptInput(
+                narrative=self._to_narrative_context_input(session_narrative),
+                characters=tuple(
+                    self._to_character_prompt_input(character, include_memories=False)
+                    for character in session_narrative.session_characters
+                ),
             )
-            if return_allowed_ids:
-                return character_ids, prompt
-            return prompt
+
+    def load_character_update_prompt_input(
+        self,
+        session_character_id: int,
+    ) -> CharacterUpdatePromptInput:
+        """Load an immutable :class:`CharacterUpdatePromptInput` snapshot without lazy queries."""
+        with self.database.session() as session:
+            character = session.get(
+                SessionCharacter,
+                session_character_id,
+                options=[
+                    selectinload(SessionCharacter.opinions_to_others).options(
+                        selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionCharacter.session_character_memories).options(
+                        selectinload(SessionCharacterMemory.session_turn).raiseload("*"),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionCharacter.session_narrative).options(
+                        selectinload(SessionNarrative.session_characters).raiseload("*"),
+                        selectinload(SessionNarrative.session_turns).options(
+                            selectinload(SessionTurn.session_dialogues).options(
+                                selectinload(SessionDialogue.speaker).raiseload("*"),
+                                raiseload("*"),
+                            ),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    raiseload("*"),
+                ],
+            )
+            if character is None:
+                raise ResourceNotFoundError(
+                    resource="SessionCharacter",
+                    resource_id=session_character_id,
+                )
+
+            story = character.session_narrative
+            other_characters = tuple(
+                CharacterIdentityInput(id=other.id, name=other.name)
+                for other in story.session_characters
+                if other.id != character.id
+            )
+            return CharacterUpdatePromptInput(
+                narrative=self._to_narrative_context_input(story),
+                character=self._to_character_prompt_input(character, include_memories=True),
+                other_characters=other_characters,
+            )
+
+    def load_character_memory_summary_input(
+        self,
+        session_character_id: int,
+        target_turn_index: int,
+    ) -> CharacterMemorySummaryInput:
+        """Load a :class:`CharacterMemorySummaryInput` via bounded JOIN queries up through ``target_turn_index``."""
+        if (
+            isinstance(target_turn_index, bool)
+            or not isinstance(target_turn_index, int)
+            or target_turn_index < 0
+        ):
+            raise ValueError("target_turn_index must be a non-negative integer.")
+
+        with self.database.session() as session:
+            character = session.get(
+                SessionCharacter,
+                session_character_id,
+                options=[raiseload("*")],
+            )
+            if character is None:
+                raise ResourceNotFoundError(
+                    resource="SessionCharacter",
+                    resource_id=session_character_id,
+                )
+
+            rows = session.execute(
+                select(
+                    SessionTurn.id,
+                    SessionTurn.turn_index,
+                    SessionTurn.event_summary,
+                    SessionCharacterMemory.memory,
+                )
+                .join(
+                    SessionTurn,
+                    SessionCharacterMemory.session_turn_id == SessionTurn.id,
+                )
+                .where(
+                    SessionCharacterMemory.session_character_id == session_character_id,
+                    SessionTurn.turn_index <= target_turn_index,
+                )
+                .order_by(SessionTurn.turn_index)
+            ).all()
+
+            empty_summary_turn_ids = [
+                row.id for row in rows if not (row.event_summary or "").strip()
+            ]
+            dialogues_by_turn_id: dict[int, list[DialogueInput]] = {}
+            if empty_summary_turn_ids:
+                dialogue_rows = session.scalars(
+                    select(SessionDialogue)
+                    .where(SessionDialogue.session_turn_id.in_(empty_summary_turn_ids))
+                    .options(
+                        selectinload(SessionDialogue.speaker).raiseload("*"),
+                        raiseload("*"),
+                    )
+                    .order_by(SessionDialogue.session_turn_id, SessionDialogue.position)
+                ).all()
+                for dialogue in dialogue_rows:
+                    dialogues_by_turn_id.setdefault(dialogue.session_turn_id, []).append(
+                        self._to_dialogue_input(dialogue)
+                    )
+
+            turn_pairs = tuple(
+                TurnMemoryPairInput(
+                    turn_index=row.turn_index,
+                    event_summary=row.event_summary,
+                    memory=row.memory,
+                    dialogues=tuple(dialogues_by_turn_id.get(row.id, ())),
+                )
+                for row in rows
+            )
+            return CharacterMemorySummaryInput(
+                character_id=character.id,
+                character_name=character.name,
+                background_description=character.background_description,
+                memory_cutoff_index=character.memory_cutoff_index,
+                pre_cutoff_memory_summary=character.pre_cutoff_memory_summary,
+                turn_pairs=turn_pairs,
+            )
+
+    def create_story_prompt(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+        return_allowed_ids: bool = False,
+    ) -> tuple[list[int], str] | str:
+        """Create a story-generation prompt from the current session state."""
+        story_input = self.load_story_prompt_input(session_narrative_id)
+        character_ids, prompt = self.prompt_builder.build_story_prompt(
+            story_input,
+            user_input,
+        )
+        if return_allowed_ids:
+            return character_ids, prompt
+        return prompt
+
+    def create_character_memory_summary_prompt(
+        self,
+        session_character_id: int,
+        target_turn_index: int,
+        token_counter: TokenCounter,
+        n_ctx: int = N_CTX,
+        *,
+        max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    ) -> str:
+        """Create a character memory compaction prompt for turns up through ``target_turn_index``."""
+        summary_input = self.load_character_memory_summary_input(
+            session_character_id,
+            target_turn_index,
+        )
+        return self.prompt_builder.build_character_memory_summary_prompt(
+            summary_input,
+            target_turn_index,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+        )
 
     def push_story_creation_result(
         self,
@@ -204,35 +485,16 @@ class LLMService:
         return_allowed_ids: bool = False,
     ) -> tuple[list[int], str] | str:
         """Create a prompt to update one character from their perspective."""
-        with self.database.session() as session:
-            character = session.get(
-                SessionCharacter,
-                session_character_id,
-                options=[
-                    selectinload(SessionCharacter.opinions_to_others),
-                    selectinload(
-                        SessionCharacter.session_character_memories
-                    ).selectinload(SessionCharacterMemory.session_turn),
-                    selectinload(SessionCharacter.session_narrative).selectinload(
-                        SessionNarrative.session_turns
-                    ).selectinload(SessionTurn.session_dialogues),
-                ],
+        update_input = self.load_character_update_prompt_input(session_character_id)
+        other_character_ids, prompt = (
+            self.prompt_builder.build_character_update_prompt(
+                update_input,
+                story_result,
             )
-            if character is None:
-                raise ResourceNotFoundError(
-                    resource="SessionCharacter",
-                    resource_id=session_character_id,
-                )
-
-            other_character_ids, prompt = (
-                self.prompt_builder.build_character_update_prompt(
-                    character,
-                    story_result,
-                )
-            )
-            if return_allowed_ids:
-                return other_character_ids, prompt
-            return prompt
+        )
+        if return_allowed_ids:
+            return other_character_ids, prompt
+        return prompt
 
     def push_character_update_result(
         self,
