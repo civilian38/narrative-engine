@@ -41,13 +41,20 @@ from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
 from narrative_engine.engine import NarrativeEngine
-from narrative_engine.exceptions import ConfigurationError, InvalidOperationError
+from narrative_engine.exceptions import (
+    ConfigurationError,
+    InvalidOperationError,
+    ResourceNotFoundError,
+)
 from narrative_engine.prompts import (
     CharacterMemorySummaryInput,
+    DialogueInput,
     EN_PROMPT_PACK,
     KO_PROMPT_PACK,
     PromptBuilder,
     PromptPack,
+    StorySummaryInput,
+    TurnInput,
     TurnMemoryPairInput,
     list_supported_languages,
 )
@@ -507,6 +514,9 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
                 def __init__(self):
                     self.story_calls = 0
 
+                def tokenize(self, data, add_bos=True, special=True):
+                    return list(data)
+
                 def create_chat_completion(self, **kwargs):
                     captured_prompts.append(kwargs["messages"][0]["content"])
                     if kwargs.get("stream"):
@@ -715,6 +725,9 @@ def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path,
                 def __init__(self):
                     self.story_calls = 0
                     self.char_calls = 0
+
+                def tokenize(self, data, add_bos=True, special=True):
+                    return list(data)
 
                 def create_chat_completion(self, **kwargs):
                     captured_prompts.append(kwargs["messages"][0]["content"])
@@ -1861,3 +1874,387 @@ def test_prompt_builder_works_purely_with_dtos_without_database():
     assert "미라(id:42)" in prompt
     assert prompt.index("=Turn 0=") < prompt.index("=Turn 2=")
     assert "열쇠의 문양이 옛 항로와 겹쳐 강한 호기심을 느꼈다." in prompt
+
+    story_summary_input = StorySummaryInput(
+        narrative_id=7,
+        title="안개 항구",
+        world_description="등대가 꺼진 뒤 밀수선이 드나드는 항구 도시",
+        story_cutoff_index=1,
+        pre_cutoff_story_summary="항구 경비대와 상인 조합 사이에 긴장이 높아졌다.",
+        turns=(
+            TurnInput(
+                turn_index=2,
+                event_summary="EVENT_SUMMARY_NOT_PREFERRED",
+                dialogues=(
+                    DialogueInput(kind="Narration", content="부두 끝 창고 문이 열렸다."),
+                    DialogueInput(
+                        kind="Dialogue",
+                        speaker_id=42,
+                        speaker_name="미라",
+                        content="이 문양은 옛 항로 지도와 같아.",
+                    ),
+                ),
+            ),
+            TurnInput(
+                turn_index=0,
+                event_summary="EVENT_SUMMARY_0_NOT_PREFERRED",
+                dialogues=(
+                    DialogueInput(kind="Narration", content="안개 속에서 검은 배가 들어왔다."),
+                ),
+            ),
+        ),
+    )
+    story_prompt = builder.build_story_summary_prompt(
+        story_summary_input,
+        target_turn_index=2,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "안개 항구" in story_prompt
+    assert "등대가 꺼진 뒤 밀수선이 드나드는 항구 도시" in story_prompt
+    assert story_prompt.index("=Turn 0=") < story_prompt.index("=Turn 2=")
+    assert "안개 속에서 검은 배가 들어왔다." in story_prompt
+    assert "[미라(id:42)] 이 문양은 옛 항로 지도와 같아." in story_prompt
+    assert "EVENT_SUMMARY_NOT_PREFERRED" not in story_prompt
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_story_summary_prompt_preserves_dialogue_and_narration_in_order_when_within_budget(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative(
+        "Mist Harbor",
+        "A foggy port governed by rival merchant guilds.",
+        "FUTURE_SITUATION_SHOULD_NOT_LEAK",
+    )
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
+
+    for i in range(6):
+        turn = engine.create_session_turn(
+            story.id,
+            f"USER_INPUT_SHOULD_NOT_APPEAR_{i}",
+            [],
+            event_summary=f"EVENT_SUMMARY_SHOULD_NOT_REPLACE_TURN_{i}",
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Narration beat {i}.",
+            0,
+            DialogueType.Narration,
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Alice line {i}.",
+            1,
+            DialogueType.Dialogue,
+            speaker_id=alice.id,
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Bob line {i}.",
+            2,
+            DialogueType.Dialogue,
+            speaker_id=bob.id,
+        )
+        engine.create_session_character_memory(
+            alice.id,
+            turn.id,
+            f"PRIVATE_MEMORY_SHOULD_NOT_LEAK_{i}",
+        )
+
+    # Existing pre_cutoff_story_summary is skipped when all turns through target_turn_index fit.
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=2,
+        pre_cutoff_story_summary="OLD_STORY_SUMMARY_SHOULD_BE_SKIPPED",
+    )
+
+    service = LLMService(engine.database, language=language)
+    pack = service.prompt_pack
+
+    prompt = service.create_story_summary_prompt(
+        story.id,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+
+    assert "Mist Harbor" in prompt
+    assert "A foggy port governed by rival merchant guilds." in prompt
+    assert "FUTURE_SITUATION_SHOULD_NOT_LEAK" not in prompt
+    assert "OLD_STORY_SUMMARY_SHOULD_BE_SKIPPED" not in prompt
+    assert "PRIVATE_MEMORY_SHOULD_NOT_LEAK" not in prompt
+    assert "USER_INPUT_SHOULD_NOT_APPEAR" not in prompt
+    assert "EVENT_SUMMARY_SHOULD_NOT_REPLACE_TURN" not in prompt
+
+    # Turns 0..3 appear chronologically with verbatim Narration and Dialogue preserved.
+    for turn_idx in range(4):
+        assert f"=Turn {turn_idx}=" in prompt
+        assert f"[Narration beat {turn_idx}.]" in prompt
+        assert f"[Alice(id:{alice.id})] Alice line {turn_idx}." in prompt
+        assert f"[Bob(id:{bob.id})] Bob line {turn_idx}." in prompt
+    assert (
+        prompt.index("=Turn 0=")
+        < prompt.index("=Turn 1=")
+        < prompt.index("=Turn 2=")
+        < prompt.index("=Turn 3=")
+    )
+
+    # Turns 4 and 5 (> target_turn_index=3) are excluded.
+    for turn_idx in (4, 5):
+        assert f"=Turn {turn_idx}=" not in prompt
+        assert f"Narration beat {turn_idx}." not in prompt
+        assert f"Alice line {turn_idx}." not in prompt
+
+    # Verify length limit and world-change / narrative-flow guidance are present.
+    assert str(pack.max_story_summary_length) in prompt
+    if language == "en":
+        assert re.search(r"[\uAC00-\uD7A3]", prompt) is None
+        assert "causal narrative arc" in prompt
+        assert "foreshadowing" in prompt
+    else:
+        assert "세계관" in prompt
+        assert "인과적 흐름" in prompt
+        assert "복선" in prompt
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_story_summary_prompt_overflow_uses_existing_summary_and_maximizes_recent_turns(
+    engine,
+    language,
+):
+    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
+
+    # 8 turns (0..7) with bulky Narration & Dialogue so full prompt exceeds a tuned n_ctx.
+    for i in range(8):
+        turn = engine.create_session_turn(
+            story.id,
+            f"Action {i}",
+            [],
+            event_summary=f"Summary {i}.",
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Turn {i} narration: " + (f"scene{i} " * 25),
+            0,
+            DialogueType.Narration,
+        )
+        engine.create_session_dialogue(
+            turn.id,
+            f"Turn {i} speech: " + (f"quote{i} " * 25),
+            1,
+            DialogueType.Dialogue,
+            speaker_id=alice.id,
+        )
+
+    existing_summary = "Existing story summary covering the harbor blockade and missing lighthouse keeper."
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=3,
+        pre_cutoff_story_summary=existing_summary,
+    )
+
+    service = LLMService(engine.database, language=language)
+    summary_input = service.load_story_summary_input(
+        story.id,
+        target_turn_index=7,
+    )
+    pack = service.prompt_pack
+    builder = service.prompt_builder
+
+    # Full prompt fits within N_CTX and skips existing_summary.
+    full_prompt = builder.build_story_summary_prompt(
+        summary_input,
+        target_turn_index=7,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert existing_summary not in full_prompt
+    for i in range(8):
+        assert f"=Turn {i}=" in full_prompt
+
+    # Tight n_ctx smaller than full_prompt + reserves forces overflow path.
+    max_output = 500
+    full_total_needed = len(full_prompt) + max_output + CONTEXT_SAFETY_MARGIN_MIN_TOKENS
+    tight_n_ctx = full_total_needed - 700
+    safety_margin = builder.calculate_context_safety_margin(tight_n_ctx)
+    max_prompt_tokens = tight_n_ctx - max_output - safety_margin
+
+    overflow_prompt = builder.build_story_summary_prompt(
+        summary_input,
+        target_turn_index=7,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=max_output,
+    )
+
+    assert len(overflow_prompt) <= max_prompt_tokens
+    assert existing_summary in overflow_prompt
+    expected_existing_header = pack.story_summary_existing_summary_header_template.format(
+        cutoff_index=3,
+        last_summarized_turn_index=2,
+    )
+    assert expected_existing_header in overflow_prompt
+    assert "=Turn 7=" in overflow_prompt
+    assert "=Turn 0=" not in overflow_prompt
+
+    included_turns = [i for i in range(8) if f"=Turn {i}=" in overflow_prompt]
+    assert included_turns == list(range(included_turns[0], 8))
+    assert len(included_turns) >= 2
+    for prev_turn, next_turn in zip(included_turns, included_turns[1:]):
+        assert overflow_prompt.index(f"=Turn {prev_turn}=") < overflow_prompt.index(
+            f"=Turn {next_turn}="
+        )
+    assert overflow_prompt.index(expected_existing_header) < overflow_prompt.index(
+        f"=Turn {included_turns[0]}="
+    )
+
+    # Verify maximality: adding one more earlier turn would exceed max_prompt_tokens.
+    next_earlier_turn = included_turns[0] - 1
+    assert next_earlier_turn >= 0
+    extra_turn_text = builder.format_story_summary_turn(
+        summary_input.turns[next_earlier_turn]
+    )
+    assert len(overflow_prompt) + len("\n\n") + len(extra_turn_text) > max_prompt_tokens
+
+    # Input DTO remains immutable and unchanged.
+    assert summary_input.story_cutoff_index == 3
+    assert summary_input.pre_cutoff_story_summary == existing_summary
+
+
+def test_story_summary_prompt_overflow_without_usable_existing_summary(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+
+    for i in range(6):
+        turn = engine.create_session_turn(story.id, f"Action {i}", [], event_summary=f"Evt {i}")
+        engine.create_session_dialogue(
+            turn.id,
+            f"Narration {i}: " + ("detail " * 45),
+            0,
+            DialogueType.Narration,
+        )
+
+    service = LLMService(engine.database, language="en")
+    builder = service.prompt_builder
+
+    # 1. No existing summary (story_cutoff_index == 0) -> packs as many trailing turns as fit.
+    summary_input = service.load_story_summary_input(story.id, target_turn_index=5)
+    full_prompt = builder.build_story_summary_prompt(
+        summary_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=N_CTX,
+        max_output_tokens=0,
+    )
+    tight_n_ctx = len(full_prompt) + CONTEXT_SAFETY_MARGIN_MIN_TOKENS - 400
+    prompt_no_summary = builder.build_story_summary_prompt(
+        summary_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=0,
+    )
+    assert len(prompt_no_summary) <= tight_n_ctx - builder.calculate_context_safety_margin(tight_n_ctx)
+    assert "=Turn 5=" in prompt_no_summary
+    assert "=Turn 0=" not in prompt_no_summary
+
+    # 2. Existing summary whose story_cutoff_index > target_turn_index + 1 covers future turns -> must NOT be used.
+    future_summary = "SUMMARY_COVERING_FUTURE_TURNS_0_TO_4"
+    engine.update_session_narrative_story_compaction(
+        story.id,
+        story_cutoff_index=5,
+        pre_cutoff_story_summary=future_summary,
+    )
+    summary_input_3 = service.load_story_summary_input(story.id, target_turn_index=3)
+    full_up_to_3 = builder.build_story_summary_prompt(
+        summary_input_3,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=N_CTX,
+        max_output_tokens=0,
+    )
+    tight_for_3 = len(full_up_to_3) + CONTEXT_SAFETY_MARGIN_MIN_TOKENS - 350
+    prompt_up_to_3 = builder.build_story_summary_prompt(
+        summary_input_3,
+        target_turn_index=3,
+        token_counter=len,
+        n_ctx=tight_for_3,
+        max_output_tokens=0,
+    )
+    assert future_summary not in prompt_up_to_3
+    assert "=Turn 3=" in prompt_up_to_3
+    assert "=Turn 0=" not in prompt_up_to_3
+
+
+def test_story_summary_prompt_empty_dialogue_fallback_and_edge_cases(engine):
+    template = engine.create_template_narrative("World", "Desc", "Start")
+    story = engine.create_session_narrative(template.id)
+
+    # Turn 0 has no dialogues, non-empty event_summary -> falls back to event_summary.
+    engine.create_session_turn(story.id, "Move 0", [], event_summary="Fallback event summary 0.")
+    # Turn 1 has neither dialogues nor event_summary -> falls back to localized placeholder.
+    engine.create_session_turn(story.id, "Move 1", [], event_summary="")
+
+    service = LLMService(engine.database, language="en")
+    summary_input = service.load_story_summary_input(story.id, target_turn_index=1)
+    builder = service.prompt_builder
+
+    prompt = builder.build_story_summary_prompt(
+        summary_input,
+        target_turn_index=1,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "Fallback event summary 0." in prompt
+    assert EN_PROMPT_PACK.story_summary_no_turn_content in prompt
+
+    # Validation errors on bad numeric arguments and missing narrative.
+    with pytest.raises(ValueError, match="target_turn_index"):
+        builder.build_story_summary_prompt(summary_input, -1, len)
+    with pytest.raises(ValueError, match="target_turn_index"):
+        builder.build_story_summary_prompt(summary_input, True, len)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_ctx"):
+        builder.build_story_summary_prompt(summary_input, 1, len, n_ctx=0)
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        builder.build_story_summary_prompt(summary_input, 1, len, max_output_tokens=-1)
+    with pytest.raises(ValueError, match="target_turn_index"):
+        service.create_story_summary_prompt(story.id, -1, len)
+    with pytest.raises(ResourceNotFoundError):
+        service.create_story_summary_prompt(999_999, 0, len)
+
+    # Budget too small to fit even a single turn raises InvalidOperationError.
+    with pytest.raises(InvalidOperationError, match="available token budget"):
+        builder.build_story_summary_prompt(
+            summary_input,
+            target_turn_index=1,
+            token_counter=len,
+            n_ctx=600,
+            max_output_tokens=0,
+        )
+
+    # Narrative with no turns and no summary raises InvalidOperationError.
+    empty_story = engine.create_session_narrative(template.id, title="Empty Story")
+    empty_input = service.load_story_summary_input(empty_story.id, target_turn_index=1)
+    with pytest.raises(InvalidOperationError, match="no turns"):
+        builder.build_story_summary_prompt(empty_input, target_turn_index=1, token_counter=len)
+
+    # Narrative with no turns <= target_turn_index but usable pre_cutoff_story_summary still succeeds.
+    engine.update_session_narrative_story_compaction(
+        empty_story.id,
+        story_cutoff_index=2,
+        pre_cutoff_story_summary="Prior story summary through turn 1.",
+    )
+    summary_only_prompt = service.create_story_summary_prompt(
+        empty_story.id,
+        target_turn_index=1,
+        token_counter=len,
+        n_ctx=N_CTX,
+    )
+    assert "Prior story summary through turn 1." in summary_only_prompt
+    assert EN_PROMPT_PACK.story_summary_turns_header not in summary_only_prompt

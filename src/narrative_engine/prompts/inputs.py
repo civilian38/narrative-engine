@@ -116,3 +116,15 @@ class CharacterMemorySummaryInput:
     memory_cutoff_index: int = 0
     pre_cutoff_memory_summary: str | None = None
     turn_pairs: tuple[TurnMemoryPairInput, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StorySummaryInput:
+    """Complete input snapshot for building a story compaction summary prompt."""
+
+    narrative_id: int
+    title: str
+    world_description: str
+    story_cutoff_index: int = 0
+    pre_cutoff_story_summary: str | None = None
+    turns: tuple[TurnInput, ...] = ()

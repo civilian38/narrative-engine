@@ -13,7 +13,9 @@ from pydantic import (
 from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_MEMORY_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
     MAX_OPINION_LENGTH,
+    MAX_STORY_SUMMARY_BLOCK_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
 )
@@ -249,3 +251,63 @@ class LMSStatus(str, Enum):
     creating_story = "creating_story"
     updating_character = "updating_character"
     updating_db = "updating_db"
+
+# ==========================================
+# 4. Summary
+# ==========================================
+
+class StorySummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_summary: str = Field(
+        description=(
+            "Consolidated story summary preserving causal narrative progression, world shifts, "
+            f"and unresolved clues or foreshadowing (1-{MAX_STORY_SUMMARY_BLOCK_LENGTH} chars)."
+        )
+    )
+
+    @field_validator("new_summary")
+    @classmethod
+    def validate_story_summary_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_story_summary_length",
+            MAX_STORY_SUMMARY_BLOCK_LENGTH,
+        )
+        if not v.strip():
+            raise ValueError("new_summary must not be empty.")
+        if len(v) > max_length:
+            raise ValueError(
+                f"new_summary must be at most {max_length} characters; "
+                f"received {len(v)}."
+            )
+        return v
+
+
+class CharacterMemorySummaryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_summary: str = Field(
+        description=(
+            "Consolidated character memory summary preserving subjective inner changes, "
+            "emotional arc, and unresolved clues or foreshadowing from the character's "
+            f"perspective (1-{MAX_MEMORY_SUMMARY_BLOCK_LENGTH} chars)."
+        )
+    )
+
+    @field_validator("new_summary")
+    @classmethod
+    def validate_memory_summary_length(cls, v: str, info: ValidationInfo) -> str:
+        max_length = _resolve_max_length(
+            info,
+            "max_memory_summary_length",
+            MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
+        )
+        if not v.strip():
+            raise ValueError("new_summary must not be empty.")
+        if len(v) > max_length:
+            raise ValueError(
+                f"new_summary must be at most {max_length} characters; "
+                f"received {len(v)}."
+            )
+        return v

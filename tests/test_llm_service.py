@@ -210,8 +210,13 @@ def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
     summary_q_small = count_queries(
         lambda: service.create_character_memory_summary_prompt(alice.id, 2, len)
     )
+    story_summary_q_small = count_queries(
+        lambda: service.create_story_summary_prompt(story.id, 2, len)
+    )
     # Character memory summary uses only 2 queries (character PK + JOIN turn/memory).
     assert summary_q_small == 2
+    # Story summary uses constant bounded queries (narrative + turns + dialogues + speakers).
+    assert story_summary_q_small <= 4
 
     # Scale to 18 turns -> query counts must stay strictly constant (zero N+1).
     seed_turns(15)
@@ -222,10 +227,14 @@ def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
     summary_q_large = count_queries(
         lambda: service.create_character_memory_summary_prompt(alice.id, 17, len)
     )
+    story_summary_q_large = count_queries(
+        lambda: service.create_story_summary_prompt(story.id, 17, len)
+    )
 
     assert story_q_large == story_q_small
     assert update_q_large == update_q_small
     assert summary_q_large == 2
+    assert story_summary_q_large == story_summary_q_small
 
     # Legacy empty event_summary turns also stay O(1) via batched dialogue/speaker fetch.
     seed_turns(4, empty_summary=True)

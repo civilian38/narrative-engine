@@ -13,6 +13,7 @@ from narrative_engine.prompts.inputs import (
     DialogueKind,
     NarrativeContextInput,
     StoryPromptInput,
+    StorySummaryInput,
     TurnInput,
     TurnMemoryPairInput,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "PromptBuilder",
     "PromptPack",
     "StoryPromptInput",
+    "StorySummaryInput",
     "TokenCounter",
     "TurnInput",
     "TurnMemoryPairInput",

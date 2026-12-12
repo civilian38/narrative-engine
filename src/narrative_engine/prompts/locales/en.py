@@ -95,6 +95,39 @@ EN_PROMPT_PACK = PromptPack(
         "Write `new_memory`, `new_opinion`, and `new_status` in English."
     ),
     character_update_target_header="===Target Character to Update===",
+    # Story summary prompt (context compaction)
+    story_summary_intro_template=(
+        "Consolidate the story progression within this world up through "
+        "Turn {target_turn_index} into a single compressed story summary.\n"
+        "This summary manages prompt context size while preserving narrative continuity "
+        "and the evolving state of the world for future turns."
+    ),
+    story_summary_world_header="===Target World===",
+    story_summary_existing_summary_header_template=(
+        "===Existing Earlier Story Summary (Before Turn {cutoff_index} / Through Turn {last_summarized_turn_index})==="
+    ),
+    story_summary_existing_summary_guidance_template=(
+        "The summary below covers the earlier story through Turn {last_summarized_turn_index} "
+        "(before Turn {cutoff_index}). Carry forward the world shifts, key narrative threads, "
+        "and unresolved clues or foreshadowing captured here, and integrate them chronologically "
+        "with the turn-by-turn story records below. If any turn records overlap with this earlier "
+        "range, prioritize the detailed turn records without duplicating events."
+    ),
+    story_summary_turns_header="===Turn-by-Turn Story Records===",
+    story_summary_no_turn_content="(No story content)",
+    story_summary_output_instructions_template=(
+        "Summarization guidelines:\n"
+        "- Do not merely list dry facts or isolated events. Focus on the causal narrative arc: "
+        "how specific events, decisions, and turning points reshaped the world's circumstances "
+        "(power dynamics, locations and environment, factions, character relationships, conflicts, "
+        "and revealed truths) as the story progressed.\n"
+        "- Preserve potential foreshadowing, plot hooks, clues, secrets, unresolved conflicts, "
+        "promises, key objects, and lasting consequences that may matter in future turns.\n"
+        "- Ground the summary strictly in the provided world setting and story records; do not "
+        "invent unseen events or unconfirmed facts.\n"
+        "- Write the consolidated story summary through Turn {target_turn_index} in English "
+        "as a non-empty string of at most {max_story_summary_length} characters."
+    ),
     # Character memory summary prompt (context compaction)
     memory_summary_intro_template=(
         "Consolidate the designated character's past events and subjective memories up through "

@@ -36,13 +36,16 @@ from narrative_engine.prompts.inputs import (
     DialogueInput,
     NarrativeContextInput,
     StoryPromptInput,
+    StorySummaryInput,
     TurnInput,
     TurnMemoryPairInput,
 )
 
+# Tokenizer callback that returns the token count for a prompt string.
 TokenCounter = Callable[[str], int]
 
 
+# Sentinel distinguishing omitted summary overrides (keep DTO value) from explicit None (clear summary).
 class _UnsetType(Enum):
     UNSET = "UNSET"
 
@@ -54,11 +57,22 @@ class PromptBuilder:
     """Assemble localized prompts and compute context-budget token metrics."""
 
     def __init__(self, prompt_pack: PromptPack):
+        """Initialize the builder with a localized prompt pack.
+
+        Args:
+            prompt_pack: Immutable bundle of localized templates, labels, and
+                output length limits referenced by all formatting and prompt-assembly methods.
+        """
         self.prompt_pack = prompt_pack
 
     @staticmethod
     def format_name_id(name: str, character_id: int) -> str:
-        """Format a character name and identifier consistently across prompts."""
+        """Format a character name and identifier consistently across prompts.
+
+        Args:
+            name: Character display name shown in prompts.
+            character_id: Unique character identifier used to build ``name(id:N)``.
+        """
         return f"{name}(id:{character_id})"
 
     @classmethod
@@ -68,7 +82,14 @@ class PromptBuilder:
         *,
         exclude_ids: Sequence[int] | None = None,
     ) -> list[str]:
-        """Format all character ``name(id:N)`` pairs for a character sequence."""
+        """Format all character ``name(id:N)`` pairs for a character sequence.
+
+        Args:
+            characters: Sequence of character inputs to format as ``name(id:N)``.
+            exclude_ids: Optional character IDs to omit from the output; when ``None``,
+                all characters are included. Typically used to exclude the target
+                character from ``allowed_ids`` in character-update prompts.
+        """
         excluded = set(exclude_ids or ())
         return [
             cls.format_name_id(character.name, character.id)
@@ -77,7 +98,12 @@ class PromptBuilder:
         ]
 
     def format_narrative(self, narrative: NarrativeContextInput) -> str:
-        """Render the world title, world setting, and current situation."""
+        """Render the world title, world setting, and current situation.
+
+        Args:
+            narrative: Narrative context snapshot containing ``title``,
+                ``world_description``, and ``situation``.
+        """
         pack = self.prompt_pack
         return "\n".join(
             [
@@ -88,14 +114,24 @@ class PromptBuilder:
         )
 
     def format_user_note(self, narrative: NarrativeContextInput) -> str | None:
-        """Render the optional user-authored note when non-empty."""
+        """Render the optional user-authored note when non-empty.
+
+        Args:
+            narrative: Narrative context snapshot carrying an optional ``user_note``.
+                Returns ``None`` if ``user_note`` is empty or whitespace-only.
+        """
         note = narrative.user_note
         if not note or not note.strip():
             return None
         return f"{self.prompt_pack.user_note_header}\n{note.strip()}"
 
     def format_opinion_to_someone(self, opinion: CharacterOpinionInput) -> str:
-        """Render an outgoing opinion from a character toward another character."""
+        """Render an outgoing opinion from a character toward another character.
+
+        Args:
+            opinion: Directed opinion held by the current character toward another
+                character (``character_id``, ``character_name``, ``opinion``).
+        """
         name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_to_someone_template.format(
             name_id=name_id,
@@ -103,7 +139,12 @@ class PromptBuilder:
         )
 
     def format_opinion_from_someone(self, opinion: CharacterOpinionInput) -> str:
-        """Render an incoming opinion from another character toward this character."""
+        """Render an incoming opinion from another character toward this character.
+
+        Args:
+            opinion: Directed opinion held by another character (``character_id``,
+                ``character_name``) toward the current character.
+        """
         name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_from_someone_template.format(
             name_id=name_id,
@@ -111,14 +152,24 @@ class PromptBuilder:
         )
 
     def format_memory(self, memory: CharacterMemoryInput) -> str:
-        """Render a single turn memory entry for a character."""
+        """Render a single turn memory entry for a character.
+
+        Args:
+            memory: Single character memory entry anchored to ``turn_index``.
+        """
         return self.prompt_pack.memory_entry_template.format(
             turn_index=memory.turn_index,
             memory=memory.memory,
         )
 
     def format_character_memory_turn_pair(self, pair: TurnMemoryPairInput) -> str:
-        """Render a turn's objective ``event_summary`` paired with the character's memory."""
+        """Render a turn's objective ``event_summary`` paired with the character's memory.
+
+        Args:
+            pair: Turn-aligned pair of objective ``event_summary`` (falling back to
+                formatted ``dialogues`` or a localized placeholder when empty) and
+                the character's subjective ``memory``.
+        """
         event_summary = (pair.event_summary or "").strip()
         if not event_summary:
             if pair.dialogues:
@@ -142,7 +193,24 @@ class PromptBuilder:
         enable_history: bool = False,
         max_memory_length: int = -1,
     ) -> str:
-        """Render one character's profile, status, opinions, and optional memories."""
+        """Render one character's profile, status, opinions, and optional memories.
+
+        Args:
+            character: Character snapshot containing profile, status, memories,
+                opinions, and pre-cutoff memory summary metadata.
+            opinion_to_ids: Target character IDs whose outgoing opinions must be
+                rendered. When ``None``, the outgoing opinions section is omitted;
+                raises ``InvalidOperationError`` if any requested ID is missing.
+            opinion_from_ids: Source character IDs whose incoming opinions must be
+                rendered. When ``None``, the incoming opinions section is omitted;
+                raises ``InvalidOperationError`` if any requested ID is missing.
+            enable_history: Whether to include the character's memory section
+                (``pre_cutoff_memory_summary`` and post-cutoff turn memories).
+            max_memory_length: Maximum number of most-recent post-cutoff memories to
+                include. ``0`` suppresses the entire memory section, positive values
+                keep only the last ``N`` entries, and negative values (default ``-1``)
+                include all post-cutoff memories.
+        """
         pack = self.prompt_pack
         name_id = self.format_name_id(character.name, character.id)
         result = [
@@ -221,7 +289,13 @@ class PromptBuilder:
         return "\n".join(result)
 
     def format_dialogue(self, dialogue: DialogueInput) -> str:
-        """Render a persisted narration or dialogue entry."""
+        """Render a persisted narration or dialogue entry.
+
+        Args:
+            dialogue: Persisted narration (``Narration``) or spoken dialogue
+                (``Dialogue``) entry. Spoken dialogue requires both ``speaker_id``
+                and ``speaker_name``, raising ``InvalidOperationError`` if missing.
+        """
         pack = self.prompt_pack
         if dialogue.kind == "Narration":
             return pack.narration_entry_template.format(content=dialogue.content)
@@ -237,7 +311,13 @@ class PromptBuilder:
         )
 
     def format_story_content_item(self, item: StoryContentItem) -> str:
-        """Render an unpersisted streamed narration or dialogue output item."""
+        """Render an unpersisted streamed narration or dialogue output item.
+
+        Args:
+            item: Unpersisted LLM story output item (``DialogueOutput`` or
+                ``NarrationOutput``). Raises ``InvalidOperationError`` for
+                unsupported types.
+        """
         pack = self.prompt_pack
         if isinstance(item, DialogueOutput):
             name_id = self.format_name_id(item.speaker_name, item.speaker_id)
@@ -252,7 +332,14 @@ class PromptBuilder:
         )
 
     def format_turn(self, turn: TurnInput, *, include_user_input: bool = False) -> str:
-        """Render one persisted story turn and its ordered dialogue items."""
+        """Render one persisted story turn and its ordered dialogue items.
+
+        Args:
+            turn: Persisted turn snapshot containing ``turn_index``, ``user_input``,
+                and ordered ``dialogues``.
+            include_user_input: Whether to include the turn's raw ``user_input``
+                directly beneath the turn header. Defaults to ``False``.
+        """
         pack = self.prompt_pack
         result = [pack.turn_header_template.format(turn_index=turn.turn_index)]
 
@@ -265,13 +352,42 @@ class PromptBuilder:
         return "\n".join(result)
 
     def format_turn_summary(self, turn: TurnInput) -> str:
-        """Render a turn as an objective ``event_summary``, falling back to full turn text if empty."""
+        """Render a turn as an objective ``event_summary``, falling back to full turn text if empty.
+
+        Args:
+            turn: Persisted turn snapshot to render concisely via ``event_summary``.
+                Falls back to ``format_turn(turn, include_user_input=False)`` when
+                ``event_summary`` is blank.
+        """
         summary = (turn.event_summary or "").strip()
         if not summary:
             return self.format_turn(turn, include_user_input=False)
         return self.prompt_pack.turn_summary_entry_template.format(
             turn_index=turn.turn_index,
             event_summary=summary,
+        )
+
+    def format_story_summary_turn(self, turn: TurnInput) -> str:
+        """Render a persisted turn for story compaction, preserving Dialogue and Narration verbatim.
+
+        Args:
+            turn: Persisted turn snapshot containing ``turn_index``, ordered
+                ``dialogues`` (preferred verbatim representation), and an optional
+                ``event_summary`` used only as fallback when ``dialogues`` is empty.
+        """
+        if turn.dialogues:
+            return self.format_turn(turn, include_user_input=False)
+        fallback = (
+            (turn.event_summary or "").strip()
+            or self.prompt_pack.story_summary_no_turn_content
+        )
+        return "\n".join(
+            [
+                self.prompt_pack.turn_header_template.format(
+                    turn_index=turn.turn_index
+                ),
+                fallback,
+            ]
         )
 
     def format_story_history(
@@ -288,6 +404,19 @@ class PromptBuilder:
         (when non-empty). For remaining turns, ``recent_full_turns=None`` renders all
         verbatim; otherwise only the most recent ``recent_full_turns`` stay verbatim
         and earlier ones use ``event_summary``.
+
+        Args:
+            turns: Sequence of story turns to render; sorted internally by ascending
+                ``turn_index``.
+            recent_full_turns: Number of most-recent post-cutoff turns kept verbatim.
+                ``None`` renders all active turns verbatim, ``<= 0`` summarizes all
+                active turns via ``event_summary``, and positive values keep the last
+                ``N`` turns verbatim while summarizing earlier active turns.
+            cutoff_index: Compaction boundary turn index. When greater than ``0``,
+                turns with ``turn_index < cutoff_index`` are omitted in favor of
+                ``pre_cutoff_summary`` and only turns at or after the cutoff remain active.
+            pre_cutoff_summary: Cumulative summary replacing pre-cutoff turns when
+                ``cutoff_index > 0``. Omitted if ``None`` or whitespace-only.
         """
         pack = self.prompt_pack
         parts: list[str] = []
@@ -352,7 +481,14 @@ class PromptBuilder:
         story_input: StoryPromptInput,
         user_input: str,
     ) -> tuple[list[int], str]:
-        """Build the story-generation prompt and return ``(allowed_ids, prompt)``."""
+        """Build the story-generation prompt and return ``(allowed_ids, prompt)``.
+
+        Args:
+            story_input: Complete story prompt snapshot containing narrative context
+                (world setting, situation, user note, turns, cutoff summary) and all
+                participating characters.
+            user_input: User's action or direction text driving the next story turn.
+        """
         pack = self.prompt_pack
         narrative = story_input.narrative
         characters = story_input.characters
@@ -411,6 +547,14 @@ class PromptBuilder:
 
         Places turn-wide shared context first (for KV-cache prefix reuse) and
         character-specific data (profile, memories, status, opinions, allowed IDs) last.
+
+        Args:
+            update_input: Character-update snapshot containing narrative context, the
+                target character (with memories, status, and opinions), and identities
+                of other participating characters.
+            story_result: Newly generated story output for the current turn
+                (``contents``). Appended after prior history as the current-turn
+                section to inform status, memory, and opinion updates.
         """
         pack = self.prompt_pack
         narrative = update_input.narrative
@@ -480,6 +624,211 @@ class PromptBuilder:
         )
         return other_character_ids, "\n\n".join(sections)
 
+    def build_story_summary_prompt(
+        self,
+        summary_input: StorySummaryInput,
+        target_turn_index: int,
+        token_counter: TokenCounter,
+        n_ctx: int = N_CTX,
+        *,
+        max_output_tokens: int = MAX_TOKENS,
+    ) -> str:
+        """Build a story compaction prompt summarizing narrative progression up through ``target_turn_index``.
+
+        By default, includes all chronological turns from the oldest persisted turn
+        through ``target_turn_index`` with Dialogue and Narration preserved verbatim.
+        If the assembled prompt exceeds the available context budget derived from
+        ``n_ctx``, trims the oldest turns, incorporates the narrative's existing
+        ``pre_cutoff_story_summary`` with ``story_cutoff_index`` (when valid for
+        ``target_turn_index``), and packs as many recent turns backward from
+        ``target_turn_index`` as fit.
+
+        Args:
+            summary_input: Story compaction snapshot with narrative identity, world
+                description, existing cutoff metadata (``story_cutoff_index``,
+                ``pre_cutoff_story_summary``), and persisted turns.
+            target_turn_index: Inclusive upper bound turn index (non-negative int) to
+                summarize; only ``turns`` with ``turn_index <= target_turn_index``
+                are considered.
+            token_counter: Tokenizer callback used to measure assembled prompt tokens
+                for budget checks and binary search over recent turns.
+            n_ctx: Total model context window size in tokens, used to derive
+                ``max_prompt_tokens = n_ctx - max_output_tokens - safety_margin``.
+            max_output_tokens: Output tokens reserved for the generated summary,
+                subtracted from the available prompt token budget.
+
+        Raises:
+            ValueError: If numeric arguments are invalid.
+            InvalidOperationError: If there are no turns/summary up through
+                ``target_turn_index``, or if even the minimal prompt cannot fit
+                within the available token budget.
+        """
+        if (
+            isinstance(target_turn_index, bool)
+            or not isinstance(target_turn_index, int)
+            or target_turn_index < 0
+        ):
+            raise ValueError("target_turn_index must be a non-negative integer.")
+
+        self._validate_compaction_budget_args(
+            target_context_ratio=1.0,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_delta_tokens=0,
+            min_verbatim_count=0,
+        )
+
+        pack = self.prompt_pack
+        safety_margin = self.calculate_context_safety_margin(n_ctx)
+        max_prompt_tokens = n_ctx - max_output_tokens - safety_margin
+
+        ordered_turns = sorted(
+            (
+                turn
+                for turn in summary_input.turns
+                if turn.turn_index <= target_turn_index
+            ),
+            key=lambda turn: turn.turn_index,
+        )
+        formatted_turns = [
+            self.format_story_summary_turn(turn)
+            for turn in ordered_turns
+        ]
+
+        cutoff_index = summary_input.story_cutoff_index
+        existing_summary = (summary_input.pre_cutoff_story_summary or "").strip()
+        use_existing_summary = (
+            0 < cutoff_index <= target_turn_index + 1
+            and bool(existing_summary)
+        )
+
+        intro_section = pack.story_summary_intro_template.format(
+            target_turn_index=target_turn_index,
+        )
+        world_profile = "\n".join(
+            [
+                pack.world_header_template.format(title=summary_input.title),
+                f"{pack.world_description_label}: {summary_input.world_description}",
+            ]
+        )
+        world_section = f"{pack.story_summary_world_header}\n{world_profile}"
+        output_instructions_section = (
+            pack.story_summary_output_instructions_template.format(
+                target_turn_index=target_turn_index,
+                max_story_summary_length=pack.max_story_summary_length,
+            )
+        )
+
+        existing_summary_section: str | None = None
+        if use_existing_summary:
+            last_summarized_turn_index = cutoff_index - 1
+            existing_header = (
+                pack.story_summary_existing_summary_header_template.format(
+                    cutoff_index=cutoff_index,
+                    last_summarized_turn_index=last_summarized_turn_index,
+                )
+            )
+            existing_guidance = (
+                pack.story_summary_existing_summary_guidance_template.format(
+                    cutoff_index=cutoff_index,
+                    last_summarized_turn_index=last_summarized_turn_index,
+                )
+            )
+            existing_summary_section = (
+                f"{existing_header}\n{existing_guidance}\n\n{existing_summary}"
+            )
+
+        def _render(
+            *,
+            include_existing_summary: bool,
+            selected_turn_texts: list[str],
+        ) -> str:
+            """Assemble candidate story-summary prompt sections.
+
+            Args:
+                include_existing_summary: Whether to include the existing
+                    ``pre_cutoff_story_summary`` section in the prompt.
+                selected_turn_texts: Pre-formatted turn blocks to embed
+                    in the prompt body.
+            """
+            sections = [intro_section, world_section]
+            if include_existing_summary and existing_summary_section is not None:
+                sections.append(existing_summary_section)
+            if selected_turn_texts:
+                sections.append(
+                    f"{pack.story_summary_turns_header}\n"
+                    + "\n\n".join(selected_turn_texts)
+                )
+            sections.append(output_instructions_section)
+            return "\n\n".join(sections)
+
+        if not formatted_turns:
+            if not use_existing_summary:
+                raise InvalidOperationError(
+                    f"Narrative {summary_input.title!r} "
+                    f"(id={summary_input.narrative_id}) has no turns "
+                    f"up to turn {target_turn_index} to summarize."
+                )
+            summary_only_prompt = _render(
+                include_existing_summary=True,
+                selected_turn_texts=[],
+            )
+            if token_counter(summary_only_prompt) > max_prompt_tokens:
+                raise InvalidOperationError(
+                    f"Cannot fit story summary prompt for "
+                    f"{summary_input.title!r} (id={summary_input.narrative_id}) "
+                    f"within the available token budget "
+                    f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+                )
+            return summary_only_prompt
+
+        full_prompt = _render(
+            include_existing_summary=False,
+            selected_turn_texts=formatted_turns,
+        )
+        if token_counter(full_prompt) <= max_prompt_tokens:
+            return full_prompt
+
+        if use_existing_summary:
+            zero_turn_prompt = _render(
+                include_existing_summary=True,
+                selected_turn_texts=[],
+            )
+            if token_counter(zero_turn_prompt) > max_prompt_tokens:
+                raise InvalidOperationError(
+                    f"Cannot fit story summary prompt for "
+                    f"{summary_input.title!r} (id={summary_input.narrative_id}) "
+                    f"within the available token budget "
+                    f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+                )
+            best_prompt: str | None = zero_turn_prompt
+        else:
+            best_prompt = None
+
+        lo = 1
+        hi = len(formatted_turns)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = _render(
+                include_existing_summary=use_existing_summary,
+                selected_turn_texts=formatted_turns[-mid:],
+            )
+            if token_counter(candidate) <= max_prompt_tokens:
+                best_prompt = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best_prompt is None:
+            raise InvalidOperationError(
+                f"Cannot fit story summary prompt for "
+                f"{summary_input.title!r} (id={summary_input.narrative_id}) "
+                f"within the available token budget "
+                f"({max_prompt_tokens} prompt tokens from n_ctx={n_ctx})."
+            )
+
+        return best_prompt
+
     def build_character_memory_summary_prompt(
         self,
         summary_input: CharacterMemorySummaryInput,
@@ -497,6 +846,21 @@ class PromptBuilder:
         ``n_ctx``, falls back to incorporating the character's existing
         ``pre_cutoff_memory_summary`` (when valid for ``target_turn_index``) and
         packs as many recent turns backward from ``target_turn_index`` as fit.
+
+        Args:
+            summary_input: Character memory compaction snapshot with character
+                identity, background, existing cutoff metadata
+                (``memory_cutoff_index``, ``pre_cutoff_memory_summary``), and
+                per-turn ``(event_summary, memory)`` pairs.
+            target_turn_index: Inclusive upper bound turn index (non-negative int) to
+                summarize; only ``turn_pairs`` with ``turn_index <= target_turn_index``
+                are considered.
+            token_counter: Tokenizer callback used to measure assembled prompt tokens
+                for budget checks and binary search over recent turn pairs.
+            n_ctx: Total model context window size in tokens, used to derive
+                ``max_prompt_tokens = n_ctx - max_output_tokens - safety_margin``.
+            max_output_tokens: Output tokens reserved for the generated summary,
+                subtracted from the available prompt token budget.
 
         Raises:
             ValueError: If numeric arguments are invalid.
@@ -588,6 +952,14 @@ class PromptBuilder:
             include_existing_summary: bool,
             selected_pair_texts: list[str],
         ) -> str:
+            """Assemble candidate memory-summary prompt sections.
+
+            Args:
+                include_existing_summary: Whether to include the existing
+                    ``pre_cutoff_memory_summary`` section in the prompt.
+                selected_pair_texts: Pre-formatted turn/memory pair blocks to embed
+                    in the prompt body.
+            """
             sections = [intro_section, character_section]
             if include_existing_summary and existing_summary_section is not None:
                 sections.append(existing_summary_section)
@@ -667,14 +1039,24 @@ class PromptBuilder:
         return best_prompt
 
     def build_validation_retry_feedback(self, error_summary: str) -> str:
-        """Render localized schema-validation feedback appended on retries."""
+        """Render localized schema-validation feedback appended on retries.
+
+        Args:
+            error_summary: Concise description of the schema or validation failure
+                injected into the retry feedback template.
+        """
         return self.prompt_pack.validation_retry_feedback_template.format(
             error_summary=error_summary
         )
 
     @staticmethod
     def calculate_context_safety_margin(n_ctx: int) -> int:
-        """Compute safety margin tokens for chat framing, schema overhead, and retries."""
+        """Compute safety margin tokens for chat framing, schema overhead, and retries.
+
+        Args:
+            n_ctx: Total model context window size (positive integer) used to compute
+                ``max(CONTEXT_SAFETY_MARGIN_MIN_TOKENS, int(n_ctx * CONTEXT_SAFETY_MARGIN_RATIO))``.
+        """
         if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
             raise ValueError("n_ctx must be a positive integer.")
         return max(
@@ -683,7 +1065,13 @@ class PromptBuilder:
         )
 
     def _build_max_length_summary_placeholder(self, max_length: int) -> str:
-        """Build a localized summary placeholder of exactly ``max_length`` characters."""
+        """Build a localized summary placeholder of exactly ``max_length`` characters.
+
+        Args:
+            max_length: Exact character length of the synthetic summary placeholder
+                used during cutoff search to conservatively estimate worst-case
+                summary token size. Returns ``""`` when ``<= 0``.
+        """
         if max_length <= 0:
             return ""
         normalized = next(
@@ -716,7 +1104,19 @@ class PromptBuilder:
         projected_delta_tokens: int,
         min_verbatim_count: int,
     ) -> None:
-        """Validate shared numeric arguments for context projection and cutoff search."""
+        """Validate shared numeric arguments for context projection and cutoff search.
+
+        Args:
+            target_context_ratio: Desired post-compaction fraction of ``n_ctx``
+                in the range ``(0.0, 1.0]``.
+            n_ctx: Total model context window size (positive integer).
+            max_output_tokens: Output tokens reserved for the LLM response
+                (non-negative integer).
+            projected_delta_tokens: Expected token growth from the next turn's
+                input or story content (non-negative integer).
+            min_verbatim_count: Minimum number of recent turns or memories preserved
+                verbatim during cutoff search (non-negative integer).
+        """
         if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
             raise ValueError("n_ctx must be a positive integer.")
         if (
@@ -753,7 +1153,21 @@ class PromptBuilder:
         story_cutoff_index: int | None = None,
         pre_cutoff_story_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
-        """Count the token length of the assembled story-generation prompt."""
+        """Count the token length of the assembled story-generation prompt.
+
+        Args:
+            story_input: Story prompt input snapshot to measure.
+            token_counter: Tokenizer callback returning the token count of the
+                assembled prompt string.
+            user_input: User input text to include in the measured prompt; defaults
+                to an empty string.
+            story_cutoff_index: Optional non-negative override for
+                ``story_input.narrative.story_cutoff_index`` during simulation.
+                When ``None``, keeps the snapshot's existing value.
+            pre_cutoff_story_summary: Optional override for
+                ``story_input.narrative.pre_cutoff_story_summary``. Defaults to
+                ``_UNSET`` (keep existing value); pass ``None`` or a string to override.
+        """
         effective_input = story_input
         if story_cutoff_index is not None or not isinstance(
             pre_cutoff_story_summary, _UnsetType
@@ -792,7 +1206,25 @@ class PromptBuilder:
         memory_cutoff_index: int | None = None,
         pre_cutoff_memory_summary: str | None | _UnsetType = _UNSET,
     ) -> int:
-        """Count the token length of the assembled character-update prompt."""
+        """Count the token length of the assembled character-update prompt.
+
+        Args:
+            update_input: Character-update prompt input snapshot to measure.
+            token_counter: Tokenizer callback returning the token count of the
+                assembled prompt string.
+            story_result: Current-turn story result. When ``None``, constructs an
+                empty ``StoryCreationResponse`` (e.g., for post-turn next-turn estimates).
+            story_cutoff_index: Optional non-negative override for
+                ``update_input.narrative.story_cutoff_index``. Keeps existing value if ``None``.
+            pre_cutoff_story_summary: Optional override for
+                ``update_input.narrative.pre_cutoff_story_summary``. Defaults to
+                ``_UNSET`` (keep existing); pass ``None`` or a string to override.
+            memory_cutoff_index: Optional non-negative override for
+                ``update_input.character.memory_cutoff_index``. Keeps existing value if ``None``.
+            pre_cutoff_memory_summary: Optional override for
+                ``update_input.character.pre_cutoff_memory_summary``. Defaults to
+                ``_UNSET`` (keep existing); pass ``None`` or a string to override.
+        """
         effective_narrative = update_input.narrative
         if story_cutoff_index is not None or not isinstance(
             pre_cutoff_story_summary, _UnsetType
@@ -880,6 +1312,21 @@ class PromptBuilder:
         """Estimate next-turn story context tokens (prompt + output + input delta + safety margin).
 
         Pass ``projected_user_input_tokens=0`` when supplying an actual ``user_input``.
+
+        Args:
+            story_input: Story prompt snapshot to project next-turn context usage for.
+            token_counter: Tokenizer callback used to measure the assembled prompt.
+            n_ctx: Total model context window size, used for argument validation and
+                safety-margin calculation.
+            max_output_tokens: Output tokens reserved for the next story generation.
+            projected_user_input_tokens: Estimated token allowance for the upcoming
+                user input; set to ``0`` when passing a real ``user_input`` to avoid
+                double counting.
+            user_input: Optional actual user input text to include in the prompt count.
+            story_cutoff_index: Optional simulated story cutoff index override.
+                Keeps the snapshot's existing cutoff when ``None``.
+            pre_cutoff_story_summary: Optional simulated pre-cutoff story summary
+                override. Defaults to ``_UNSET`` (keep existing).
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -919,6 +1366,27 @@ class PromptBuilder:
         """Estimate next-turn character-update tokens (prompt + output + turn delta + safety margin).
 
         Pass ``projected_next_turn_tokens=0`` when supplying an actual ``story_result``.
+
+        Args:
+            update_input: Character-update snapshot to project next-turn context usage for.
+            token_counter: Tokenizer callback used to measure the assembled prompt.
+            n_ctx: Total model context window size, used for argument validation and
+                safety-margin calculation.
+            max_output_tokens: Output tokens reserved for the character-update response.
+            projected_next_turn_tokens: Estimated token allowance for the newly
+                generated story content in the next turn; set to ``0`` when passing
+                an actual ``story_result`` to avoid double counting.
+            story_result: Optional actual current-turn story output. When ``None``,
+                an empty result is assumed and ``projected_next_turn_tokens`` covers
+                the expected turn delta.
+            story_cutoff_index: Optional simulated story cutoff index override.
+                Keeps the existing value when ``None``.
+            pre_cutoff_story_summary: Optional simulated pre-cutoff story summary
+                override. Defaults to ``_UNSET`` (keep existing).
+            memory_cutoff_index: Optional simulated character memory cutoff index
+                override. Keeps the existing value when ``None``.
+            pre_cutoff_memory_summary: Optional simulated pre-cutoff character memory
+                summary override. Defaults to ``_UNSET`` (keep existing).
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -958,6 +1426,21 @@ class PromptBuilder:
 
         Advances from the current cutoff while assuming a max-length pre-cutoff
         summary, stopping at ``min_verbatim_turns`` if the target cannot be met.
+
+        Args:
+            story_input: Story prompt input snapshot to search for a target cutoff.
+            token_counter: Tokenizer callback used to evaluate projected tokens at
+                each candidate cutoff.
+            target_context_ratio: Desired post-compaction fraction of ``n_ctx`` in
+                ``(0.0, 1.0]``, defining the token target ``int(n_ctx * ratio)``.
+            n_ctx: Total model context window size, used to compute the token target
+                and safety margin.
+            max_output_tokens: Story response output tokens included in the projection.
+            projected_user_input_tokens: Expected next-turn user input tokens included
+                in the projection.
+            min_verbatim_turns: Minimum number of most-recent turns that must remain
+                uncompacted even if the target ratio cannot be reached. ``0`` allows
+                compacting all turns.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,
@@ -1035,6 +1518,29 @@ class PromptBuilder:
 
         Advances from the current cutoff while assuming a max-length pre-cutoff
         summary, stopping at ``min_verbatim_memories`` if the target cannot be met.
+
+        Args:
+            update_input: Character-update snapshot to search for a target memory cutoff.
+            token_counter: Tokenizer callback used to evaluate projected tokens at
+                each candidate memory cutoff.
+            target_context_ratio: Desired post-compaction fraction of ``n_ctx`` in
+                ``(0.0, 1.0]``, defining the token target ``int(n_ctx * ratio)``.
+            n_ctx: Total model context window size, used to compute the token target
+                and safety margin.
+            story_result: Optional actual current-turn story output. Assumes an empty
+                result when ``None``.
+            story_cutoff_index: Optional simulated story cutoff index override when
+                evaluating memory compaction alongside a pending or newly applied
+                story compaction. Keeps existing value when ``None``.
+            pre_cutoff_story_summary: Optional simulated story summary paired with
+                ``story_cutoff_index``. Defaults to ``_UNSET`` (keep existing).
+            max_output_tokens: Character-update response output tokens included in
+                the projection.
+            projected_next_turn_tokens: Expected next-turn story tokens included in
+                the projection.
+            min_verbatim_memories: Minimum number of most-recent memories that must
+                remain uncompacted even if the target ratio cannot be reached. ``0``
+                allows compacting all memories.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,

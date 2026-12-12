@@ -1,9 +1,16 @@
-from typing import cast
+from typing import cast, Dict
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import raiseload, selectinload
 
-from narrative_engine.config import CHARACTER_UPDATE_MAX_TOKENS_CAP, N_CTX
+from narrative_engine.config import (
+    CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    MAX_TOKENS,
+    N_CTX,
+    PROJECTED_STORY_USER_INPUT_TOKENS,
+    SUMMARY_TARGET_CONTEXT_RATIO,
+    SUMMARY_TRIGGER_CONTEXT_RATIO,
+)
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
     DialogueType,
@@ -15,11 +22,14 @@ from narrative_engine.domain.models import (
     SessionTurn,
 )
 from narrative_engine.domain.schemas.llm_io import (
+    CharacterMemorySummaryResponse,
     CharacterUpdateResponse,
     DialogueOutput,
     StoryCreationResponse,
+    StorySummaryResponse,
 )
 from narrative_engine.domain.schemas.session_character import SessionCharacterRetrieve
+from narrative_engine.domain.schemas.session_narrative import SessionNarrativeRetrieve
 from narrative_engine.domain.schemas.session_character_memory import SessionCharacterMemoryCreate
 from narrative_engine.domain.schemas.session_character_opinion import SessionCharacterOpinionCreate
 from narrative_engine.domain.schemas.session_dialogue import SessionDialogueCreate
@@ -38,6 +48,7 @@ from narrative_engine.prompts import (
     PromptBuilder,
     PromptPack,
     StoryPromptInput,
+    StorySummaryInput,
     TokenCounter,
     TurnInput,
     TurnMemoryPairInput,
@@ -82,6 +93,8 @@ class LLMService:
                     "max_opinion_length": prompt_pack.max_opinion_length,
                     "max_turn_event_summary_length": prompt_pack.max_turn_event_summary_length,
                     "max_memory_length": prompt_pack.max_memory_length,
+                    "max_story_summary_length": prompt_pack.max_story_summary_length,
+                    "max_memory_summary_length": prompt_pack.max_memory_summary_length,
                 }
             )
         return context
@@ -270,6 +283,56 @@ class LLMService:
                 other_characters=other_characters,
             )
 
+    def load_story_summary_input(
+        self,
+        session_narrative_id: int,
+        target_turn_index: int,
+    ) -> StorySummaryInput:
+        """Load a :class:`StorySummaryInput` via bounded queries up through ``target_turn_index``."""
+        if (
+            isinstance(target_turn_index, bool)
+            or not isinstance(target_turn_index, int)
+            or target_turn_index < 0
+        ):
+            raise ValueError("target_turn_index must be a non-negative integer.")
+
+        with self.database.session() as session:
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+                options=[raiseload("*")],
+            )
+            if session_narrative is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+
+            turn_rows = session.scalars(
+                select(SessionTurn)
+                .where(
+                    SessionTurn.session_narrative_id == session_narrative_id,
+                    SessionTurn.turn_index <= target_turn_index,
+                )
+                .options(
+                    selectinload(SessionTurn.session_dialogues).options(
+                        selectinload(SessionDialogue.speaker).raiseload("*"),
+                        raiseload("*"),
+                    ),
+                    raiseload("*"),
+                )
+                .order_by(SessionTurn.turn_index)
+            ).all()
+
+            return StorySummaryInput(
+                narrative_id=session_narrative.id,
+                title=session_narrative.title,
+                world_description=session_narrative.world_description,
+                story_cutoff_index=session_narrative.story_cutoff_index,
+                pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
+                turns=tuple(self._to_turn_input(turn) for turn in turn_rows),
+            )
+
     def load_character_memory_summary_input(
         self,
         session_character_id: int,
@@ -366,6 +429,28 @@ class LLMService:
             return character_ids, prompt
         return prompt
 
+    def create_story_summary_prompt(
+        self,
+        session_narrative_id: int,
+        target_turn_index: int,
+        token_counter: TokenCounter,
+        n_ctx: int = N_CTX,
+        *,
+        max_output_tokens: int = MAX_TOKENS,
+    ) -> str:
+        """Create a story compaction prompt for turns up through ``target_turn_index``."""
+        summary_input = self.load_story_summary_input(
+            session_narrative_id,
+            target_turn_index,
+        )
+        return self.prompt_builder.build_story_summary_prompt(
+            summary_input,
+            target_turn_index,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+        )
+
     def create_character_memory_summary_prompt(
         self,
         session_character_id: int,
@@ -429,6 +514,46 @@ class LLMService:
 
             session.flush()
             return SessionTurnRetrieve.model_validate(session_turn)
+
+    def push_story_summary_result(
+        self,
+        session_narrative_id: int,
+        story_cutoff_index: int,
+        summary_result: StorySummaryResponse
+    ) -> SessionNarrativeRetrieve:
+        with self.database.session() as session:
+            narrative = session.get(SessionNarrative, session_narrative_id)
+            if narrative is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+
+            narrative.story_cutoff_index = story_cutoff_index
+            narrative.pre_cutoff_story_summary = summary_result.new_summary
+            session.flush()
+
+            return SessionNarrativeRetrieve.model_validate(narrative)
+
+    def push_character_memory_summary_result(
+        self,
+        character_id: int,
+        memory_cutoff_index: int,
+        summary_result: CharacterMemorySummaryResponse
+    ) -> SessionCharacterRetrieve:
+        with self.database.session() as session:
+            character = session.get(SessionCharacter, character_id)
+            if character is None:
+                raise ResourceNotFoundError(
+                    resource="SessionCharacter",
+                    resource_id=character_id,
+                )
+
+            character.memory_cutoff_index = memory_cutoff_index
+            character.pre_cutoff_memory_summary = summary_result.new_summary
+            session.flush()
+
+            return SessionCharacterRetrieve.model_validate(character)
 
     @staticmethod
     def _push_story_creation_result(
@@ -583,3 +708,112 @@ class LLMService:
         session.add(new_memory)
 
         return character
+
+    def get_session_narrative_cutoff_index(
+        self,
+        session_narrative_id: int,
+    ) -> int:
+        with self.database.session() as session:
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+            )
+            if session_narrative is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+
+            return session_narrative.story_cutoff_index
+
+    def find_target_story_summary_cutoff_index(
+        self,
+        session_narrative_id: int,
+        n_ctx: int,
+        token_counter: TokenCounter,
+        target_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
+        trigger_ratio: float = SUMMARY_TRIGGER_CONTEXT_RATIO,
+        max_output_tokens: int = MAX_TOKENS,
+        sample_user_input: str = "",
+    ) -> int:
+        if not (0.0 < trigger_ratio <= 1.0):
+            raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")
+        if not (0.0 < target_ratio <= 1.0):
+            raise ValueError("target_ratio must be in the range (0.0, 1.0].")
+
+        story_input = self.load_story_prompt_input(session_narrative_id)
+        projected_tokens = self.prompt_builder.estimate_story_projected_tokens(
+            story_input,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+            projected_user_input_tokens=0 if sample_user_input else PROJECTED_STORY_USER_INPUT_TOKENS,
+            user_input=sample_user_input,
+        )
+
+        if projected_tokens > int(n_ctx * trigger_ratio):
+            # needs summary
+            return self.prompt_builder.find_target_story_cutoff_index(
+                story_input,
+                token_counter,
+                target_context_ratio=target_ratio,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+            )
+        return story_input.narrative.story_cutoff_index
+
+    def get_character_id_to_cutoff_index_dictionary(
+        self,
+        session_narrative_id: int,
+    ) -> Dict[int, int]:
+        with self.database.session() as session:
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+                options=[
+                    selectinload(SessionNarrative.session_characters)
+                ]
+            )
+            if session_narrative is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+
+            data = dict()
+            for character in session_narrative.session_characters:
+                data[character.id] = character.memory_cutoff_index
+            return data
+
+    def find_target_character_memory_cutoff_index(
+        self,
+        session_character_id: int,
+        n_ctx: int,
+        token_counter: TokenCounter,
+        target_ratio: float = SUMMARY_TARGET_CONTEXT_RATIO,
+        trigger_ratio: float = SUMMARY_TRIGGER_CONTEXT_RATIO,
+        max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP
+    ) -> int:
+        if not (0.0 < trigger_ratio <= 1.0):
+            raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")
+        if not (0.0 < target_ratio <= 1.0):
+            raise ValueError("target_ratio must be in the range (0.0, 1.0].")
+
+        update_input = self.load_character_update_prompt_input(session_character_id)
+        projected_tokens = self.prompt_builder.estimate_character_update_projected_tokens(
+            update_input,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=max_output_tokens,
+        )
+
+        if projected_tokens > int(n_ctx * trigger_ratio):
+            # needs summary
+            return self.prompt_builder.find_target_character_memory_cutoff_index(
+                update_input,
+                token_counter,
+                target_context_ratio=target_ratio,
+                n_ctx=n_ctx,
+                max_output_tokens=max_output_tokens,
+            )
+        return update_input.character.memory_cutoff_index

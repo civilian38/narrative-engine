@@ -90,6 +90,37 @@ KO_PROMPT_PACK = PromptPack(
         "`new_memory`, `new_opinion`, `new_status`는 한국어로 작성하라."
     ),
     character_update_target_header="===상태를 갱신할 등장인물===",
+    # Story summary prompt (context compaction)
+    story_summary_intro_template=(
+        "아래 세계관과 Turn {target_turn_index}까지의 이야기 전개를 "
+        "하나의 압축된 이야기 요약으로 정리하라.\n"
+        "이 요약은 향후 프롬프트 컨텍스트 크기를 관리하면서도 이야기의 일관된 흐름과 "
+        "세계관의 연속성을 유지하기 위해 사용된다."
+    ),
+    story_summary_world_header="===요약 대상 세계관===",
+    story_summary_existing_summary_header_template=(
+        "===기존 이전 이야기 요약 (Turn {cutoff_index} 이전 / Turn {last_summarized_turn_index}까지)==="
+    ),
+    story_summary_existing_summary_guidance_template=(
+        "아래 내용은 Turn {last_summarized_turn_index}까지(Turn {cutoff_index} 이전)의 이야기를 "
+        "기존에 요약해 둔 기록이다. 이 요약에 담긴 세계관의 변화와 핵심 서사 흐름, 복선·떡밥을 이어받아 "
+        "이어지는 턴별 이야기와 시간순으로 통합하라. "
+        "턴별 기록과 겹치는 구간이 있다면 턴별 기록의 구체적 내용을 우선하되 중복 서술하지 말라."
+    ),
+    story_summary_turns_header="===턴별 이야기 기록===",
+    story_summary_no_turn_content="(이야기 내용 없음)",
+    story_summary_output_instructions_template=(
+        "요약 작성 지침:\n"
+        "- 단순한 사실 나열이나 건조한 사건 목록이 아니라, 이야기가 진행되면서 세계관의 국면과 질서"
+        "(세력 구도, 장소와 환경, 인물 간 관계와 갈등 구도, 공개된 진실 등)가 어떤 사건과 선택을 거쳐 "
+        "어떻게 변화해 왔는지를 인과적 흐름 중심으로 압축하여 서술하라.\n"
+        "- 향후 이야기의 복선이나 떡밥이 될 만한 단서, 비밀, 미해결 갈등, 약속, 주요 물건, "
+        "중대한 전환점과 여파는 생략하지 말고 반드시 남겨라.\n"
+        "- 주어진 이야기 기록과 세계관 설정에 근거한 내용만 정리하고, "
+        "등장하지 않은 사건이나 확인되지 않은 사실을 임의로 지어내지 말라.\n"
+        "- Turn {target_turn_index}까지의 이야기를 공백 포함 1자 이상 "
+        "{max_story_summary_length}자 이내의 한국어 요약문으로 작성하라."
+    ),
     # Character memory summary prompt (context compaction)
     memory_summary_intro_template=(
         "아래 등장인물의 Turn {target_turn_index}까지의 과거 사건과 주관적 기억을 "

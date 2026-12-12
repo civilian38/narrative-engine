@@ -62,6 +62,15 @@ class PromptPack:
     character_update_rules_and_output_instructions_template: str
     character_update_target_header: str
 
+    # Story summary prompt (context compaction)
+    story_summary_intro_template: str
+    story_summary_world_header: str
+    story_summary_existing_summary_header_template: str
+    story_summary_existing_summary_guidance_template: str
+    story_summary_turns_header: str
+    story_summary_no_turn_content: str
+    story_summary_output_instructions_template: str
+
     # Character memory summary prompt (context compaction)
     memory_summary_intro_template: str
     memory_summary_character_header: str

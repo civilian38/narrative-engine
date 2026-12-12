@@ -36,6 +36,14 @@ MODEL_REPO_ID = "unsloth/gemma-4-E4B-it-GGUF"
 MODEL_FILENAME = "gemma-4-E4B-it-Q8_0.gguf"
 MODEL_REVISION = "main"
 
+# main.py 데모 세션(5턴)에서도 요약 파이프라인이 실제로 트리거되도록 낮춘 비율
+DEMO_SUMMARY_TRIGGER_RATIO = 0.05
+DEMO_SUMMARY_TARGET_RATIO = 0.01
+
+SUMMARY_SCHEMA_TITLES = frozenset(
+    {"StorySummaryResponse", "CharacterMemorySummaryResponse"}
+)
+
 def print_json_block(title: str, value: object) -> None:
     """Print a titled JSON value in a readable, Unicode-preserving format."""
     print(f"\n--- {title} ---")
@@ -593,6 +601,263 @@ def attach_raw_output_printer(engine: NarrativeEngine) -> None:
     llm.create_chat_completion = wrapped_create_chat_completion
 
 
+def enable_demo_summary_trigger(
+    engine: NarrativeEngine,
+    *,
+    trigger_ratio: float = DEMO_SUMMARY_TRIGGER_RATIO,
+    target_ratio: float = DEMO_SUMMARY_TARGET_RATIO,
+) -> None:
+    """Lower summary trigger/target ratios so the short demo session triggers compaction."""
+    llm_service = engine.local_model_service.llm_service
+    original_find_story_cutoff = llm_service.find_target_story_summary_cutoff_index
+    original_find_memory_cutoff = llm_service.find_target_character_memory_cutoff_index
+
+    def wrapped_find_story_cutoff(
+        session_narrative_id,
+        n_ctx,
+        token_counter,
+        target_ratio_arg=target_ratio,
+        trigger_ratio_arg=trigger_ratio,
+        **kwargs,
+    ):
+        return original_find_story_cutoff(
+            session_narrative_id,
+            n_ctx,
+            token_counter,
+            target_ratio=target_ratio_arg,
+            trigger_ratio=trigger_ratio_arg,
+            **kwargs,
+        )
+
+    def wrapped_find_memory_cutoff(
+        session_character_id,
+        n_ctx,
+        token_counter,
+        target_ratio_arg=target_ratio,
+        trigger_ratio_arg=trigger_ratio,
+        **kwargs,
+    ):
+        return original_find_memory_cutoff(
+            session_character_id,
+            n_ctx,
+            token_counter,
+            target_ratio=target_ratio_arg,
+            trigger_ratio=trigger_ratio_arg,
+            **kwargs,
+        )
+
+    llm_service.find_target_story_summary_cutoff_index = wrapped_find_story_cutoff
+    llm_service.find_target_character_memory_cutoff_index = wrapped_find_memory_cutoff
+
+
+def attach_summary_observer(engine: NarrativeEngine) -> None:
+    """Log summary prompts, raw LLM outputs, and DB persistence results as summaries run."""
+    llm = engine.local_model_service.llm
+    llm_service = engine.local_model_service.llm_service
+    token_counter = make_token_counter(engine)
+
+    original_create_chat_completion = llm.create_chat_completion
+    original_push_story_summary = llm_service.push_story_summary_result
+    original_push_memory_summary = llm_service.push_character_memory_summary_result
+    summary_call_count = 0
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal summary_call_count
+        schema_title = _extract_schema_title(kwargs)
+        if schema_title not in SUMMARY_SCHEMA_TITLES:
+            return original_create_chat_completion(*args, **kwargs)
+
+        summary_call_count += 1
+        current_call = summary_call_count
+        summary_label = (
+            "스토리 요약"
+            if schema_title == "StorySummaryResponse"
+            else "캐릭터 기억 요약"
+        )
+
+        messages = kwargs.get("messages")
+        if messages is None and args:
+            messages = args[0]
+
+        prompt_tokens = sum(
+            token_counter(message.get("content", ""))
+            for message in (messages or [])
+        )
+        print(
+            f"\n========== [요약 프롬프트 #{current_call} | {summary_label} "
+            f"({schema_title}) | {prompt_tokens} tokens] =========="
+        )
+        for message in messages or []:
+            role = message.get("role", "unknown")
+            content = message.get("content", "")
+            print(f"[role={role}]\n{content}")
+        print("=" * 72)
+
+        started_at = time.perf_counter()
+        response = original_create_chat_completion(*args, **kwargs)
+        elapsed = time.perf_counter() - started_at
+
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            message = choices[0].get("message", {}) if choices else {}
+            raw_text = message.get("content") or ""
+            formatted_text, is_valid_json = format_raw_model_output(raw_text)
+            output_tokens = token_counter(raw_text) if raw_text else 0
+            char_len_note = ""
+            if is_valid_json:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("new_summary"), str):
+                    char_len_note = f" | new_summary={len(parsed['new_summary'])} chars"
+            format_note = "" if is_valid_json else " | raw (invalid JSON)"
+            print(
+                f"\n========== [요약 LLM 생성 값 #{current_call} | {summary_label} "
+                f"({schema_title}) | {output_tokens} tokens{char_len_note} | "
+                f"{elapsed:.3f}초{format_note}] =========="
+            )
+            print(formatted_text)
+            print("=" * 72)
+
+        return response
+
+    def wrapped_push_story_summary(
+        session_narrative_id: int,
+        story_cutoff_index: int,
+        summary_result,
+    ):
+        persisted = original_push_story_summary(
+            session_narrative_id,
+            story_cutoff_index,
+            summary_result,
+        )
+        print_json_block(
+            f"스토리 요약 검증 통과 및 DB 저장 완료 "
+            f"(SessionNarrative id={session_narrative_id})",
+            {
+                "session_narrative_id": persisted.id,
+                "story_cutoff_index": persisted.story_cutoff_index,
+                "summary_length": len(persisted.pre_cutoff_story_summary or ""),
+                "pre_cutoff_story_summary": persisted.pre_cutoff_story_summary,
+            },
+        )
+        return persisted
+
+    def wrapped_push_memory_summary(
+        character_id: int,
+        memory_cutoff_index: int,
+        summary_result,
+    ):
+        persisted = original_push_memory_summary(
+            character_id,
+            memory_cutoff_index,
+            summary_result,
+        )
+        print_json_block(
+            f"캐릭터 기억 요약 검증 통과 및 DB 저장 완료 "
+            f"(SessionCharacter id={character_id}, name={persisted.name})",
+            {
+                "character_id": persisted.id,
+                "character_name": persisted.name,
+                "memory_cutoff_index": persisted.memory_cutoff_index,
+                "summary_length": len(persisted.pre_cutoff_memory_summary or ""),
+                "pre_cutoff_memory_summary": persisted.pre_cutoff_memory_summary,
+            },
+        )
+        return persisted
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+    llm_service.push_story_summary_result = wrapped_push_story_summary
+    llm_service.push_character_memory_summary_result = wrapped_push_memory_summary
+
+
+def snapshot_compaction_state(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+) -> dict[str, object]:
+    """Capture current story/character cutoff indices and pre-cutoff summaries from DB."""
+    narrative = engine.get_session_narrative(session_narrative_id)
+    characters = {}
+    for char_item in engine.list_session_characters(
+        session_narrative_id=session_narrative_id
+    ):
+        character = engine.get_session_character(char_item.id)
+        characters[character.id] = {
+            "name": character.name,
+            "memory_cutoff_index": character.memory_cutoff_index,
+            "pre_cutoff_memory_summary": character.pre_cutoff_memory_summary,
+        }
+    return {
+        "story_cutoff_index": narrative.story_cutoff_index,
+        "pre_cutoff_story_summary": narrative.pre_cutoff_story_summary,
+        "characters": characters,
+    }
+
+
+def print_summary_database_results(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    before_state: dict[str, object],
+) -> None:
+    """Re-query DB after summary tasks finish and print before/after summary records."""
+    after_state = snapshot_compaction_state(engine, session_narrative_id)
+    before_characters = before_state["characters"]
+    after_characters = after_state["characters"]
+
+    story_changed = (
+        before_state["story_cutoff_index"] != after_state["story_cutoff_index"]
+        or before_state["pre_cutoff_story_summary"] != after_state["pre_cutoff_story_summary"]
+    )
+
+    character_diffs = []
+    for char_id, after_char in sorted(after_characters.items()):
+        before_char = before_characters.get(char_id, {})
+        changed = (
+            before_char.get("memory_cutoff_index") != after_char["memory_cutoff_index"]
+            or before_char.get("pre_cutoff_memory_summary")
+            != after_char["pre_cutoff_memory_summary"]
+        )
+        character_diffs.append(
+            {
+                "character_id": char_id,
+                "name": after_char["name"],
+                "updated": changed,
+                "before_memory_cutoff_index": before_char.get("memory_cutoff_index"),
+                "after_memory_cutoff_index": after_char["memory_cutoff_index"],
+                "before_summary": before_char.get("pre_cutoff_memory_summary"),
+                "after_summary": after_char["pre_cutoff_memory_summary"],
+                "after_summary_length": len(after_char["pre_cutoff_memory_summary"] or ""),
+            }
+        )
+
+    print("\n========== DB 재조회: 요약 전/후 비교 및 저장 결과 ==========")
+    print_json_block(
+        "스토리 요약 DB 반영 비교",
+        {
+            "session_narrative_id": session_narrative_id,
+            "updated": story_changed,
+            "before_story_cutoff_index": before_state["story_cutoff_index"],
+            "after_story_cutoff_index": after_state["story_cutoff_index"],
+            "before_summary": before_state["pre_cutoff_story_summary"],
+            "after_summary": after_state["pre_cutoff_story_summary"],
+            "after_summary_length": len(after_state["pre_cutoff_story_summary"] or ""),
+        },
+    )
+    print_database_record(
+        engine,
+        SessionNarrative,
+        session_narrative_id,
+        "요약 반영 후 SessionNarrative 레코드",
+    )
+
+    print_json_block("캐릭터 기억 요약 DB 반영 비교", character_diffs)
+    for diff in character_diffs:
+        print_database_record(
+            engine,
+            SessionCharacter,
+            diff["character_id"],
+            f"요약 반영 후 SessionCharacter 레코드 ({diff['name']})",
+        )
+
+
 async def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
@@ -608,10 +873,27 @@ async def main(
     ) as engine:
         await engine.initialize()
 
-        # uncomment to see prompt
+        # uncomment to see all prompts (story / character update / summary)
         # attach_prompt_printer(engine)
-        # uncomment to see formatted raw model output
+        # uncomment to see all formatted raw model outputs
         # attach_raw_output_printer(engine)
+
+        # 요약 실행 과정을 확인할 수 있도록 데모 트리거 비율과 요약 옵저버를 연결합니다.
+        enable_demo_summary_trigger(engine)
+        attach_summary_observer(engine)
+        print_json_block(
+            "요약 데모 설정 안내",
+            {
+                "default_trigger_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
+                "default_target_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
+                "demo_trigger_ratio": DEMO_SUMMARY_TRIGGER_RATIO,
+                "demo_target_ratio": DEMO_SUMMARY_TARGET_RATIO,
+                "note": (
+                    "짧은 5턴 데모 세션에서도 스토리/캐릭터 기억 요약이 실제로 실행되도록 "
+                    "트리거·타깃 비율을 낮춰 적용했습니다."
+                ),
+            },
+        )
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -865,6 +1147,7 @@ async def main(
                 session_narrative_id=story.id
             )
         }
+        before_compaction_state = snapshot_compaction_state(engine, story.id)
 
         turn_id, total_seconds = await stream_story_turn(
             engine,
@@ -875,11 +1158,21 @@ async def main(
             print("\nDB 저장 결과: 생성된 이야기가 없어 확인할 SessionTurn이 없습니다.")
             return
 
+        print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
+        summary_wait_started = time.perf_counter()
+        await engine.local_model_service.task_queue.join()
+        summary_seconds = time.perf_counter() - summary_wait_started
+        print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
+
+        print_summary_database_results(engine, story.id, before_compaction_state)
         print_database_results(engine, story.id, turn_id, previous_opinions)
         print_prompt_token_diagnostics(engine, story.id)
         # uncomment to inspect the live DB/tokenizer character memory summary prompt
-        # print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
-        print(f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지): {total_seconds:.3f}초")
+        print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
+        print(
+            f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지: {total_seconds:.3f}초 | "
+            f"백그라운드 요약 대기: {summary_seconds:.3f}초)"
+        )
 
 
 if __name__ == "__main__":

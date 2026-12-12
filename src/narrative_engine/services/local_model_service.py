@@ -17,7 +17,7 @@ from narrative_engine.domain.schemas.llm_io import (
     CharacterUpdateResponse,
     StreamQueueItemType,
     StreamQueueItem,
-    LMSStatus
+    LMSStatus, CharacterMemorySummaryResponse, StorySummaryResponse
 )
 from narrative_engine.domain.database import Database
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
@@ -27,7 +27,8 @@ from narrative_engine.services.llm_service import LLMService
 logger = logging.getLogger(__name__)
 WORK_PRIORITY = 1
 WAIT_PRIORITY = 2
-USER_INPUT_PRIORITY = 3
+SCHEDULE_PRIORITY = 3
+USER_INPUT_PRIORITY = 4
 
 class StreamJsonParser:
     """Incrementally parse streamed story JSON, yielding validated content items.
@@ -190,6 +191,18 @@ class GeneralTask(LLMTask):
 
 
 @dataclass(kw_only=True)
+class SummaryStoryTask(LLMTask):
+    new_cutoff_index: int
+    session_narrative_id: int
+
+
+@dataclass(kw_only=True)
+class SummaryCharacterMemoryTask(LLMTask):
+    new_cutoff_index: int
+    character_id: int
+
+
+@dataclass(kw_only=True)
 class StoryCreationTask(LLMTask):
     session_narrative_id: int
     prompt: str | None
@@ -259,6 +272,95 @@ class LocalModelService:
         self.repeat_penalty = repeat_penalty
         self.llm_service = LLMService(database, prompt_pack=self.prompt_pack)
         self.task_queue: asyncio.PriorityQueue[LLMTask] = asyncio.PriorityQueue()
+
+    def _make_token_counter(self):
+        def count_tokens(text: str) -> int:
+            return len(self.llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
+
+        return count_tokens
+
+    async def _schedule_story_summary_if_needed(
+        self,
+        session_narrative_id: int,
+        sample_user_input: str,
+    ) -> None:
+        token_counter = self._make_token_counter()
+        current_story_cutoff = await asyncio.to_thread(
+            lambda: self.llm_service.get_session_narrative_cutoff_index(session_narrative_id)
+        )
+        story_cutoff_index = await asyncio.to_thread(
+            lambda: self.llm_service.find_target_story_summary_cutoff_index(
+                session_narrative_id,
+                self.n_ctx,
+                token_counter,
+                sample_user_input=sample_user_input,  # sample as previous input
+            )
+        )
+
+        if story_cutoff_index > current_story_cutoff:
+            prompt = await asyncio.to_thread(
+                lambda: self.llm_service.create_story_summary_prompt(
+                    session_narrative_id,
+                    story_cutoff_index - 1,
+                    token_counter,
+                    self.n_ctx,
+                )
+            )
+
+            await self.task_queue.put(
+                SummaryStoryTask(
+                    priority=SCHEDULE_PRIORITY,
+                    user_input=prompt,
+                    response_model=StorySummaryResponse,
+                    error_history="",
+                    validation_context=self.llm_service.build_validation_context(),
+                    new_cutoff_index=story_cutoff_index,
+                    session_narrative_id=session_narrative_id,
+                )
+            )
+
+    async def _schedule_character_memory_summaries_if_needed(
+        self,
+        session_narrative_id: int,
+        character_ids: list[int],
+    ) -> None:
+        token_counter = self._make_token_counter()
+        character_cutoff_index_dict = await asyncio.to_thread(
+            lambda: self.llm_service.get_character_id_to_cutoff_index_dictionary(session_narrative_id)
+        )
+
+        for character_id in character_ids:
+            memory_cutoff_index = await asyncio.to_thread(
+                lambda cid=character_id: self.llm_service.find_target_character_memory_cutoff_index(
+                    cid,
+                    self.n_ctx,
+                    token_counter,
+                )
+            )
+
+            if memory_cutoff_index > character_cutoff_index_dict[character_id]:
+                prompt = await asyncio.to_thread(
+                    lambda cid=character_id, cutoff=memory_cutoff_index: (
+                        self.llm_service.create_character_memory_summary_prompt(
+                            cid,
+                            cutoff - 1,
+                            token_counter,
+                            self.n_ctx,
+                        )
+                    )
+                )
+
+                await self.task_queue.put(
+                    SummaryCharacterMemoryTask(
+                        priority=SCHEDULE_PRIORITY,
+                        user_input=prompt,
+                        response_model=CharacterMemorySummaryResponse,
+                        error_history="",
+                        validation_context=self.llm_service.build_validation_context(),
+                        new_cutoff_index=memory_cutoff_index,
+                        character_id=character_id,
+                    )
+                )
 
     async def schedule_story_creation(
         self,
@@ -415,6 +517,11 @@ class LocalModelService:
                         )
                     )
 
+                    await self._schedule_story_summary_if_needed(
+                        session_narrative_id,
+                        task.user_input,
+                    )
+
                     await task.stream_queue.put(
                         StreamQueueItem(
                             type=StreamQueueItemType.done,
@@ -524,6 +631,15 @@ class LocalModelService:
                         )
                     )
 
+                    await self._schedule_story_summary_if_needed(
+                        session_narrative_id,
+                        task.user_input,
+                    )
+                    await self._schedule_character_memory_summaries_if_needed(
+                        session_narrative_id,
+                        [character_id for character_id, _ in character_data_list],
+                    )
+
                     await task.stream_queue.put(
                         StreamQueueItem(
                             type=StreamQueueItemType.done,
@@ -558,6 +674,40 @@ class LocalModelService:
 
             if not task.future.done():
                 task.future.set_result(requested_data)
+
+        elif isinstance(task, SummaryStoryTask):
+            summary_result = await asyncio.to_thread(
+                lambda: self.generate_structured_output(
+                    task.user_input,
+                    task.response_model,
+                    validation_context=task.validation_context,
+                )
+            )
+
+            await asyncio.to_thread(
+                lambda: self.llm_service.push_story_summary_result(
+                    task.session_narrative_id,
+                    task.new_cutoff_index,
+                    summary_result,
+                )
+            )
+
+        elif isinstance(task, SummaryCharacterMemoryTask):
+            summary_result = await asyncio.to_thread(
+                lambda: self.generate_structured_output(
+                    task.user_input,
+                    task.response_model,
+                    validation_context=task.validation_context,
+                )
+            )
+
+            await asyncio.to_thread(
+                lambda: self.llm_service.push_character_memory_summary_result(
+                    task.character_id,
+                    task.new_cutoff_index,
+                    summary_result,
+                )
+            )
 
         else:
             raise InvalidOperationError(f"Unsupported task type: {type(task)}")
