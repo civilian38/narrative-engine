@@ -160,3 +160,4 @@ $RECYCLE.BIN/
 .env
 *.gguf
 src/.narrative_engine_model.json
+benchmarks/results/
