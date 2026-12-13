@@ -1,6 +1,7 @@
 import json
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import count
 import logging
 from llama_cpp import Llama
 from typing import Any, Iterator, AsyncIterator
@@ -161,6 +162,9 @@ class StreamJsonParser:
         )
 
 
+_TASK_SEQUENCE = count()
+
+
 @dataclass
 class LLMTask:
     priority: int
@@ -170,9 +174,15 @@ class LLMTask:
     validation_context: Any | None = None
     retry_count: int = 0
     max_retries: int = 3
+    sequence: int = field(
+        default_factory=_TASK_SEQUENCE.__next__,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __lt__(self, other: "LLMTask") -> bool:
-        return self.priority < other.priority
+        return (self.priority, self.sequence) < (other.priority, other.sequence)
 
     async def fail(self, exc: Exception) -> None:
         pass
