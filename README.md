@@ -243,7 +243,7 @@ engine = NarrativeEngine(
 )
 ```
 
-- **Parallel Character Updates & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update requests per turn and configures `llama-server` with `-np max_concurrency` and `-c (n_ctx * max_concurrency)` (default `131,072` total context tokens across 4 slots). Lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs to reduce KV-cache VRAM usage.
+- **Parallel Batch Inference & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update and post-turn summary requests per batch and configures `llama-server` with `-np max_concurrency` and `-c (n_ctx * max_concurrency)` (default `131,072` total context tokens across 4 slots). Lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs to reduce KV-cache VRAM usage.
 
 - **Selecting a GGUF file**: If the repository contains exactly one `.gguf` file, `model_filename` can be omitted. If it contains multiple GGUF files, specify `model_filename` explicitly to avoid ambiguity.
 - **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before creating `NarrativeEngine`.

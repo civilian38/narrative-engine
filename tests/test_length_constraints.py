@@ -44,6 +44,7 @@ from narrative_engine.services.local_model_service import (
     StoryCreationTask,
     SummaryCharacterMemoryTask,
     SummaryStoryTask,
+    SummaryTask,
     USER_INPUT_PRIORITY,
 )
 from tests._fake_llm import (
@@ -486,7 +487,8 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
     class FakeModel:
         def __init__(self):
             self.calls = 0
-            self.summary_prompts: list[str] = []
+            self.story_summary_prompts: list[str] = []
+            self.memory_summary_prompts: list[str] = []
 
         def count_tokens(self, text: str) -> int:
             return len(text.encode("utf-8"))
@@ -510,9 +512,9 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
                 )
 
             prompt_text = kwargs["messages"][0]["content"]
-            self.summary_prompts.append(prompt_text)
             if prompt_text.startswith("Summarize story."):
-                if self.calls == 3:
+                self.story_summary_prompts.append(prompt_text)
+                if len(self.story_summary_prompts) == 1:
                     # Exceeds KO limit (700) while within global bound (1200).
                     text = "이" * (KO_PROMPT_PACK.max_story_summary_length + 1)
                 else:
@@ -520,7 +522,8 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
                 return make_completion(f'{{"new_summary":"{text}"}}')
 
             if prompt_text.startswith("Summarize memory."):
-                if self.calls == 5:
+                self.memory_summary_prompts.append(prompt_text)
+                if len(self.memory_summary_prompts) == 1:
                     # Exceeds KO limit (500) while within global bound (900).
                     text = "기" * (KO_PROMPT_PACK.max_memory_summary_length + 1)
                 else:
@@ -592,40 +595,48 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
             await service.stop()
 
     queued_tasks = asyncio.run(run())
-    story_summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryStoryTask)]
-    memory_summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryCharacterMemoryTask)]
+    summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryTask)]
 
-    assert len(story_summary_tasks) == 1
-    assert len(memory_summary_tasks) == 1
+    assert len(summary_tasks) == 1
+    batch_task = summary_tasks[0]
+    assert isinstance(batch_task.story_task, SummaryStoryTask)
+    assert len(batch_task.memory_tasks) == 1
+    assert isinstance(batch_task.memory_tasks[0], SummaryCharacterMemoryTask)
     # target_turn_index is inclusive (cutoff_index - 1), while new_cutoff_index is exclusive.
     assert captured_story_target_turn_indices == [2]
     assert captured_memory_target_turn_indices == [1]
-    assert story_summary_tasks[0].new_cutoff_index == 3
-    assert memory_summary_tasks[0].new_cutoff_index == 2
+    assert batch_task.story_task.new_cutoff_index == 3
+    assert batch_task.memory_tasks[0].new_cutoff_index == 2
 
     expected_context = service.llm_service.build_validation_context()
-    assert story_summary_tasks[0].validation_context == expected_context
-    assert memory_summary_tasks[0].validation_context == expected_context
-    assert story_summary_tasks[0].validation_context["max_story_summary_length"] == (
+    assert batch_task.story_task.validation_context == expected_context
+    assert batch_task.memory_tasks[0].validation_context == expected_context
+    assert batch_task.story_task.validation_context["max_story_summary_length"] == (
         KO_PROMPT_PACK.max_story_summary_length
     )
-    assert memory_summary_tasks[0].validation_context["max_memory_summary_length"] == (
+    assert batch_task.memory_tasks[0].validation_context["max_memory_summary_length"] == (
         KO_PROMPT_PACK.max_memory_summary_length
     )
 
-    # Processing the queued summary tasks enforces the KO limits via retry and persists results.
+    # Processing the queued SummaryTask enforces the KO limits via retry and persists both results.
     async def run_summaries():
         try:
-            await service.process_task(story_summary_tasks[0])
-            await service.process_task(memory_summary_tasks[0])
+            await service.process_task(batch_task)
         finally:
             await service.stop()
 
     asyncio.run(run_summaries())
 
-    assert len(fake_model.summary_prompts) == 4
-    assert f"at most {KO_PROMPT_PACK.max_story_summary_length} characters" in fake_model.summary_prompts[1]
-    assert f"at most {KO_PROMPT_PACK.max_memory_summary_length} characters" in fake_model.summary_prompts[3]
+    assert len(fake_model.story_summary_prompts) == 2
+    assert len(fake_model.memory_summary_prompts) == 2
+    assert (
+        f"at most {KO_PROMPT_PACK.max_story_summary_length} characters"
+        in fake_model.story_summary_prompts[1]
+    )
+    assert (
+        f"at most {KO_PROMPT_PACK.max_memory_summary_length} characters"
+        in fake_model.memory_summary_prompts[1]
+    )
 
     updated_story = engine.get_session_narrative(story.id)
     assert updated_story.story_cutoff_index == 3
@@ -734,11 +745,13 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
             await service.stop()
 
     queued_tasks = asyncio.run(run())
-    story_summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryStoryTask)]
-    assert len(story_summary_tasks) == 1
+    summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryTask)]
+    assert len(summary_tasks) == 1
+    assert isinstance(summary_tasks[0].story_task, SummaryStoryTask)
+    assert summary_tasks[0].memory_tasks == []
     assert captured_target_turn_indices == [4]
-    assert story_summary_tasks[0].new_cutoff_index == 5
-    assert story_summary_tasks[0].validation_context == service.llm_service.build_validation_context()
+    assert summary_tasks[0].story_task.new_cutoff_index == 5
+    assert summary_tasks[0].story_task.validation_context == service.llm_service.build_validation_context()
 
 
 def test_sqlite_check_constraints_enforce_text_lengths(engine):

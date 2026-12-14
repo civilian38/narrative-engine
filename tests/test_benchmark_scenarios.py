@@ -238,6 +238,8 @@ def test_benchmark_runner_records_prompts_timings_responses_and_db_reflection(
             assert req["timings"]["avg_char_update_ttft_seconds"] is not None
             assert req["timings"]["total_ttft_seconds"] is not None
             assert req["timings"]["character_update_wall_seconds"] > 0
+            assert "summary_wall_seconds" in req["timings"]
+            assert req["timings"]["summary_wall_seconds"] <= req["timings"]["summary_llm_seconds"] + 1e-6
             assert req["timings"]["total_llm_wall_seconds"] > 0
             assert req["timings"]["total_llm_wall_seconds"] <= req["timings"]["total_llm_seconds"] + 1e-6
             # 1 StoryCreationResponse + 2 CharacterUpdateResponse calls

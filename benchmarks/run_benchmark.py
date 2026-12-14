@@ -1224,6 +1224,7 @@ async def run_single_request(
     char_llm_seconds = sum(float(c["elapsed_seconds"]) for c in char_calls)
     char_wall_seconds = _compute_union_wall_seconds(char_calls)
     summary_llm_seconds = sum(float(c["elapsed_seconds"]) for c in summary_calls)
+    summary_wall_seconds = _compute_union_wall_seconds(summary_calls)
     total_llm_seconds = sum(float(c["elapsed_seconds"]) for c in llm_calls)
     total_llm_wall_seconds = _compute_union_wall_seconds(llm_calls)
     non_llm_overhead = max(0.0, total_request_seconds - total_llm_wall_seconds)
@@ -1288,6 +1289,7 @@ async def run_single_request(
             "character_update_llm_seconds": round(char_llm_seconds, 6),
             "character_update_wall_seconds": round(char_wall_seconds, 6),
             "summary_llm_seconds": round(summary_llm_seconds, 6),
+            "summary_wall_seconds": round(summary_wall_seconds, 6),
             "total_llm_seconds": round(total_llm_seconds, 6),
             "total_llm_wall_seconds": round(total_llm_wall_seconds, 6),
             "non_llm_overhead_seconds": round(non_llm_overhead, 6),
@@ -1796,6 +1798,7 @@ async def run_scenario_pack(
                         "character_update_llm_seconds": 0.0,
                         "character_update_wall_seconds": 0.0,
                         "summary_llm_seconds": 0.0,
+                        "summary_wall_seconds": 0.0,
                         "total_llm_seconds": 0.0,
                         "total_llm_wall_seconds": 0.0,
                         "non_llm_overhead_seconds": round(elapsed, 6),

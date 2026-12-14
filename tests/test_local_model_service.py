@@ -19,6 +19,8 @@ from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
     SUMMARY_PRIORITY,
     SummaryCharacterMemoryTask,
+    SummaryStoryTask,
+    SummaryTask,
 )
 from tests._fake_llm import (
     attach_fake_llm,
@@ -556,17 +558,17 @@ def test_character_memory_summary_runs_only_after_all_character_updates_finish(
             count_tokens=fake_model.count_tokens,
         )
 
-        original_schedule_memory_summaries = service._schedule_character_memory_summaries_if_needed
+        original_build_memory_summaries = service._build_character_memory_summary_tasks_if_needed
 
-        async def spy_schedule_memory_summaries(session_narrative_id: int, character_ids: list[int]):
+        async def spy_build_memory_summaries(session_narrative_id: int, character_ids: list[int]):
             completed_updates = sum(1 for kind, _ in execution_log if kind == "character_update")
             schedule_summary_invocations.append((list(character_ids), completed_updates))
-            return await original_schedule_memory_summaries(session_narrative_id, character_ids)
+            return await original_build_memory_summaries(session_narrative_id, character_ids)
 
         monkeypatch.setattr(
             service,
-            "_schedule_character_memory_summaries_if_needed",
-            spy_schedule_memory_summaries,
+            "_build_character_memory_summary_tasks_if_needed",
+            spy_build_memory_summaries,
         )
 
         await service.start()
@@ -724,14 +726,16 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
 
             # Enqueue a memory summary task while character updates are still mid-flight.
             await service.task_queue.put(
-                SummaryCharacterMemoryTask(
+                SummaryTask(
                     priority=SUMMARY_PRIORITY,
-                    user_input="Summarize Charlie's memory.",
-                    response_model=CharacterMemorySummaryResponse,
-                    error_history="",
-                    validation_context=service.llm_service.build_validation_context(),
-                    new_cutoff_index=1,
-                    character_id=charlie.id,
+                    memory_tasks=[
+                        SummaryCharacterMemoryTask(
+                            prompt="Summarize Charlie's memory.",
+                            validation_context=service.llm_service.build_validation_context(),
+                            new_cutoff_index=1,
+                            character_id=charlie.id,
+                        )
+                    ],
                 )
             )
             await asyncio.sleep(0)
@@ -1700,3 +1704,202 @@ def test_db_validation_error_after_story_creation_does_not_retry_story_generatio
     assert story_calls == 1
     assert StreamQueueItemType.error_retry not in [e.type for e in events]
     assert events[-1].type is StreamQueueItemType.error_fail
+
+
+def test_summary_batch_runs_concurrently_and_respects_max_concurrency_limit(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Citadel", "Ancient keep", "Calm evening.")
+    story = engine.create_session_narrative(template.id)
+    characters = [
+        engine.create_session_character(story.id, f"Char{i}", f"Role {i}", "Calm")
+        for i in range(4)
+    ]
+
+    in_flight = 0
+    peak_in_flight = 0
+    seen_targets: list[tuple[str, int]] = []
+    patch_llama_server(monkeypatch)
+
+    async def run():
+        nonlocal in_flight, peak_in_flight
+        reached_limit = asyncio.Event()
+
+        async def fake_create(**kwargs):
+            nonlocal in_flight, peak_in_flight
+            schema_title = extract_schema_title(kwargs)
+            prompt = kwargs["messages"][0]["content"]
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                if in_flight == 2:
+                    reached_limit.set()
+                await asyncio.wait_for(reached_limit.wait(), timeout=2)
+                await asyncio.sleep(0.01)
+            finally:
+                in_flight -= 1
+
+            if schema_title == "StorySummaryResponse":
+                seen_targets.append(("story", story.id))
+                return make_completion(json.dumps({"new_summary": "Compacted story summary."}))
+
+            if schema_title == "CharacterMemorySummaryResponse":
+                match = re.search(r"character_id=(\d+)", prompt)
+                assert match is not None
+                char_id = int(match.group(1))
+                seen_targets.append(("memory", char_id))
+                return make_completion(
+                    json.dumps({"new_summary": f"Compacted memory for {char_id}."})
+                )
+
+            raise AssertionError(f"Unexpected schema title: {schema_title}")
+
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+            max_concurrency=2,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_create,
+            count_tokens=lambda text: len(text.encode("utf-8")),
+        )
+
+        validation_context = service.llm_service.build_validation_context()
+        await service.start()
+        try:
+            await service.task_queue.put(
+                SummaryTask(
+                    priority=SUMMARY_PRIORITY,
+                    story_task=SummaryStoryTask(
+                        prompt=f"Summarize story_id={story.id}",
+                        validation_context=validation_context,
+                        new_cutoff_index=3,
+                        session_narrative_id=story.id,
+                    ),
+                    memory_tasks=[
+                        SummaryCharacterMemoryTask(
+                            prompt=f"Summarize character_id={c.id}",
+                            validation_context=validation_context,
+                            new_cutoff_index=2,
+                            character_id=c.id,
+                        )
+                        for c in characters
+                    ],
+                )
+            )
+            await service.join_task_queue()
+        finally:
+            await service.stop()
+
+    asyncio.run(run())
+
+    assert peak_in_flight == 2
+    assert set(seen_targets) == {("story", story.id)} | {("memory", c.id) for c in characters}
+    refreshed_story = engine.get_session_narrative(story.id)
+    assert refreshed_story.story_cutoff_index == 3
+    assert refreshed_story.pre_cutoff_story_summary == "Compacted story summary."
+    for char in characters:
+        refreshed_char = engine.get_session_character(char.id)
+        assert refreshed_char.memory_cutoff_index == 2
+        assert refreshed_char.pre_cutoff_memory_summary == f"Compacted memory for {char.id}."
+
+
+def test_summary_batch_partial_failure_persists_successful_summaries_and_respects_max_retries(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+
+    call_counts: dict[str, int] = {"story": 0, "alice": 0, "bob": 0}
+    patch_llama_server(monkeypatch)
+
+    async def run():
+        async def fake_create(**kwargs):
+            schema_title = extract_schema_title(kwargs)
+            prompt = kwargs["messages"][0]["content"]
+            if schema_title == "StorySummaryResponse":
+                call_counts["story"] += 1
+                await asyncio.sleep(0.02)
+                return make_completion(json.dumps({"new_summary": "Story summary ok."}))
+
+            if f"character_id={alice.id}" in prompt:
+                call_counts["alice"] += 1
+                # Always return invalid JSON payload to exhaust max_retries=1 (2 total attempts).
+                return make_completion("{}")
+
+            if f"character_id={bob.id}" in prompt:
+                call_counts["bob"] += 1
+                await asyncio.sleep(0.02)
+                return make_completion(json.dumps({"new_summary": "Bob summary ok."}))
+
+            raise AssertionError(f"Unexpected prompt: {prompt}")
+
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+            max_concurrency=3,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_create,
+            count_tokens=lambda text: len(text.encode("utf-8")),
+        )
+
+        validation_context = service.llm_service.build_validation_context()
+        await service.start()
+        try:
+            await service.task_queue.put(
+                SummaryTask(
+                    priority=SUMMARY_PRIORITY,
+                    story_task=SummaryStoryTask(
+                        prompt="Summarize story.",
+                        validation_context=validation_context,
+                        new_cutoff_index=4,
+                        session_narrative_id=story.id,
+                    ),
+                    memory_tasks=[
+                        SummaryCharacterMemoryTask(
+                            prompt=f"Summarize character_id={alice.id}",
+                            validation_context=validation_context,
+                            new_cutoff_index=2,
+                            character_id=alice.id,
+                            max_retries=1,
+                        ),
+                        SummaryCharacterMemoryTask(
+                            prompt=f"Summarize character_id={bob.id}",
+                            validation_context=validation_context,
+                            new_cutoff_index=2,
+                            character_id=bob.id,
+                        ),
+                    ],
+                )
+            )
+            await service.join_task_queue()
+        finally:
+            await service.stop()
+
+    asyncio.run(run())
+
+    # Alice exhausted max_retries=1 (1 initial + 1 retry = 2 calls) without cancelling siblings.
+    assert call_counts == {"story": 1, "alice": 2, "bob": 1}
+
+    refreshed_story = engine.get_session_narrative(story.id)
+    assert refreshed_story.story_cutoff_index == 4
+    assert refreshed_story.pre_cutoff_story_summary == "Story summary ok."
+
+    refreshed_alice = engine.get_session_character(alice.id)
+    assert refreshed_alice.memory_cutoff_index == 0
+    assert refreshed_alice.pre_cutoff_memory_summary is None
+
+    refreshed_bob = engine.get_session_character(bob.id)
+    assert refreshed_bob.memory_cutoff_index == 2
+    assert refreshed_bob.pre_cutoff_memory_summary == "Bob summary ok."

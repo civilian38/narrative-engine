@@ -84,9 +84,10 @@ class NarrativeEngine:
         Does not run migrations or start ``llama-server`` / the background worker; call :meth:`initialize`.
         ``prompt_pack`` overrides ``language`` (default ``"en"``). ``model_filename`` may
         be omitted only if ``repo_id`` contains a single ``.gguf`` file.
-        ``max_concurrency`` (default ``4``) sets both the character-update batch concurrency
-        limit and the number of parallel ``llama-server`` slots (allocating
-        ``n_ctx * max_concurrency`` total KV-cache context tokens).
+        ``max_concurrency`` (default ``4``) sets both the batch concurrency limit
+        for character updates and compaction summaries and the number of parallel
+        ``llama-server`` slots (allocating ``n_ctx * max_concurrency`` total
+        KV-cache context tokens).
 
         Raises:
             ConfigurationError: If ``language`` is unsupported or ``prompt_pack`` is invalid.
