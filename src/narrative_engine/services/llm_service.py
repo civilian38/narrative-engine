@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import cast, Dict
 
 from sqlalchemy import func, select
@@ -78,13 +79,30 @@ class LLMService:
     def allowed_id_config_generator(
         allowed_ids: list[int] | None = None,
         prompt_pack: PromptPack | None = None,
+        *,
+        allowed_character_names: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
-        if allowed_ids is None and prompt_pack is None:
+        if (
+            allowed_ids is None
+            and prompt_pack is None
+            and allowed_character_names is None
+        ):
             return None
 
         context: dict[str, object] = {}
         if allowed_ids is not None:
-            context["allowed_ids"] = set(allowed_ids)
+            allowed_id_set = set(allowed_ids)
+            context["allowed_ids"] = allowed_id_set
+            if allowed_character_names is not None:
+                context["allowed_character_names"] = {
+                    cid: name
+                    for cid, name in allowed_character_names.items()
+                    if cid in allowed_id_set
+                }
+        elif allowed_character_names is not None:
+            names_map = dict(allowed_character_names)
+            context["allowed_ids"] = set(names_map.keys())
+            context["allowed_character_names"] = names_map
         if prompt_pack is not None:
             context.update(
                 {
@@ -102,11 +120,14 @@ class LLMService:
     def build_validation_context(
         self,
         allowed_ids: list[int] | None = None,
+        *,
+        allowed_character_names: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
-        """Build Pydantic validation context with allowed IDs and active locale length limits."""
+        """Build Pydantic validation context with allowed IDs, optional ID->name map, and active locale length limits."""
         return self.allowed_id_config_generator(
             allowed_ids,
             prompt_pack=self.prompt_pack,
+            allowed_character_names=allowed_character_names,
         )
 
     @staticmethod
@@ -429,6 +450,27 @@ class LLMService:
             return character_ids, prompt
         return prompt
 
+    def create_story_prompt_and_validation_context(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a story-generation prompt and its DB-backed validation context from one snapshot."""
+        story_input = self.load_story_prompt_input(session_narrative_id)
+        character_ids, prompt = self.prompt_builder.build_story_prompt(
+            story_input,
+            user_input,
+        )
+        allowed_character_names = {
+            character.id: character.name
+            for character in story_input.characters
+        }
+        validation_context = self.build_validation_context(
+            character_ids,
+            allowed_character_names=allowed_character_names,
+        )
+        return prompt, validation_context
+
     def create_story_summary_prompt(
         self,
         session_narrative_id: int,
@@ -592,11 +634,17 @@ class LLMService:
                 kind=cast(DialogueType, cast(object, content.kind)),
                 speaker_id=content.speaker_id if isinstance(content, DialogueOutput) else None,
             )
-            SessionDialogueService.validate_speaker(
+            speaker = SessionDialogueService.validate_speaker(
                 session,
                 session_turn,
                 dialogue_data.speaker_id,
             )
+            if isinstance(content, DialogueOutput) and speaker is not None:
+                if content.speaker_name != speaker.name:
+                    raise InvalidOperationError(
+                        f"Dialogue speaker_name {content.speaker_name!r} does not match "
+                        f"SessionCharacter id={speaker.id} (expected {speaker.name!r})."
+                    )
             session.add(SessionDialogue(**dialogue_data.model_dump()))
 
         story.situation = creation_result.new_world_situation
@@ -620,6 +668,30 @@ class LLMService:
         if return_allowed_ids:
             return other_character_ids, prompt
         return prompt
+
+    def create_character_update_prompt_and_validation_context(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a character-update prompt and its DB-backed validation context from one snapshot."""
+        update_input = self.load_character_update_prompt_input(session_character_id)
+        other_character_ids, prompt = (
+            self.prompt_builder.build_character_update_prompt(
+                update_input,
+                story_result,
+            )
+        )
+        allowed_character_names = {
+            other.id: other.name
+            for other in update_input.other_characters
+            if other.id != update_input.character.id
+        }
+        validation_context = self.build_validation_context(
+            other_character_ids,
+            allowed_character_names=allowed_character_names,
+        )
+        return prompt, validation_context
 
     def push_character_update_result(
         self,
@@ -656,7 +728,11 @@ class LLMService:
         character = session.get(
             SessionCharacter,
             session_character_id,
-            options=[selectinload(SessionCharacter.opinions_to_others)],
+            options=[
+                selectinload(SessionCharacter.opinions_to_others).selectinload(
+                    SessionCharacterOpinion.to_character
+                )
+            ],
         )
         if character is None:
             raise ResourceNotFoundError(
@@ -681,6 +757,12 @@ class LLMService:
             if opinion_to is None:
                 to_character = session.get(SessionCharacter, alter_data.target_character_id)
                 if to_character is not None and to_character.session_narrative_id == character.session_narrative_id:
+                    if alter_data.target_character_name != to_character.name:
+                        raise InvalidOperationError(
+                            f"Opinion target_character_name {alter_data.target_character_name!r} "
+                            f"does not match SessionCharacter id={to_character.id} "
+                            f"(expected {to_character.name!r})."
+                        )
                     new_opinion_data = SessionCharacterOpinionCreate(
                         session_narrative_id=character.session_narrative_id,
                         from_character_id=session_character_id,
@@ -697,6 +779,16 @@ class LLMService:
                         "which does not belong to the current session."
                     )
             else:
+                to_character = opinion_to.to_character
+                if (
+                    to_character is not None
+                    and alter_data.target_character_name != to_character.name
+                ):
+                    raise InvalidOperationError(
+                        f"Opinion target_character_name {alter_data.target_character_name!r} "
+                        f"does not match SessionCharacter id={to_character.id} "
+                        f"(expected {to_character.name!r})."
+                    )
                 opinion_to.opinion = alter_data.new_opinion
 
         new_memory_data = SessionCharacterMemoryCreate(

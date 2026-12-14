@@ -1,16 +1,21 @@
+from collections import deque
+import inspect
 import json
 import asyncio
+import os
 from dataclasses import dataclass, field
 from itertools import count
 import logging
-from llama_cpp import Llama
-from typing import Any, Iterator, AsyncIterator
+from typing import Any, Callable, Iterator, AsyncIterator
 from pydantic import TypeAdapter, BaseModel, ValidationError
+import socket
+import httpx
+from openai import AsyncOpenAI
 
 from narrative_engine.config import MAX_TOKENS
 from narrative_engine.exceptions import (
     InvalidModelResponseError,
-    InvalidOperationError, ExceedMaxRetriesError,
+    InvalidOperationError, ExceedMaxRetriesError, ExternalServiceError,
 )
 from narrative_engine.domain.schemas.llm_io import (
     StoryContentItem,
@@ -24,12 +29,19 @@ from narrative_engine.domain.database import Database
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 from narrative_engine.services.llm_service import LLMService
 
+from narrative_engine.llama_server_manager import ensure_llama_server
+
 
 logger = logging.getLogger(__name__)
 WORK_PRIORITY = 1
 WAIT_PRIORITY = 2
 SCHEDULE_PRIORITY = 3
 USER_INPUT_PRIORITY = 4
+
+def find_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
 
 class StreamJsonParser:
     """Incrementally parse streamed story JSON, yielding validated content items.
@@ -128,8 +140,12 @@ class StreamJsonParser:
                                     context=self.validation_context,
                                 )
                             except ValidationError as e:
+                                error_summary = "; ".join(
+                                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
+                                    for err in e.errors()
+                                )
                                 raise InvalidModelResponseError(
-                                    f"The model returned invalid story content: {e}"
+                                    f"The model returned invalid story content: {error_summary}"
                                 ) from e
 
                 continue
@@ -253,41 +269,232 @@ class LocalModelService:
         model_path: str,
         n_gpu_layers: int,
         n_ctx: int,
-        verbose: bool = False,
+        apply_kv_q8_quantization: bool = True,
+        enable_thinking: bool = False,
         max_tokens: int = MAX_TOKENS,
+        verbose: bool = False,
         temperature: float = 0.8,
         repeat_penalty: float = 1.1,
         language: str | None = None,
         prompt_pack: PromptPack | None = None,
     ):
-        """Load the local GGUF model and initialize the prompt service and task queue.
+        """Configure the local llama-server client and initialize the prompt service and task queue.
 
         ``prompt_pack`` takes precedence over ``language`` when provided.
         """
-        self._worker_task = None
+        self._worker_task: asyncio.Task | None = None
         self.prompt_pack = resolve_prompt_pack(
             language=language,
             prompt_pack=prompt_pack,
         )
         self.database = database
-        self.llm = Llama(
-            model_path=model_path,
-            n_gpu_layers=n_gpu_layers,
-            n_ctx=n_ctx,
-            verbose=verbose,
+
+        self.llm_service = LLMService(database, prompt_pack=self.prompt_pack)
+        self.task_queue: asyncio.PriorityQueue[LLMTask] = asyncio.PriorityQueue()
+
+        self._apply_kv_q8_quantization = apply_kv_q8_quantization
+        self._enable_thinking = enable_thinking
+        self.port = find_free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.client = AsyncOpenAI(
+            base_url=f"{self.base_url}/v1",
+            api_key="not-needed"
         )
+        self._sync_http = httpx.Client(base_url=self.base_url, timeout=30.0)
+
         self.n_ctx = n_ctx
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty
-        self.llm_service = LLMService(database, prompt_pack=self.prompt_pack)
-        self.task_queue: asyncio.PriorityQueue[LLMTask] = asyncio.PriorityQueue()
+        self._model_path = model_path
+        self._n_gpu_layers = n_gpu_layers
+        self._verbose = verbose
 
-    def _make_token_counter(self):
-        def count_tokens(text: str) -> int:
-            return len(self.llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
+        self._server_proc: asyncio.subprocess.Process | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=200)
+        self._stderr_task: asyncio.Task | None = None
 
-        return count_tokens
+    async def _drain_server_stderr(self) -> None:
+        proc = self._server_proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                decoded = line.decode("utf-8", errors="replace").rstrip()
+                self._stderr_lines.append(decoded)
+                if self._verbose:
+                    logger.info("[llama-server] %s", decoded)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Error while reading llama-server stderr.", exc_info=True)
+
+    async def _wait_for_server_ready(self, timeout: float = 60.0):
+        async with httpx.AsyncClient() as client:
+            deadline = asyncio.get_running_loop().time() + timeout
+            while asyncio.get_running_loop().time() < deadline:
+                if self._server_proc and self._server_proc.returncode is not None:
+                    if self._stderr_task is not None:
+                        await asyncio.gather(
+                            asyncio.wait_for(self._stderr_task, timeout=1.0),
+                            return_exceptions=True,
+                        )
+                    err_msg = "\n".join(self._stderr_lines)
+                    raise ExternalServiceError(
+                        f"llama-server exited early (code {self._server_proc.returncode}):\n{err_msg}"
+                    )
+
+                try:
+                    resp = await client.get(f"{self.base_url}/health")
+                    if resp.status_code == 200:
+                        return
+                except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                    pass
+                await asyncio.sleep(0.5)
+
+        raise ExternalServiceError("llama-server failed to start within timeout.")
+
+    def count_tokens(self, text: str) -> int:
+        resp = self._sync_http.post(
+            "/tokenize",
+            json={"content": text, "add_special": True},
+        )
+        resp.raise_for_status()
+        return len(resp.json()["tokens"])
+
+    def make_token_counter(self) -> Callable[[str], int]:
+        return self.count_tokens
+
+    def _make_token_counter(self) -> Callable[[str], int]:
+        return self.make_token_counter()
+
+    async def _start_server(self) -> None:
+        if self._server_proc is not None and self._server_proc.returncode is None:
+            return
+
+        server_bin_path = await ensure_llama_server(release_tag=None)
+
+        env = os.environ.copy()
+        lib_dir = str(server_bin_path.parent)
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{existing_ld}" if existing_ld else lib_dir
+
+        cmd = [
+            str(server_bin_path),
+            "-m", self._model_path,
+            "-ngl", str(self._n_gpu_layers),
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+            "-np", "1",
+            "-c", str(self.n_ctx),
+            "--reasoning", "on" if self._enable_thinking else "off",
+        ]
+        if self._apply_kv_q8_quantization:
+            cmd.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
+
+        self._stderr_lines.clear()
+        self._server_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        self._stderr_task = asyncio.create_task(self._drain_server_stderr())
+
+        try:
+            await self._wait_for_server_ready()
+        except BaseException:
+            await self._stop_server()
+            raise
+
+    async def _stop_server(self) -> None:
+        if self._server_proc and self._server_proc.returncode is None:
+            self._server_proc.terminate()
+            try:
+                await asyncio.wait_for(self._server_proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                self._server_proc.kill()
+                await self._server_proc.wait()
+        self._server_proc = None
+
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+            self._stderr_task = None
+
+    async def start(self):
+        await self._start_server()
+
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self.worker())
+
+    async def stop(self):
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
+            self._worker_task = None
+        await self.client.close()
+        self._sync_http.close()
+        await self._stop_server()
+
+    async def generate_structured_output[T: BaseModel](
+        self,
+        user_input: str,
+        response_model: type[T],
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        repeat_penalty: float | None = None,
+        max_retries: int = 3,
+        validation_context: Any | None = None,
+    ) -> T:
+        error_history = ""
+        for retry_count in range(max_retries + 1):
+            response = await self.client.chat.completions.create(
+                model="local-model",
+                messages=[{"role": "user", "content": user_input + error_history}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": response_model.__name__,
+                        "schema": response_model.model_json_schema(),
+                    },
+                },
+                max_tokens=self.max_tokens if max_tokens is None else max_tokens,
+                temperature=self.temperature if temperature is None else temperature,
+                extra_body={
+                    "repeat_penalty": (
+                        self.repeat_penalty if repeat_penalty is None else repeat_penalty
+                    )
+                },
+            )
+            response_text = response.choices[0].message.content or ""
+
+            try:
+                return response_model.model_validate_json(
+                    response_text,
+                    context=validation_context,
+                )
+            except ValidationError as e:
+                error_summary = "; ".join(
+                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
+                    for err in e.errors()
+                )
+                if retry_count >= max_retries:
+                    raise ExceedMaxRetriesError(
+                        "Structured Generation validation retry limit exceeded."
+                    ) from e
+
+                error_history += (
+                    "\n"
+                    + self.llm_service.prompt_builder.build_validation_retry_feedback(error_summary)
+                    + "\n"
+                )
 
     async def _schedule_story_summary_if_needed(
         self,
@@ -445,60 +652,70 @@ class LocalModelService:
         if isinstance(task, StoryCreationTask):
             session_narrative_id = task.session_narrative_id
             if task.prompt is None:
-                allowed_ids, prompt = await asyncio.to_thread(
-                    lambda: self.llm_service.create_story_prompt(
+                prompt, validation_context = await asyncio.to_thread(
+                    lambda: self.llm_service.create_story_prompt_and_validation_context(
                         session_narrative_id,
                         task.user_input,
-                        return_allowed_ids=True,
                     )
                 )
 
                 task.prompt = prompt
-                task.validation_context = self.llm_service.build_validation_context(allowed_ids)
+                task.validation_context = validation_context
 
             try:
                 parser = StreamJsonParser(task.validation_context)
-                loop = asyncio.get_running_loop()
-                stream_queue = task.stream_queue
 
-                def _run_stream():
-                    model_response = self.llm.create_chat_completion(
-                        messages=[{"role": "user", "content": task.prompt + task.error_history}],
-                        response_format={
-                            "type": "json_object",
+                stream = await self.client.chat.completions.create(
+                    model="local-model",
+                    messages=[{"role": "user", "content": task.prompt + task.error_history}],
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": task.response_model.__name__,
                             "schema": task.response_model.model_json_schema(),
                         },
-                        max_tokens=self.max_tokens,
-                        temperature=self.temperature,
-                        repeat_penalty=self.repeat_penalty,
-                        stream=True
-                    )
+                    },
+                    max_tokens=self.max_tokens,
+                    temperature=self.temperature,
+                    extra_body={"repeat_penalty": self.repeat_penalty},
+                    stream=True,
+                )
 
-                    for chunk in model_response:
-                        content = chunk["choices"][0]["delta"].get("content")
+                try:
+                    async for chunk in stream:
+                        if not chunk.choices:
+                            continue
+                        content = chunk.choices[0].delta.content
                         if content is None:
                             continue
                         for item in parser.stream_in(content):
-                            queue_item = StreamQueueItem(
-                                type=StreamQueueItemType.content,
-                                content=item
+                            await task.stream_queue.put(
+                                StreamQueueItem(
+                                    type=StreamQueueItemType.content,
+                                    content=item
+                                )
                             )
-                            loop.call_soon_threadsafe(stream_queue.put_nowait, queue_item)
+                finally:
+                    close_stream = (
+                        getattr(stream, "close", None)
+                        or getattr(stream, "aclose", None)
+                    )
+                    if callable(close_stream):
+                        closed = close_stream()
+                        if inspect.isawaitable(closed):
+                            await closed
 
-                await asyncio.to_thread(_run_stream)
                 story_validated_data = parser.finish()
 
                 character_ids = list(story_validated_data.involved_character_ids)
                 if character_ids:
                     character_id = character_ids.pop()
-                    allowed_ids, prompt = await asyncio.to_thread(
-                        lambda: self.llm_service.create_character_update_prompt(
+                    prompt, validation_context = await asyncio.to_thread(
+                        lambda: self.llm_service.create_character_update_prompt_and_validation_context(
                             character_id,
                             story_validated_data,
-                            return_allowed_ids=True,
                         )
                     )
-                    validation_context = self.llm_service.build_validation_context(allowed_ids)
                     await self.task_queue.put(
                         CharacterUpdateTask(
                             priority=WAIT_PRIORITY,
@@ -587,13 +804,11 @@ class LocalModelService:
 
         elif isinstance(task, CharacterUpdateTask):
             try:
-                character_update_data = await asyncio.to_thread(
-                    lambda: self.generate_structured_output(
-                        task.prompt,
-                        CharacterUpdateResponse,
-                        max_retries=task.max_retries,
-                        validation_context=task.validation_context,
-                    )
+                character_update_data = await self.generate_structured_output(
+                    task.prompt,
+                    CharacterUpdateResponse,
+                    max_retries=task.max_retries,
+                    validation_context=task.validation_context,
                 )
                 character_data_list = task.character_data
                 character_data_list.append((task.target_character_id, character_update_data))
@@ -603,14 +818,12 @@ class LocalModelService:
                     # schedule another character update
                     remaining_character_ids = task.remaining_character_ids
                     to_update_character_id = remaining_character_ids.pop()
-                    allowed_ids, prompt = await asyncio.to_thread(
-                        lambda: self.llm_service.create_character_update_prompt(
+                    prompt, validation_context = await asyncio.to_thread(
+                        lambda: self.llm_service.create_character_update_prompt_and_validation_context(
                             to_update_character_id,
                             story_data,
-                            return_allowed_ids=True
                         )
                     )
-                    validation_context = self.llm_service.build_validation_context(allowed_ids)
                     await self.task_queue.put(
                         CharacterUpdateTask(
                             priority=WAIT_PRIORITY,
@@ -670,28 +883,24 @@ class LocalModelService:
             max_tokens = task.max_tokens
             temperature = task.temperature
             repeat_penalty = task.repeat_penalty
-            requested_data = await asyncio.to_thread(
-                lambda: self.generate_structured_output(
-                    task.user_input,
-                    task.response_model,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    repeat_penalty=repeat_penalty,
-                    max_retries=task.max_retries,
-                    validation_context=task.validation_context,
-                )
+            requested_data = await self.generate_structured_output(
+                task.user_input,
+                task.response_model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repeat_penalty=repeat_penalty,
+                max_retries=task.max_retries,
+                validation_context=task.validation_context,
             )
 
             if not task.future.done():
                 task.future.set_result(requested_data)
 
         elif isinstance(task, SummaryStoryTask):
-            summary_result = await asyncio.to_thread(
-                lambda: self.generate_structured_output(
-                    task.user_input,
-                    task.response_model,
-                    validation_context=task.validation_context,
-                )
+            summary_result = await self.generate_structured_output(
+                task.user_input,
+                task.response_model,
+                validation_context=task.validation_context,
             )
 
             await asyncio.to_thread(
@@ -703,12 +912,10 @@ class LocalModelService:
             )
 
         elif isinstance(task, SummaryCharacterMemoryTask):
-            summary_result = await asyncio.to_thread(
-                lambda: self.generate_structured_output(
-                    task.user_input,
-                    task.response_model,
-                    validation_context=task.validation_context,
-                )
+            summary_result = await self.generate_structured_output(
+                task.user_input,
+                task.response_model,
+                validation_context=task.validation_context,
             )
 
             await asyncio.to_thread(
@@ -744,63 +951,3 @@ class LocalModelService:
         )
         async for item in self.pull_stream_output(stream_queue):
             yield item
-
-    async def start(self):
-        if self._worker_task is None or self._worker_task.done():
-            self._worker_task = asyncio.create_task(self.worker())
-
-    async def stop(self):
-        if self._worker_task:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_task = None
-
-    def generate_structured_output[T: BaseModel](
-        self,
-        user_input: str,
-        response_model: type[T],
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        repeat_penalty: float | None = None,
-        max_retries: int = 3,
-        validation_context: Any | None = None,
-    ) -> T:
-        error_history = ""
-        for retry_count in range(max_retries + 1):
-            response = self.llm.create_chat_completion(
-                messages=[{"role": "user", "content": user_input + error_history}],
-                response_format={
-                    "type": "json_object",
-                    "schema": response_model.model_json_schema()
-                },
-                max_tokens = self.max_tokens if max_tokens is None else max_tokens,
-                temperature = self.temperature if temperature is None else temperature,
-                repeat_penalty = self.repeat_penalty if repeat_penalty is None else repeat_penalty,
-            )
-            response_text = response["choices"][0]["message"]["content"]
-
-            try:
-                return response_model.model_validate_json(
-                    response_text,
-                    context=validation_context,
-                )
-            except ValidationError as e:
-                error_summary = "; ".join(
-                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                    for err in e.errors()
-                )
-                if retry_count >= max_retries:
-                    raise ExceedMaxRetriesError(
-                        "Structured Generation validation retry limit exceeded."
-                    ) from e
-
-                error_history += (
-                    "\n"
-                    + self.llm_service.prompt_builder.build_validation_retry_feedback(
-                        error_summary
-                    )
-                    + "\n"
-                )

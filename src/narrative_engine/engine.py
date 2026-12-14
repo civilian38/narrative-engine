@@ -73,12 +73,14 @@ class NarrativeEngine:
         model_revision: str = "main",
         n_ctx: int | None = None,
         max_tokens: int | None = None,
+        apply_kv_q8_quantization: bool = True,
+        enable_thinking: bool = False,
         language: str = DEFAULT_LANGUAGE,
         prompt_pack: PromptPack | None = None,
     ) -> None:
-        """Initialize services, validate prompt configuration, and load the local GGUF model.
+        """Initialize services, validate prompt configuration, and resolve the local GGUF model.
 
-        Does not run migrations or start the background worker; call :meth:`initialize`.
+        Does not run migrations or start ``llama-server`` / the background worker; call :meth:`initialize`.
         ``prompt_pack`` overrides ``language`` (default ``"en"``). ``model_filename`` may
         be omitted only if ``repo_id`` contains a single ``.gguf`` file.
 
@@ -110,18 +112,20 @@ class NarrativeEngine:
             model_path=model_path,
             n_gpu_layers=-1,
             n_ctx=N_CTX if n_ctx is None else n_ctx,
+            apply_kv_q8_quantization=apply_kv_q8_quantization,
+            enable_thinking=enable_thinking,
             max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             verbose=False,
             prompt_pack=self.prompt_pack,
         )
 
     async def initialize(self) -> None:
-        """Apply pending Alembic database migrations and start the LLM worker."""
+        """Apply pending Alembic database migrations and start llama-server and the LLM worker."""
         self.database.migrate()
         await self.local_model_service.start()
 
     async def close(self) -> None:
-        """Drain pending LLM tasks, stop the worker, and close the database."""
+        """Drain pending LLM tasks, stop the worker and llama-server, and close the database."""
         worker_task = self.local_model_service._worker_task
         if worker_task is not None and not worker_task.done():
             await self.local_model_service.task_queue.join()

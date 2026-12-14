@@ -1,6 +1,6 @@
 # Narrative Engine
 
-A Python library for building stateful, character-driven interactive narratives powered by local GGUF language models (`llama-cpp-python`) and SQLite persistence.
+A Python library for building stateful, character-driven interactive narratives powered by local GGUF language models (`llama-server`) and SQLite persistence.
 
 Developers define reusable world and character templates, instantiate playable sessions from them, and feed user events into the engine. For each turn, `NarrativeEngine` streams structured narration and dialogue from a local LLM, updates the world situation, and derives each involved character's new status, turn memory, and changed opinions toward other characters—committing all state updates atomically for the next turn.
 
@@ -95,7 +95,7 @@ custom_engine = NarrativeEngine(
 
 - **Python**: `>= 3.13`
 - **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended)
-- **Inference runtime**: `llama-cpp-python` (installed automatically; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU when `llama-cpp-python` is built with GPU support)
+- **Inference runtime**: `llama-server` from `llama.cpp` (automatically downloaded and managed via `llama_server_manager.py`, accessed over OpenAI-compatible HTTP API with `openai` / `httpx`; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU when supported)
 
 Clone the repository and install dependencies with `uv`:
 
@@ -286,6 +286,7 @@ narrative_engine/
 │   ├── engine.py                            # NarrativeEngine public facade
 │   ├── config.py                            # Default model paths, language, token & length limits
 │   ├── model_download.py                    # Hugging Face GGUF resolution & caching
+│   ├── llama_server_manager.py              # llama-server binary discovery & download
 │   ├── exceptions.py                        # Domain and service exception hierarchy
 │   ├── alembic.ini                          # Alembic migration configuration
 │   ├── domain/
@@ -298,7 +299,7 @@ narrative_engine/
 │   │   ├── registry.py                      # Language code resolution & PromptPack lookup
 │   │   └── locales/                         # Built-in locale packs (en.py, ko.py)
 │   ├── services/
-│   │   ├── local_model_service.py           # Stream parser, worker queue, llama-cpp calls
+│   │   ├── local_model_service.py           # Stream parser, worker queue, llama-server HTTP calls
 │   │   ├── llm_service.py                   # Prompt delegation & atomic DB persistence
 │   │   └── *_service.py                     # Domain CRUD services
 │   └── migrations/                          # Alembic schema migration scripts
@@ -317,7 +318,7 @@ uv run python main.py
 
 ### Run the Test Suite
 
-The test suite mocks the native `Llama` model and model downloads, so it runs quickly without downloading a GGUF file:
+The test suite mocks `llama-server` and model downloads, so it runs quickly without downloading a binary or GGUF file:
 
 ```bash
 uv run python -m pytest tests/ -v

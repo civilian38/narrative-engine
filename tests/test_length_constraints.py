@@ -48,6 +48,12 @@ from narrative_engine.services.local_model_service import (
     USER_INPUT_PRIORITY,
     WAIT_PRIORITY,
 )
+from tests._fake_llm import (
+    attach_fake_llm,
+    make_completion,
+    make_stream,
+    patch_llama_server,
+)
 
 
 def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine):
@@ -484,25 +490,17 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
             self.calls = 0
             self.summary_prompts: list[str] = []
 
-        def tokenize(self, data, add_bos=True, special=True):
-            return list(data)
+        def count_tokens(self, text: str) -> int:
+            return len(text.encode("utf-8"))
 
-        def create_chat_completion(self, **kwargs):
+        async def create(self, **kwargs):
             self.calls += 1
             if self.calls == 1:
-                return {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": (
-                                    '{"new_memory":"Alice noticed the lantern.",'
-                                    '"opinion_alter":{"alter_data":[]},'
-                                    '"new_status":"Alert"}'
-                                )
-                            }
-                        }
-                    ]
-                }
+                return make_completion(
+                    '{"new_memory":"Alice noticed the lantern.",'
+                    '"opinion_alter":{"alter_data":[]},'
+                    '"new_status":"Alert"}'
+                )
 
             prompt_text = kwargs["messages"][0]["content"]
             self.summary_prompts.append(prompt_text)
@@ -512,7 +510,7 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
                     text = "이" * (KO_PROMPT_PACK.max_story_summary_length + 1)
                 else:
                     text = "이" * KO_PROMPT_PACK.max_story_summary_length
-                return {"choices": [{"message": {"content": f'{{"new_summary":"{text}"}}'}}]}
+                return make_completion(f'{{"new_summary":"{text}"}}')
 
             if prompt_text.startswith("Summarize memory."):
                 if self.calls == 4:
@@ -520,12 +518,12 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
                     text = "기" * (KO_PROMPT_PACK.max_memory_summary_length + 1)
                 else:
                     text = "기" * KO_PROMPT_PACK.max_memory_summary_length
-                return {"choices": [{"message": {"content": f'{{"new_summary":"{text}"}}'}}]}
+                return make_completion(f'{{"new_summary":"{text}"}}')
 
             raise AssertionError(f"Unexpected LLM call {self.calls}: {prompt_text}")
 
     fake_model = FakeModel()
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: fake_model)
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=engine.database,
         model_path="unused.gguf",
@@ -533,6 +531,7 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
         n_ctx=128,
         language="ko",
     )
+    attach_fake_llm(service, create=fake_model.create, count_tokens=fake_model.count_tokens)
 
     captured_story_target_turn_indices: list[int] = []
     captured_memory_target_turn_indices: list[int] = []
@@ -590,11 +589,14 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
             story_data=story_data,
             character_data=[],
         )
-        await service.process_task(task)
-        queued = []
-        while not service.task_queue.empty():
-            queued.append(service.task_queue.get_nowait())
-        return queued
+        try:
+            await service.process_task(task)
+            queued = []
+            while not service.task_queue.empty():
+                queued.append(service.task_queue.get_nowait())
+            return queued
+        finally:
+            await service.stop()
 
     queued_tasks = asyncio.run(run())
     story_summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryStoryTask)]
@@ -619,8 +621,14 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
     )
 
     # Processing the queued summary tasks enforces the KO limits via retry and persists results.
-    asyncio.run(service.process_task(story_summary_tasks[0]))
-    asyncio.run(service.process_task(memory_summary_tasks[0]))
+    async def run_summaries():
+        try:
+            await service.process_task(story_summary_tasks[0])
+            await service.process_task(memory_summary_tasks[0])
+        finally:
+            await service.stop()
+
+    asyncio.run(run_summaries())
 
     assert len(fake_model.summary_prompts) == 4
     assert f"at most {KO_PROMPT_PACK.max_story_summary_length} characters" in fake_model.summary_prompts[1]
@@ -674,19 +682,20 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
 
     # StoryCreationTask with empty involved_character_ids still checks and schedules story summary.
     class FakeNoCharModel:
-        def tokenize(self, data, add_bos=True, special=True):
-            return list(data)
+        def count_tokens(self, text: str) -> int:
+            return len(text.encode("utf-8"))
 
-        def create_chat_completion(self, **kwargs):
+        async def create(self, **kwargs):
             payload = (
                 '{"contents":[{"kind":"Narration","content":"Wind howls outside."}],'
                 '"event_summary":"Wind howled outside.",'
                 '"new_world_situation":"Stormy night.",'
                 '"involved_character_ids":[]}'
             )
-            return iter([{"choices": [{"delta": {"content": payload}}]}])
+            return make_stream([payload])
 
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeNoCharModel())
+    fake_no_char = FakeNoCharModel()
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=engine.database,
         model_path="unused.gguf",
@@ -694,6 +703,7 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
         n_ctx=100_000,
         language="ko",
     )
+    attach_fake_llm(service, create=fake_no_char.create, count_tokens=fake_no_char.count_tokens)
     captured_target_turn_indices: list[int] = []
     monkeypatch.setattr(
         service.llm_service,
@@ -721,11 +731,14 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
             stream_queue=stream_queue,
             validation_context=service.llm_service.build_validation_context([alice.id]),
         )
-        await service.process_task(task)
-        queued = []
-        while not service.task_queue.empty():
-            queued.append(service.task_queue.get_nowait())
-        return queued
+        try:
+            await service.process_task(task)
+            queued = []
+            while not service.task_queue.empty():
+                queued.append(service.task_queue.get_nowait())
+            return queued
+        finally:
+            await service.stop()
 
     queued_tasks = asyncio.run(run())
     story_summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryStoryTask)]

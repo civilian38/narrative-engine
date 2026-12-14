@@ -242,3 +242,210 @@ def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
         lambda: service.create_character_memory_summary_prompt(alice.id, 21, len)
     )
     assert summary_q_legacy <= 4
+
+
+def test_story_and_opinion_schema_validate_character_name_against_db_mapping():
+    from pydantic import ValidationError
+
+    context = LLMService.allowed_id_config_generator(
+        [1, 2],
+        allowed_character_names={1: "미라", 2: "도윤"},
+    )
+    assert context == {
+        "allowed_ids": {1, 2},
+        "allowed_character_names": {1: "미라", 2: "도윤"},
+    }
+
+    # Exact match passes.
+    valid_story = StoryCreationResponse.model_validate(
+        {
+            "contents": [
+                {
+                    "kind": "Dialogue",
+                    "speaker_name": "도윤",
+                    "speaker_id": 2,
+                    "content": "열쇠를 내놔라.",
+                }
+            ],
+            "event_summary": "도윤이 열쇠를 요구했다.",
+            "new_world_situation": "대치 중이다.",
+            "involved_character_ids": [1, 2],
+        },
+        context=context,
+    )
+    assert valid_story.contents[0].speaker_name == "도윤"
+
+    # Extra character ('선원') using a valid character's ID (2 -> '도윤') must fail.
+    with pytest.raises(ValidationError) as exc_info:
+        StoryCreationResponse.model_validate(
+            {
+                "contents": [
+                    {
+                        "kind": "Dialogue",
+                        "speaker_name": "선원",
+                        "speaker_id": 2,
+                        "content": "찾았다. 열쇠를 내놔라.",
+                    }
+                ],
+                "event_summary": "선원이 열쇠를 요구했다.",
+                "new_world_situation": "대치 중이다.",
+                "involved_character_ids": [1, 2],
+            },
+            context=context,
+        )
+    message = str(exc_info.value)
+    assert "speaker_name '선원' does not match speaker_id 2 (expected '도윤')" in message
+    assert "Use Narration for speakers not in the allowed list." in message
+
+    # Context with only allowed_character_names also derives allowed_ids.
+    valid_opinion = CharacterUpdateResponse.model_validate(
+        {
+            "new_status": "경계 중",
+            "new_memory": "도윤의 배신을 목격했다.",
+            "opinion_alter": {
+                "alter_data": [
+                    {
+                        "target_character_name": "도윤",
+                        "target_character_id": 2,
+                        "new_opinion": "배신자다.",
+                    }
+                ]
+            },
+        },
+        context={"allowed_character_names": {2: "도윤"}},
+    )
+    assert valid_opinion.opinion_alter.alter_data[0].target_character_name == "도윤"
+
+    # Opinion target name mismatch must also fail.
+    with pytest.raises(ValidationError) as opinion_exc:
+        CharacterUpdateResponse.model_validate(
+            {
+                "new_status": "경계 중",
+                "new_memory": "선원들을 목격했다.",
+                "opinion_alter": {
+                    "alter_data": [
+                        {
+                            "target_character_name": "선원",
+                            "target_character_id": 2,
+                            "new_opinion": "위협적이다.",
+                        }
+                    ]
+                },
+            },
+            context={"allowed_character_names": {2: "도윤"}},
+        )
+    assert (
+        "target_character_name '선원' does not match target_character_id 2 (expected '도윤')"
+        in str(opinion_exc.value)
+    )
+
+
+def test_create_prompts_with_validation_context_include_db_character_names(engine):
+    template = engine.create_template_narrative("항구", "안개 낀 항구", "초기 상황")
+    story = engine.create_session_narrative(template.id)
+    mira = engine.create_session_character(story.id, "미라", "지도 제작자", "긴장")
+    doyun = engine.create_session_character(story.id, "도윤", "경비대원", "침착")
+    engine.create_session_character_opinion(story.id, mira.id, doyun.id, "신뢰")
+    engine.create_session_character_opinion(story.id, doyun.id, mira.id, "경계")
+
+    service = LLMService(engine.database, language="ko")
+    story_prompt, story_ctx = service.create_story_prompt_and_validation_context(
+        story.id,
+        "지하 수로로 들어간다.",
+    )
+    assert f"미라(id:{mira.id})" in story_prompt
+    assert story_ctx is not None
+    assert story_ctx["allowed_ids"] == {mira.id, doyun.id}
+    assert story_ctx["allowed_character_names"] == {mira.id: "미라", doyun.id: "도윤"}
+
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "수로에 발소리가 울렸다."}],
+            "event_summary": "지하 수로에서 발소리가 울렸다.",
+            "new_world_situation": "대치 직전.",
+            "involved_character_ids": [mira.id, doyun.id],
+        },
+        context=story_ctx,
+    )
+    _, update_ctx = service.create_character_update_prompt_and_validation_context(
+        mira.id,
+        story_result,
+    )
+    assert update_ctx is not None
+    assert update_ctx["allowed_ids"] == {doyun.id}
+    assert update_ctx["allowed_character_names"] == {doyun.id: "도윤"}
+
+
+def test_push_story_and_character_updates_rejects_mismatched_db_character_names(engine):
+    template = engine.create_template_narrative("항구", "세계관", "초기 상황")
+    story = engine.create_session_narrative(template.id)
+    mira = engine.create_session_character(story.id, "미라", "지도 제작자", "긴장")
+    doyun = engine.create_session_character(story.id, "도윤", "경비대원", "침착")
+    engine.create_session_character_opinion(story.id, mira.id, doyun.id, "신뢰")
+
+    # Even if constructed without allowed_character_names in Pydantic context,
+    # persistence still rejects speaker_name mismatch against DB.
+    mismatched_story = StoryCreationResponse.model_validate(
+        {
+            "contents": [
+                {
+                    "kind": "Dialogue",
+                    "speaker_name": "선원",
+                    "speaker_id": doyun.id,
+                    "content": "열쇠를 내놔라.",
+                }
+            ],
+            "event_summary": "선원이 열쇠를 요구했다.",
+            "new_world_situation": "위기",
+            "involved_character_ids": [mira.id],
+        },
+        context={"allowed_ids": {mira.id, doyun.id}},
+    )
+    with pytest.raises(InvalidOperationError, match="speaker_name '선원' does not match"):
+        LLMService(engine.database).push_story_creation_result(
+            story.id,
+            "진행",
+            mismatched_story,
+        )
+    assert engine.list_session_turns(session_narrative_id=story.id) == []
+    assert engine.get_session_narrative(story.id).situation == "초기 상황"
+
+    # Persistence also rejects target_character_name mismatch and rolls back the whole turn.
+    valid_story = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "선원들이 나타났다."}],
+            "event_summary": "선원들이 나타났다.",
+            "new_world_situation": "포위됨",
+            "involved_character_ids": [mira.id],
+        },
+        context={"allowed_ids": {mira.id, doyun.id}},
+    )
+    mismatched_update = CharacterUpdateResponse.model_validate(
+        {
+            "new_status": "충격",
+            "new_memory": "선원들이 나타났다.",
+            "opinion_alter": {
+                "alter_data": [
+                    {
+                        "target_character_name": "선원",
+                        "target_character_id": doyun.id,
+                        "new_opinion": "적대적이다.",
+                    }
+                ]
+            },
+        },
+        context={"allowed_ids": {doyun.id}},
+    )
+    with pytest.raises(
+        InvalidOperationError,
+        match="target_character_name '선원' does not match",
+    ):
+        LLMService(engine.database).push_story_and_character_updates(
+            story.id,
+            "진행",
+            valid_story,
+            [(mira.id, mismatched_update)],
+        )
+    assert engine.list_session_turns(session_narrative_id=story.id) == []
+    assert engine.get_session_narrative(story.id).situation == "초기 상황"
+    assert engine.list_session_character_opinions(story.id, mira.id)[0].opinion == "신뢰"

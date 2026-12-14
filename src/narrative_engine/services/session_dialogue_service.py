@@ -30,9 +30,9 @@ class SessionDialogueService:
         session: Session,
         session_turn: SessionTurn,
         speaker_id: int | None,
-    ) -> None:
+    ) -> SessionCharacter | None:
         if speaker_id is None:
-            return
+            return None
 
         speaker = session.get(SessionCharacter, speaker_id)
 
@@ -50,6 +50,8 @@ class SessionDialogueService:
                 "Dialogue speaker must belong to the same "
                 "SessionNarrative as its SessionTurn"
             )
+
+        return speaker
 
     def create(
         self,

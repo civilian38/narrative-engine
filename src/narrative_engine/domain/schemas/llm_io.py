@@ -8,6 +8,7 @@ from pydantic import (
     Field,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 from narrative_engine.config import (
@@ -25,9 +26,71 @@ from narrative_engine.exceptions import InvalidOperationError
 
 def _extract_allowed_ids(info: ValidationInfo) -> set[int]:
     """Extract allowed_ids from the validation context."""
-    if not info.context or "allowed_ids" not in info.context:
+    if not info.context:
         raise InvalidOperationError("The validation context must include 'allowed_ids'.")
-    return set(info.context["allowed_ids"])
+    if "allowed_ids" in info.context:
+        return set(info.context["allowed_ids"])
+    if "allowed_character_names" in info.context:
+        return set(info.context["allowed_character_names"].keys())
+    raise InvalidOperationError("The validation context must include 'allowed_ids'.")
+
+
+def _extract_allowed_character_names(info: ValidationInfo) -> dict[int, str] | None:
+    """Extract an optional {character_id: character_name} map from validation context."""
+    if not info.context:
+        return None
+    mapping = info.context.get("allowed_character_names")
+    if mapping is None:
+        return None
+    return dict(mapping)
+
+
+def _format_allowed_character_pairs(
+    allowed_character_names: dict[int, str],
+    allowed_ids: set[int],
+) -> str:
+    return ", ".join(
+        f"{name}(id:{cid})"
+        for cid, name in sorted(allowed_character_names.items())
+        if cid in allowed_ids
+    )
+
+
+def _validate_character_name_matches_id(
+    character_id: int,
+    character_name: str,
+    info: ValidationInfo,
+    *,
+    id_field: str,
+    name_field: str,
+    extra_hint: str = "",
+) -> None:
+    """Validate that a returned character name matches the DB name for its ID."""
+    allowed_character_names = _extract_allowed_character_names(info)
+    if allowed_character_names is None:
+        return
+
+    allowed_ids = _extract_allowed_ids(info)
+    allowed_pairs = _format_allowed_character_pairs(
+        allowed_character_names,
+        allowed_ids,
+    )
+    if character_id not in allowed_character_names:
+        raise ValueError(
+            f"Invalid {id_field} {character_id}. "
+            f"Allowed characters: [{allowed_pairs}]."
+        )
+
+    expected_name = allowed_character_names[character_id]
+    if character_name != expected_name:
+        message = (
+            f"{name_field} {character_name!r} does not match {id_field} {character_id} "
+            f"(expected {expected_name!r}). "
+            f"Allowed characters: [{allowed_pairs}]."
+        )
+        if extra_hint:
+            message = f"{message} {extra_hint}"
+        raise ValueError(message)
 
 
 def _validate_single_allowed_id(v: int, info: ValidationInfo) -> int:
@@ -70,6 +133,18 @@ class DialogueOutput(BaseModel):
     speaker_name: str = Field(description="Speaking character's name.")
     speaker_id: AllowedId = Field(description="Speaking character's ID (allowed IDs only).")
     content: str = Field(description="Spoken dialogue text.")
+
+    @model_validator(mode="after")
+    def validate_speaker_name_matches_id(self, info: ValidationInfo) -> "DialogueOutput":
+        _validate_character_name_matches_id(
+            self.speaker_id,
+            self.speaker_name,
+            info,
+            id_field="speaker_id",
+            name_field="speaker_name",
+            extra_hint="Use Narration for speakers not in the allowed list.",
+        )
+        return self
 
 
 StoryContentItem = Annotated[
@@ -148,6 +223,20 @@ class OpinionAlter(BaseModel):
     new_opinion: str = Field(
         description=f"Updated opinion toward the target character (1-{MAX_OPINION_LENGTH} chars)."
     )
+
+    @model_validator(mode="after")
+    def validate_target_character_name_matches_id(
+        self,
+        info: ValidationInfo,
+    ) -> "OpinionAlter":
+        _validate_character_name_matches_id(
+            self.target_character_id,
+            self.target_character_name,
+            info,
+            id_field="target_character_id",
+            name_field="target_character_name",
+        )
+        return self
 
     @field_validator("new_opinion")
     @classmethod

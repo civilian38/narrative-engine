@@ -59,13 +59,16 @@ from narrative_engine.prompts import (
     list_supported_languages,
 )
 from narrative_engine.services.llm_service import LLMService
+from tests._fake_llm import (
+    attach_fake_llm,
+    make_completion,
+    make_stream,
+    patch_llama_server,
+)
 
 
 def _build_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
-    monkeypatch.setattr(
-        "narrative_engine.services.local_model_service.Llama",
-        lambda **_: None,
-    )
+    patch_llama_server(monkeypatch)
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
         lambda **_: str(tmp_path / "test-model.gguf"),
@@ -510,14 +513,14 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
             story, alice, bob = _seed_two_character_session(engine)
             captured_prompts: list[str] = []
 
-            class RetryFakeLlama:
+            class RetryFakeServer:
                 def __init__(self):
                     self.story_calls = 0
 
-                def tokenize(self, data, add_bos=True, special=True):
-                    return list(data)
+                def count_tokens(self, text: str) -> int:
+                    return len(text.encode("utf-8"))
 
-                def create_chat_completion(self, **kwargs):
+                async def create(self, **kwargs):
                     captured_prompts.append(kwargs["messages"][0]["content"])
                     if kwargs.get("stream"):
                         self.story_calls += 1
@@ -549,7 +552,7 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
                                     "involved_character_ids": [alice.id],
                                 }
                             )
-                        return iter([{"choices": [{"delta": {"content": payload}}]}])
+                        return make_stream([payload])
 
                     character_payload = json.dumps(
                         {
@@ -558,9 +561,14 @@ def test_korean_retry_feedback_used_during_validation_retry(tmp_path, monkeypatc
                             "opinion_alter": {"alter_data": []},
                         }
                     )
-                    return {"choices": [{"message": {"content": character_payload}}]}
+                    return make_completion(character_payload)
 
-            engine.local_model_service.llm = RetryFakeLlama()
+            fake_server = RetryFakeServer()
+            attach_fake_llm(
+                engine.local_model_service,
+                create=fake_server.create,
+                count_tokens=fake_server.count_tokens,
+            )
 
             events = [
                 event
@@ -597,16 +605,7 @@ def test_default_context_and_max_tokens_config(tmp_path, monkeypatch):
     assert N_CTX == 32768
     assert MAX_TOKENS == 4096
 
-    captured_llama_kwargs: dict = {}
-
-    def fake_llama(**kwargs):
-        captured_llama_kwargs.update(kwargs)
-        return None
-
-    monkeypatch.setattr(
-        "narrative_engine.services.local_model_service.Llama",
-        fake_llama,
-    )
+    patch_llama_server(monkeypatch)
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
         lambda **_: str(tmp_path / "test-model.gguf"),
@@ -616,7 +615,7 @@ def test_default_context_and_max_tokens_config(tmp_path, monkeypatch):
         repo_id="test/model",
     )
     try:
-        assert captured_llama_kwargs["n_ctx"] == 32768
+        assert engine.local_model_service.n_ctx == 32768
         assert engine.local_model_service.max_tokens == 4096
     finally:
         asyncio.run(engine.close())
@@ -721,15 +720,15 @@ def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path,
             story, alice, _ = _seed_two_character_session(engine)
             captured_prompts: list[str] = []
 
-            class KoLengthFakeLlama:
+            class KoLengthFakeServer:
                 def __init__(self):
                     self.story_calls = 0
                     self.char_calls = 0
 
-                def tokenize(self, data, add_bos=True, special=True):
-                    return list(data)
+                def count_tokens(self, text: str) -> int:
+                    return len(text.encode("utf-8"))
 
-                def create_chat_completion(self, **kwargs):
+                async def create(self, **kwargs):
                     captured_prompts.append(kwargs["messages"][0]["content"])
                     if kwargs.get("stream"):
                         self.story_calls += 1
@@ -747,7 +746,7 @@ def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path,
                                 "involved_character_ids": [alice.id],
                             }
                         )
-                        return iter([{"choices": [{"delta": {"content": payload}}]}])
+                        return make_stream([payload])
 
                     self.char_calls += 1
                     # First character update exceeds KO memory limit (250) while within global bound (500).
@@ -763,9 +762,14 @@ def test_korean_engine_retries_when_output_exceeds_korean_length_limit(tmp_path,
                             "opinion_alter": {"alter_data": []},
                         }
                     )
-                    return {"choices": [{"message": {"content": character_payload}}]}
+                    return make_completion(character_payload)
 
-            engine.local_model_service.llm = KoLengthFakeLlama()
+            fake_server = KoLengthFakeServer()
+            attach_fake_llm(
+                engine.local_model_service,
+                create=fake_server.create,
+                count_tokens=fake_server.count_tokens,
+            )
 
             events = [
                 event

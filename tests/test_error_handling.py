@@ -21,6 +21,12 @@ from narrative_engine.services.local_model_service import (
     StoryCreationTask,
     USER_INPUT_PRIORITY,
 )
+from tests._fake_llm import (
+    attach_fake_llm,
+    make_completion,
+    make_stream,
+    patch_llama_server,
+)
 
 
 def test_outer_api_error_remains_an_alias_for_external_service_error():
@@ -37,14 +43,15 @@ def test_invalid_dialogue_schema_raises_pydantic_validation_error():
         )
 
 
-def _run_local_story_task(monkeypatch, model, *, max_retries=0):
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: model)
+def _run_local_story_task(monkeypatch, create_fn, *, max_retries=0):
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=None,
         model_path="unused.gguf",
         n_gpu_layers=0,
         n_ctx=128,
     )
+    attach_fake_llm(service, create=create_fn)
 
     async def run():
         stream_queue = asyncio.Queue()
@@ -70,91 +77,95 @@ def _run_local_story_task(monkeypatch, model, *, max_retries=0):
 
 
 def test_local_model_request_failure_produces_stream_failure(monkeypatch):
-    class FakeModel:
-        @staticmethod
-        def create_chat_completion(**kwargs):
-            raise RuntimeError("server unavailable")
+    async def failing_create(**kwargs):
+        raise RuntimeError("server unavailable")
 
-    result = _run_local_story_task(monkeypatch, FakeModel())
+    result = _run_local_story_task(monkeypatch, failing_create)
 
     assert result.type is StreamQueueItemType.error_fail
 
 
 def test_local_model_invalid_response_produces_stream_failure(monkeypatch):
-    class FakeModel:
-        @staticmethod
-        def create_chat_completion(**kwargs):
-            return iter([
-                {"choices": [{"delta": {"content": "{"}}]},
-            ])
+    async def invalid_stream_create(**kwargs):
+        return make_stream(["{"])
 
-    result = _run_local_story_task(monkeypatch, FakeModel())
+    result = _run_local_story_task(monkeypatch, invalid_stream_create)
 
     assert result.type is StreamQueueItemType.error_fail
 
 
 def test_local_model_character_update_retries_validation_failure(monkeypatch):
-    class FakeModel:
-        def __init__(self):
-            self.responses = iter([
-                '{"new_status": 3}',
-                '{"new_status":"Alert", "new_memory":"The gate opened.", '
-                '"opinion_alter":{"alter_data":[]}}',
-            ])
-            self.messages = []
+    responses = iter([
+        '{"new_status": 3}',
+        '{"new_status":"Alert", "new_memory":"The gate opened.", '
+        '"opinion_alter":{"alter_data":[]}}',
+    ])
+    messages = []
 
-        def create_chat_completion(self, **kwargs):
-            self.messages.append(kwargs["messages"][0]["content"])
-            return {"choices": [{"message": {"content": next(self.responses)}}]}
+    async def fake_create(**kwargs):
+        messages.append(kwargs["messages"][0]["content"])
+        return make_completion(next(responses))
 
-    fake_model = FakeModel()
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: fake_model)
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=None,
         model_path="unused.gguf",
         n_gpu_layers=0,
         n_ctx=128,
     )
-    result = service.generate_structured_output(
-        "Update this character.",
-        CharacterUpdateResponse,
-        validation_context={"allowed_ids": {2}},
-    )
+    attach_fake_llm(service, create=fake_create)
+
+    async def run():
+        try:
+            return await service.generate_structured_output(
+                "Update this character.",
+                CharacterUpdateResponse,
+                validation_context={"allowed_ids": {2}},
+            )
+        finally:
+            await service.stop()
+
+    result = asyncio.run(run())
 
     assert isinstance(result, CharacterUpdateResponse)
     assert result.new_status == "Alert"
-    assert len(fake_model.messages) == 2
-    assert fake_model.messages[0] == "Update this character."
-    assert "failed schema validation" in fake_model.messages[1]
+    assert len(messages) == 2
+    assert messages[0] == "Update this character."
+    assert "failed schema validation" in messages[1]
 
 
 def test_generate_structured_output_raises_exceed_max_retries_error(monkeypatch):
-    class AlwaysInvalidModel:
-        def __init__(self):
-            self.calls = 0
+    calls = 0
 
-        def create_chat_completion(self, **kwargs):
-            self.calls += 1
-            return {"choices": [{"message": {"content": '{"new_status": 123}'}}]}
+    async def always_invalid_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        return make_completion('{"new_status": 123}')
 
-    fake_model = AlwaysInvalidModel()
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: fake_model)
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=None,
         model_path="unused.gguf",
         n_gpu_layers=0,
         n_ctx=128,
     )
+    attach_fake_llm(service, create=always_invalid_create)
+
+    async def run():
+        try:
+            await service.generate_structured_output(
+                "Update this character.",
+                CharacterUpdateResponse,
+                max_retries=2,
+                validation_context={"allowed_ids": set()},
+            )
+        finally:
+            await service.stop()
 
     with pytest.raises(ExceedMaxRetriesError, match="retry limit exceeded"):
-        service.generate_structured_output(
-            "Update this character.",
-            CharacterUpdateResponse,
-            max_retries=2,
-            validation_context={"allowed_ids": set()},
-        )
+        asyncio.run(run())
 
-    assert fake_model.calls == 3
+    assert calls == 3
 
 
 def test_local_model_discards_partial_character_updates_when_later_update_fails(engine, monkeypatch):
@@ -165,38 +176,36 @@ def test_local_model_discards_partial_character_updates_when_later_update_fails(
     engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
     engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
 
-    class FakeModel:
-        def __init__(self):
-            self.character_calls = 0
+    character_calls = 0
 
-        def create_chat_completion(self, **kwargs):
-            if kwargs.get("stream"):
-                response = (
-                    '{"contents":[{"kind":"Narration","content":"The gate opens."}],'
-                    '"event_summary":"The gate opened.",'
-                    f'"new_world_situation":"The gate is open.","involved_character_ids":[{alice.id},{bob.id}]'
-                    '}'
-                )
-                return iter([
-                    {"choices": [{"delta": {"content": response}}]},
-                ])
+    async def fake_create(**kwargs):
+        nonlocal character_calls
+        if kwargs.get("stream"):
+            response = (
+                '{"contents":[{"kind":"Narration","content":"The gate opens."}],'
+                '"event_summary":"The gate opened.",'
+                f'"new_world_situation":"The gate is open.","involved_character_ids":[{alice.id},{bob.id}]'
+                '}'
+            )
+            return make_stream([response])
 
-            self.character_calls += 1
-            if self.character_calls == 1:
-                return {"choices": [{"message": {"content":
-                    '{"new_status":"Alert","new_memory":"Alice saw the gate open.",'
-                    '"opinion_alter":{"alter_data":[]}}'
-                }}]}
+        character_calls += 1
+        if character_calls == 1:
+            return make_completion(
+                '{"new_status":"Alert","new_memory":"Alice saw the gate open.",'
+                '"opinion_alter":{"alter_data":[]}}'
+            )
 
-            return {"choices": [{"message": {"content": "{}"}}]}
+        return make_completion("{}")
 
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
+    patch_llama_server(monkeypatch)
     service = local_model_service.LocalModelService(
         database=engine.database,
         model_path="unused.gguf",
         n_gpu_layers=0,
         n_ctx=128,
     )
+    attach_fake_llm(service, create=fake_create)
 
     async def run_task():
         stream_queue = asyncio.Queue()
@@ -236,19 +245,17 @@ def test_engine_async_lifecycle_and_general_structured_output(tmp_path, monkeypa
         mood: str
         location: str
 
-    class FakeModel:
-        def __init__(self):
-            self.responses = iter([
-                '{"mood": 123}',
-                '{"mood": "tense", "location": "lighthouse"}',
-                '{"mood": 123}',
-                '{"mood": 456}',
-            ])
+    responses = iter([
+        '{"mood": 123}',
+        '{"mood": "tense", "location": "lighthouse"}',
+        '{"mood": 123}',
+        '{"mood": 456}',
+    ])
 
-        def create_chat_completion(self, **kwargs):
-            return {"choices": [{"message": {"content": next(self.responses)}}]}
+    async def fake_create(**kwargs):
+        return make_completion(next(responses))
 
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
+    patch_llama_server(monkeypatch, create=fake_create)
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
         lambda **kwargs: str(tmp_path / "test-model.gguf"),

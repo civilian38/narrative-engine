@@ -1,7 +1,8 @@
 import asyncio
 import json
 import re
-import threading
+
+import httpx
 
 from narrative_engine.config import SUMMARY_TRIGGER_CONTEXT_RATIO
 from narrative_engine.domain.models import DialogueType
@@ -16,6 +17,13 @@ from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
     SCHEDULE_PRIORITY,
     SummaryCharacterMemoryTask,
+)
+from tests._fake_llm import (
+    attach_fake_llm,
+    extract_schema_title,
+    make_completion,
+    make_stream,
+    patch_llama_server,
 )
 
 
@@ -48,22 +56,22 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
     )
 
     def _run_scenario(db_name: str, *, overlap: bool):
-        turn1_story_started = threading.Event()
-        allow_turn1_story_finish = threading.Event()
-        turn2_first_char_started = threading.Event()
-        allow_turn2_first_char_finish = threading.Event()
-
         execution_log: list[tuple] = []
         story_prompts: dict[int, str] = {}
         char_update_prompts: dict[tuple[int, int], str] = {}
 
-        monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: None)
+        patch_llama_server(monkeypatch)
         test_engine = NarrativeEngine(
             db_path=str(tmp_path / db_name),
             repo_id="test/model",
         )
 
         async def _execute():
+            turn1_story_started = asyncio.Event()
+            allow_turn1_story_finish = asyncio.Event()
+            turn2_first_char_started = asyncio.Event()
+            allow_turn2_first_char_finish = asyncio.Event()
+
             await test_engine.initialize()
             try:
                 template = test_engine.create_template_narrative("Harbor", "Foggy port", "SITUATION_0")
@@ -87,10 +95,10 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
                     def __init__(self):
                         self.story_call_count = 0
 
-                    def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True):
-                        return list(data)
+                    def count_tokens(self, text: str) -> int:
+                        return len(text.encode("utf-8"))
 
-                    def create_chat_completion(self, **kwargs):
+                    async def create(self, **kwargs):
                         prompt = kwargs["messages"][0]["content"]
 
                         if kwargs.get("stream"):
@@ -101,9 +109,7 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
 
                             if overlap and turn_num == 1:
                                 turn1_story_started.set()
-                                assert allow_turn1_story_finish.wait(timeout=5), (
-                                    "Timed out waiting to release Turn 1 story stream."
-                                )
+                                await asyncio.wait_for(allow_turn1_story_finish.wait(), timeout=5)
 
                             payload = json.dumps(
                                 {
@@ -115,9 +121,9 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
                                     "involved_character_ids": [alice.id, bob.id],
                                 }
                             )
-                            return iter([{"choices": [{"delta": {"content": payload}}]}])
+                            return make_stream([payload])
 
-                        schema_title = kwargs["response_format"]["schema"]["title"]
+                        schema_title = extract_schema_title(kwargs)
                         assert schema_title == "CharacterUpdateResponse", f"Unexpected task: {schema_title}"
 
                         turn_num = self.story_call_count
@@ -130,9 +136,7 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
 
                         if overlap and turn_num == 2 and character_id == bob.id:
                             turn2_first_char_started.set()
-                            assert allow_turn2_first_char_finish.wait(timeout=5), (
-                                "Timed out waiting to release Turn 2 first character update."
-                            )
+                            await asyncio.wait_for(allow_turn2_first_char_finish.wait(), timeout=5)
 
                         is_alice = character_id == alice.id
                         prefix = "ALICE" if is_alice else "BOB"
@@ -153,33 +157,40 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
                                 "new_status": f"{prefix}_STATUS_{turn_num}",
                             }
                         )
-                        return {"choices": [{"message": {"content": payload}}]}
+                        return make_completion(payload)
 
-                monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
+                fake_model = FakeModel()
                 service = local_model_service.LocalModelService(
                     database=test_engine.database,
                     model_path="unused.gguf",
                     n_gpu_layers=0,
                     n_ctx=100_000,
                 )
+                attach_fake_llm(
+                    service,
+                    create=fake_model.create,
+                    count_tokens=fake_model.count_tokens,
+                )
                 await service.start()
                 try:
                     if overlap:
                         # Turn 1 starts; Turn 2 arrives before Turn 1 story generation finishes.
                         queue1 = await service.schedule_story_creation(story.id, "USER_INPUT_1")
-                        await asyncio.to_thread(turn1_story_started.wait, 5)
+                        await asyncio.wait_for(turn1_story_started.wait(), timeout=5)
                         assert turn1_story_started.is_set()
 
                         queue2 = await service.schedule_story_creation(story.id, "USER_INPUT_2")
+                        await asyncio.sleep(0)
                         assert 2 not in story_prompts
                         allow_turn1_story_finish.set()
 
                         # Wait until Turn 2's first character update is in progress, then submit Turn 3
                         # before Turn 2's remaining character update prompt is even constructed.
-                        await asyncio.to_thread(turn2_first_char_started.wait, 5)
+                        await asyncio.wait_for(turn2_first_char_started.wait(), timeout=5)
                         assert turn2_first_char_started.is_set()
 
                         queue3 = await service.schedule_story_creation(story.id, "USER_INPUT_3")
+                        await asyncio.sleep(0)
                         assert 3 not in story_prompts
                         assert (2, alice.id) not in char_update_prompts
                         allow_turn2_first_char_finish.set()
@@ -458,110 +469,117 @@ def test_character_memory_summary_runs_only_after_all_character_updates_finish(
         )
 
     execution_log: list[tuple[str, int | None]] = []
-    first_char_update_started = threading.Event()
-    allow_first_char_update_finish = threading.Event()
     next_turn_story_prompts: list[str] = []
-
-    class FakeModel:
-        def __init__(self):
-            self.story_calls = 0
-
-        def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True):
-            return list(data)
-
-        def create_chat_completion(self, **kwargs):
-            prompt = kwargs["messages"][0]["content"]
-
-            if kwargs.get("stream"):
-                self.story_calls += 1
-                execution_log.append(("story", self.story_calls))
-                if self.story_calls == 2:
-                    next_turn_story_prompts.append(prompt)
-                payload = json.dumps(
-                    {
-                        "contents": [
-                            {"kind": "Narration", "content": f"Turn {4 + self.story_calls} scene."},
-                        ],
-                        "event_summary": f"Turn {4 + self.story_calls} event.",
-                        "new_world_situation": f"World after turn {4 + self.story_calls}.",
-                        "involved_character_ids": (
-                            [alice.id, bob.id, charlie.id] if self.story_calls == 1 else []
-                        ),
-                    }
-                )
-                return iter([{"choices": [{"delta": {"content": payload}}]}])
-
-            schema_title = kwargs["response_format"]["schema"]["title"]
-            if schema_title == "CharacterUpdateResponse":
-                char_id = _extract_target_character_id(
-                    prompt,
-                    EN_PROMPT_PACK.character_update_target_header,
-                )
-                execution_log.append(("character_update", char_id))
-
-                if char_id == charlie.id:
-                    first_char_update_started.set()
-                    assert allow_first_char_update_finish.wait(timeout=5), (
-                        "Timed out waiting to release Charlie's character update."
-                    )
-
-                payload = json.dumps(
-                    {
-                        "new_memory": f"Turn 5 memory for {char_id}: " + ("n" * 440),
-                        "opinion_alter": {"alter_data": []},
-                        "new_status": f"Updated status for {char_id}",
-                    }
-                )
-                return {"choices": [{"message": {"content": payload}}]}
-
-            if schema_title == "CharacterMemorySummaryResponse":
-                char_id = _extract_target_character_id(
-                    prompt,
-                    EN_PROMPT_PACK.memory_summary_character_header,
-                )
-                execution_log.append(("memory_summary", char_id))
-                payload = json.dumps(
-                    {"new_summary": f"Compacted memory summary for character {char_id}."}
-                )
-                return {"choices": [{"message": {"content": payload}}]}
-
-            if schema_title == "StorySummaryResponse":
-                execution_log.append(("story_summary", None))
-                return {"choices": [{"message": {"content": json.dumps({"new_summary": "Story summary."})}}]}
-
-            raise AssertionError(f"Unexpected schema title: {schema_title}")
-
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
-    service = local_model_service.LocalModelService(
-        database=engine.database,
-        model_path="unused.gguf",
-        n_gpu_layers=0,
-        n_ctx=calibrated_n_ctx,
-    )
-
     schedule_summary_invocations: list[tuple[list[int], int]] = []
-    original_schedule_memory_summaries = service._schedule_character_memory_summaries_if_needed
 
-    async def spy_schedule_memory_summaries(session_narrative_id: int, character_ids: list[int]):
-        completed_updates = sum(1 for kind, _ in execution_log if kind == "character_update")
-        schedule_summary_invocations.append((list(character_ids), completed_updates))
-        return await original_schedule_memory_summaries(session_narrative_id, character_ids)
-
-    monkeypatch.setattr(
-        service,
-        "_schedule_character_memory_summaries_if_needed",
-        spy_schedule_memory_summaries,
-    )
+    patch_llama_server(monkeypatch)
 
     async def run():
+        first_char_update_started = asyncio.Event()
+        allow_first_char_update_finish = asyncio.Event()
+
+        class FakeModel:
+            def __init__(self):
+                self.story_calls = 0
+
+            def count_tokens(self, text: str) -> int:
+                return len(text.encode("utf-8"))
+
+            async def create(self, **kwargs):
+                prompt = kwargs["messages"][0]["content"]
+
+                if kwargs.get("stream"):
+                    self.story_calls += 1
+                    execution_log.append(("story", self.story_calls))
+                    if self.story_calls == 2:
+                        next_turn_story_prompts.append(prompt)
+                    payload = json.dumps(
+                        {
+                            "contents": [
+                                {"kind": "Narration", "content": f"Turn {4 + self.story_calls} scene."},
+                            ],
+                            "event_summary": f"Turn {4 + self.story_calls} event.",
+                            "new_world_situation": f"World after turn {4 + self.story_calls}.",
+                            "involved_character_ids": (
+                                [alice.id, bob.id, charlie.id] if self.story_calls == 1 else []
+                            ),
+                        }
+                    )
+                    return make_stream([payload])
+
+                schema_title = extract_schema_title(kwargs)
+                if schema_title == "CharacterUpdateResponse":
+                    char_id = _extract_target_character_id(
+                        prompt,
+                        EN_PROMPT_PACK.character_update_target_header,
+                    )
+                    execution_log.append(("character_update", char_id))
+
+                    if char_id == charlie.id:
+                        first_char_update_started.set()
+                        await asyncio.wait_for(allow_first_char_update_finish.wait(), timeout=5)
+
+                    payload = json.dumps(
+                        {
+                            "new_memory": f"Turn 5 memory for {char_id}: " + ("n" * 440),
+                            "opinion_alter": {"alter_data": []},
+                            "new_status": f"Updated status for {char_id}",
+                        }
+                    )
+                    return make_completion(payload)
+
+                if schema_title == "CharacterMemorySummaryResponse":
+                    char_id = _extract_target_character_id(
+                        prompt,
+                        EN_PROMPT_PACK.memory_summary_character_header,
+                    )
+                    execution_log.append(("memory_summary", char_id))
+                    payload = json.dumps(
+                        {"new_summary": f"Compacted memory summary for character {char_id}."}
+                    )
+                    return make_completion(payload)
+
+                if schema_title == "StorySummaryResponse":
+                    execution_log.append(("story_summary", None))
+                    return make_completion(json.dumps({"new_summary": "Story summary."}))
+
+                raise AssertionError(f"Unexpected schema title: {schema_title}")
+
+        fake_model = FakeModel()
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=calibrated_n_ctx,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_model.create,
+            count_tokens=fake_model.count_tokens,
+        )
+
+        original_schedule_memory_summaries = service._schedule_character_memory_summaries_if_needed
+
+        async def spy_schedule_memory_summaries(session_narrative_id: int, character_ids: list[int]):
+            completed_updates = sum(1 for kind, _ in execution_log if kind == "character_update")
+            schedule_summary_invocations.append((list(character_ids), completed_updates))
+            return await original_schedule_memory_summaries(session_narrative_id, character_ids)
+
+        monkeypatch.setattr(
+            service,
+            "_schedule_character_memory_summaries_if_needed",
+            spy_schedule_memory_summaries,
+        )
+
         await service.start()
         try:
             queue1 = await service.schedule_story_creation(story.id, "Advance to turn 5.")
-            await asyncio.to_thread(first_char_update_started.wait, 5)
+            await asyncio.wait_for(first_char_update_started.wait(), timeout=5)
             assert first_char_update_started.is_set()
 
             # While character updates are still in progress, enqueue a follow-up user input too.
             queue2 = await service.schedule_story_creation(story.id, "Follow-up turn 6.")
+            await asyncio.sleep(0)
             assert schedule_summary_invocations == []
             allow_first_char_update_finish.set()
 
@@ -639,72 +657,71 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
                 engine.create_session_character_opinion(story.id, src.id, dst.id, "Neutral")
 
     execution_log: list[tuple[str, int]] = []
-    first_update_started = threading.Event()
-    allow_first_update_finish = threading.Event()
-
-    class FakeModel:
-        def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True):
-            return list(data)
-
-        def create_chat_completion(self, **kwargs):
-            prompt = kwargs["messages"][0]["content"]
-            if kwargs.get("stream"):
-                payload = json.dumps(
-                    {
-                        "contents": [{"kind": "Narration", "content": "A bell rings."}],
-                        "event_summary": "A bell rang.",
-                        "new_world_situation": "The bell rang.",
-                        "involved_character_ids": [alice.id, bob.id],
-                    }
-                )
-                return iter([{"choices": [{"delta": {"content": payload}}]}])
-
-            schema_title = kwargs["response_format"]["schema"]["title"]
-            if schema_title == "CharacterUpdateResponse":
-                char_id = _extract_target_character_id(
-                    prompt,
-                    EN_PROMPT_PACK.character_update_target_header,
-                )
-                execution_log.append(("character_update", char_id))
-                if char_id == bob.id:
-                    first_update_started.set()
-                    assert allow_first_update_finish.wait(timeout=5)
-                payload = json.dumps(
-                    {
-                        "new_memory": f"Heard bell ({char_id}).",
-                        "opinion_alter": {"alter_data": []},
-                        "new_status": f"Alert ({char_id})",
-                    }
-                )
-                return {"choices": [{"message": {"content": payload}}]}
-
-            if schema_title == "CharacterMemorySummaryResponse":
-                execution_log.append(("memory_summary", charlie.id))
-                return {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps({"new_summary": "Charlie summary."})
-                            }
-                        }
-                    ]
-                }
-
-            raise AssertionError(f"Unexpected schema title: {schema_title}")
-
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
-    service = local_model_service.LocalModelService(
-        database=engine.database,
-        model_path="unused.gguf",
-        n_gpu_layers=0,
-        n_ctx=100_000,
-    )
+    patch_llama_server(monkeypatch)
 
     async def run():
+        first_update_started = asyncio.Event()
+        allow_first_update_finish = asyncio.Event()
+
+        class FakeModel:
+            def count_tokens(self, text: str) -> int:
+                return len(text.encode("utf-8"))
+
+            async def create(self, **kwargs):
+                prompt = kwargs["messages"][0]["content"]
+                if kwargs.get("stream"):
+                    payload = json.dumps(
+                        {
+                            "contents": [{"kind": "Narration", "content": "A bell rings."}],
+                            "event_summary": "A bell rang.",
+                            "new_world_situation": "The bell rang.",
+                            "involved_character_ids": [alice.id, bob.id],
+                        }
+                    )
+                    return make_stream([payload])
+
+                schema_title = extract_schema_title(kwargs)
+                if schema_title == "CharacterUpdateResponse":
+                    char_id = _extract_target_character_id(
+                        prompt,
+                        EN_PROMPT_PACK.character_update_target_header,
+                    )
+                    execution_log.append(("character_update", char_id))
+                    if char_id == bob.id:
+                        first_update_started.set()
+                        await asyncio.wait_for(allow_first_update_finish.wait(), timeout=5)
+                    payload = json.dumps(
+                        {
+                            "new_memory": f"Heard bell ({char_id}).",
+                            "opinion_alter": {"alter_data": []},
+                            "new_status": f"Alert ({char_id})",
+                        }
+                    )
+                    return make_completion(payload)
+
+                if schema_title == "CharacterMemorySummaryResponse":
+                    execution_log.append(("memory_summary", charlie.id))
+                    return make_completion(json.dumps({"new_summary": "Charlie summary."}))
+
+                raise AssertionError(f"Unexpected schema title: {schema_title}")
+
+        fake_model = FakeModel()
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_model.create,
+            count_tokens=fake_model.count_tokens,
+        )
+
         await service.start()
         try:
             queue = await service.schedule_story_creation(story.id, "Ring the bell.")
-            await asyncio.to_thread(first_update_started.wait, 5)
+            await asyncio.wait_for(first_update_started.wait(), timeout=5)
             assert first_update_started.is_set()
 
             # Enqueue a memory summary task while character updates are still mid-flight.
@@ -719,6 +736,7 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
                     character_id=charlie.id,
                 )
             )
+            await asyncio.sleep(0)
             allow_first_update_finish.set()
 
             events = await _drain_stream(service, queue)
@@ -751,70 +769,78 @@ def test_multiple_pending_user_inputs_preserve_fifo_order_after_character_update
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
-    turn1_story_started = threading.Event()
-    allow_turn1_story_finish = threading.Event()
     observed_user_inputs: list[str] = []
+    patch_llama_server(monkeypatch)
 
-    class FakeModel:
-        def __init__(self):
-            self.story_calls = 0
+    async def run():
+        turn1_story_started = asyncio.Event()
+        allow_turn1_story_finish = asyncio.Event()
 
-        def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True):
-            return list(data)
+        class FakeModel:
+            def __init__(self):
+                self.story_calls = 0
 
-        def create_chat_completion(self, **kwargs):
-            prompt = kwargs["messages"][0]["content"]
-            if kwargs.get("stream"):
-                self.story_calls += 1
-                match = re.search(r"===User Input===\n([^\n]+)", prompt)
-                assert match is not None
-                user_input = match.group(1)
-                observed_user_inputs.append(user_input)
+            def count_tokens(self, text: str) -> int:
+                return len(text.encode("utf-8"))
 
-                if self.story_calls == 1:
-                    turn1_story_started.set()
-                    assert allow_turn1_story_finish.wait(timeout=5)
+            async def create(self, **kwargs):
+                prompt = kwargs["messages"][0]["content"]
+                if kwargs.get("stream"):
+                    self.story_calls += 1
+                    match = re.search(r"===User Input===\n([^\n]+)", prompt)
+                    assert match is not None
+                    user_input = match.group(1)
+                    observed_user_inputs.append(user_input)
+
+                    if self.story_calls == 1:
+                        turn1_story_started.set()
+                        await asyncio.wait_for(allow_turn1_story_finish.wait(), timeout=5)
+
+                    payload = json.dumps(
+                        {
+                            "contents": [{"kind": "Narration", "content": f"Scene for {user_input}"}],
+                            "event_summary": f"Summary for {user_input}",
+                            "new_world_situation": f"After {user_input}",
+                            # Turn 1 triggers a CharacterUpdateTask (priority=2) while 3 pending
+                            # USER_INPUT_PRIORITY tasks (T2, T3, T4) sit in the heap.
+                            "involved_character_ids": [alice.id] if self.story_calls == 1 else [],
+                        }
+                    )
+                    return make_stream([payload])
 
                 payload = json.dumps(
                     {
-                        "contents": [{"kind": "Narration", "content": f"Scene for {user_input}"}],
-                        "event_summary": f"Summary for {user_input}",
-                        "new_world_situation": f"After {user_input}",
-                        # Turn 1 triggers a CharacterUpdateTask (priority=2) while 3 pending
-                        # USER_INPUT_PRIORITY tasks (T2, T3, T4) sit in the heap.
-                        "involved_character_ids": [alice.id] if self.story_calls == 1 else [],
+                        "new_memory": "Alice saw turn 1.",
+                        "opinion_alter": {"alter_data": []},
+                        "new_status": "Alert",
                     }
                 )
-                return iter([{"choices": [{"delta": {"content": payload}}]}])
+                return make_completion(payload)
 
-            payload = json.dumps(
-                {
-                    "new_memory": "Alice saw turn 1.",
-                    "opinion_alter": {"alter_data": []},
-                    "new_status": "Alert",
-                }
-            )
-            return {"choices": [{"message": {"content": payload}}]}
+        fake_model = FakeModel()
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_model.create,
+            count_tokens=fake_model.count_tokens,
+        )
 
-    monkeypatch.setattr(local_model_service, "Llama", lambda **kwargs: FakeModel())
-    service = local_model_service.LocalModelService(
-        database=engine.database,
-        model_path="unused.gguf",
-        n_gpu_layers=0,
-        n_ctx=100_000,
-    )
-
-    async def run():
         await service.start()
         try:
             q1 = await service.schedule_story_creation(story.id, "INPUT_1")
-            await asyncio.to_thread(turn1_story_started.wait, 5)
+            await asyncio.wait_for(turn1_story_started.wait(), timeout=5)
             assert turn1_story_started.is_set()
 
             # Queue 3 same-priority user inputs while Turn 1 is still streaming.
             q2 = await service.schedule_story_creation(story.id, "INPUT_2")
             q3 = await service.schedule_story_creation(story.id, "INPUT_3")
             q4 = await service.schedule_story_creation(story.id, "INPUT_4")
+            await asyncio.sleep(0)
             allow_turn1_story_finish.set()
 
             results = await asyncio.gather(
@@ -845,3 +871,530 @@ def test_multiple_pending_user_inputs_preserve_fifo_order_after_character_update
 
 async def _drain_stream(service, stream_queue):
     return [item async for item in service.pull_stream_output(stream_queue)]
+
+
+def test_llama_server_startup_flags_and_tokenize_endpoint(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "llama-bin" / "llama-server"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("", encoding="utf-8")
+
+    spawned_calls: list[tuple[tuple[str, ...], dict]] = []
+
+    class FakeStderr:
+        async def readline(self):
+            return b""
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self.stderr = FakeStderr()
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return self.returncode
+
+    async def fake_ensure_llama_server(release_tag=None):
+        return fake_bin
+
+    async def fake_create_subprocess_exec(*cmd, **kwargs):
+        spawned_calls.append((cmd, kwargs))
+        return FakeProc()
+
+    async def fake_wait_ready(self, timeout=60.0):
+        return None
+
+    monkeypatch.setattr(local_model_service, "ensure_llama_server", fake_ensure_llama_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(local_model_service.LocalModelService, "_wait_for_server_ready", fake_wait_ready)
+
+    async def run():
+        for apply_q8 in (True, False):
+            service = local_model_service.LocalModelService(
+                database=None,
+                model_path="model.gguf",
+                n_gpu_layers=-1,
+                n_ctx=4096,
+                apply_kv_q8_quantization=apply_q8,
+            )
+            transport = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"tokens": [1, 2, 3, 4]},
+                )
+            )
+            service._sync_http.close()
+            service._sync_http = httpx.Client(base_url=service.base_url, transport=transport)
+
+            await service.start()
+            try:
+                assert service._worker_task is not None
+                assert not service._worker_task.done()
+                assert service.count_tokens("hello world") == 4
+            finally:
+                await service.stop()
+
+    asyncio.run(run())
+
+    assert len(spawned_calls) == 2
+    q8_cmd, q8_kwargs = spawned_calls[0]
+    plain_cmd, plain_kwargs = spawned_calls[1]
+
+    assert q8_cmd[0] == str(fake_bin)
+    assert "-ctk" in q8_cmd and "q8_0" in q8_cmd and "-fa" in q8_cmd
+    assert "-np" in q8_cmd and "1" in q8_cmd
+    assert "-c" in q8_cmd and "4096" in q8_cmd
+    assert "--reasoning" in q8_cmd and q8_cmd[q8_cmd.index("--reasoning") + 1] == "off"
+    assert str(fake_bin.parent) in q8_kwargs["env"]["LD_LIBRARY_PATH"]
+
+    assert plain_cmd[0] == str(fake_bin)
+    assert "-ctk" not in plain_cmd and "-fa" not in plain_cmd
+    assert str(fake_bin.parent) in plain_kwargs["env"]["LD_LIBRARY_PATH"]
+
+
+def test_main_observers_and_diagnostics_work_with_llama_server_client(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import main as main_module
+
+    async def fake_create(**kwargs):
+        schema_title = extract_schema_title(kwargs)
+        if schema_title == "StoryCreationResponse":
+            payload = json.dumps(
+                {
+                    "contents": [{"kind": "Narration", "content": "항구에 안개가 깔렸다."}],
+                    "event_summary": "항구에 안개가 깔렸다.",
+                    "new_world_situation": "안개가 짙어졌다.",
+                    "involved_character_ids": [],
+                },
+                ensure_ascii=False,
+            )
+            return make_stream([payload])
+        if schema_title == "StorySummaryResponse":
+            return make_completion(
+                json.dumps({"new_summary": "이전 항구 사건 요약."}, ensure_ascii=False)
+            )
+        raise AssertionError(f"Unexpected schema_title: {schema_title}")
+
+    patch_llama_server(
+        monkeypatch,
+        create=fake_create,
+        count_tokens=lambda text: max(1, len(text)),
+    )
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "dummy.gguf"),
+    )
+
+    async def run():
+        async with NarrativeEngine(
+            db_path=str(tmp_path / "main_check.db"),
+            repo_id="test/model",
+            n_ctx=32768,
+            language="ko",
+        ) as test_engine:
+            await test_engine.initialize()
+            main_module.attach_prompt_printer(test_engine)
+            main_module.attach_raw_output_printer(test_engine)
+            main_module.attach_summary_observer(test_engine)
+            main_module.enable_demo_summary_trigger(
+                test_engine, trigger_ratio=0.01, target_ratio=0.005
+            )
+
+            template = test_engine.create_template_narrative("항구", "세계관", "초기 상황")
+            test_engine.create_template_character(template.id, "미라", "지도 제작자", "대기 중")
+            story = test_engine.create_session_narrative(template.id)
+            mira = test_engine.list_session_characters(session_narrative_id=story.id)[0]
+
+            for idx in range(3):
+                turn = test_engine.create_session_turn(
+                    story.id,
+                    f"입력 {idx}",
+                    [],
+                    event_summary=f"사건 {idx}",
+                )
+                test_engine.create_session_dialogue(
+                    turn.id, f"서술 {idx}", 0, DialogueType.Narration
+                )
+                test_engine.create_session_character_memory(
+                    mira.id, turn.id, f"기억 {idx}"
+                )
+
+            turn_id, _ = await main_module.stream_story_turn(
+                test_engine, story.id, "주변을 살핀다."
+            )
+            assert turn_id is not None
+            await test_engine.local_model_service.task_queue.join()
+            main_module.print_prompt_token_diagnostics(test_engine, story.id)
+            main_module.print_character_memory_summary_prompt_preview(
+                test_engine, mira.id, target_turn_index=2
+            )
+
+    asyncio.run(run())
+    captured = capsys.readouterr().out
+    assert "[LLM 프롬프트 #" in captured
+    assert "[LLM Raw 출력 #" in captured
+    assert "[요약 프롬프트 #" in captured
+    assert "[요약 LLM 생성 값 #" in captured
+    assert "다음 턴 프롬프트 토큰 크기 및 압축 진단" in captured
+    assert "캐릭터 기억 요약 프롬프트 미리보기" in captured
+
+
+def test_llama_server_manager_selects_compatible_cuda_and_cudart_assets():
+    from narrative_engine.llama_server_manager import _select_release_assets
+
+    releases = [
+        {
+            "tag_name": "b13171",
+            "assets": [
+                {"name": "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"},
+                {"name": "cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"},
+                {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip"},
+                {"name": "cudart-llama-bin-win-cuda-13.5-x64.zip"},
+                {"name": "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"},
+                {"name": "llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"},
+                {"name": "llama-b13171-bin-ubuntu-vulkan-x64.tar.gz"},
+                {"name": "llama-b13171-bin-ubuntu-x64.tar.gz"},
+                {"name": "llama-b13171-bin-win-cuda-12.4-x64.zip"},
+                {"name": "llama-b13171-bin-win-cuda-13.5-x64.zip"},
+            ],
+        }
+    ]
+
+    server, cudart = _select_release_assets(
+        releases,
+        keywords=["ubuntu-cuda-", "ubuntu-vulkan-x64", "ubuntu-x64"],
+        arch="x64",
+        driver_cuda_version=(13, 5),
+    )
+    assert server["name"] == "llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"
+    assert cudart["name"] == "cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz"
+
+    server_12, cudart_12 = _select_release_assets(
+        releases,
+        keywords=["ubuntu-cuda-", "ubuntu-vulkan-x64", "ubuntu-x64"],
+        arch="x64",
+        driver_cuda_version=(12, 9),
+    )
+    assert server_12["name"] == "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    assert cudart_12["name"] == "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+
+    win_server, win_cudart = _select_release_assets(
+        releases,
+        keywords=["win-cuda-", "win-vulkan-x64", "win-cpu-x64"],
+        arch="x64",
+        driver_cuda_version=(13, 5),
+    )
+    assert win_server["name"] == "llama-b13171-bin-win-cuda-13.5-x64.zip"
+    assert win_cudart["name"] == "cudart-llama-bin-win-cuda-13.5-x64.zip"
+
+
+def test_stream_story_creation_retries_on_mismatched_speaker_name_for_allowed_id(
+    tmp_path,
+    monkeypatch,
+):
+    patch_llama_server(monkeypatch)
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
+
+    captured_story_prompts: list[str] = []
+    captured_char_prompts: list[str] = []
+    stream_closed_flags: list[bool] = []
+    trailing_chunks_consumed: list[bool] = []
+
+    async def run():
+        async with NarrativeEngine(
+            db_path=str(tmp_path / "speaker_name_retry.db"),
+            repo_id="test/model",
+            n_ctx=32768,
+            language="ko",
+        ) as test_engine:
+            await test_engine.initialize()
+            template = test_engine.create_template_narrative("항구", "지하 수로", "긴박한 대치")
+            story = test_engine.create_session_narrative(template.id)
+            mira = test_engine.create_session_character(story.id, "미라", "지도 제작자", "분노")
+            doyun = test_engine.create_session_character(story.id, "도윤", "경비대원", "냉정")
+            test_engine.create_session_character_opinion(story.id, mira.id, doyun.id, "의심")
+            test_engine.create_session_character_opinion(story.id, doyun.id, mira.id, "경계")
+
+            class MismatchedNameFakeLLM:
+                def __init__(self):
+                    self.story_calls = 0
+                    self.char_calls = 0
+
+                def count_tokens(self, text: str) -> int:
+                    return len(text.encode("utf-8"))
+
+                async def create(self, **kwargs):
+                    prompt = kwargs["messages"][0]["content"]
+                    if kwargs.get("stream"):
+                        self.story_calls += 1
+                        captured_story_prompts.append(prompt)
+                        if self.story_calls == 1:
+                            # Stream incrementally across chunks:
+                            # 1) Narration #1, 2) Narration #2, 3) invalid Dialogue ('선원' + 도윤's id)
+                            # split across two chunks, 4) trailing Dialogue & tail (must never be consumed).
+                            chunks = [
+                                '{"contents":[{"kind":"Narration","content":"1차 서술 #1"},',
+                                '{"kind":"Narration","content":"1차 서술 #2"},',
+                                f'{{"kind":"Dialogue","speaker_name":"선원","speaker_id":{doyun.id},',
+                                '"content":"찾았다. 열쇠를 내놔라."},',
+                                (
+                                    f'{{"kind":"Dialogue","speaker_name":"도윤","speaker_id":{doyun.id},'
+                                    '"content":"움직이지 마라."}],'
+                                    '"event_summary":"선원들이 열쇠를 요구했다.",'
+                                    '"new_world_situation":"포위되었다.",'
+                                    f'"involved_character_ids":[{mira.id}]}}'
+                                ),
+                            ]
+
+                            async def tracked_stream():
+                                closed_idx = len(stream_closed_flags)
+                                stream_closed_flags.append(False)
+                                trailing_chunks_consumed.append(False)
+                                try:
+                                    idx = 0
+                                    async for chunk in make_stream(chunks):
+                                        if idx == len(chunks) - 1:
+                                            trailing_chunks_consumed[closed_idx] = True
+                                        idx += 1
+                                        yield chunk
+                                finally:
+                                    stream_closed_flags[closed_idx] = True
+
+                            return tracked_stream()
+
+                        good_chunks = [
+                            '{"contents":[{"kind":"Narration","content":"무장한 선원들이 나타나 \'찾았다. 열쇠를 내놔라.\'라고 외쳤다."},',
+                            f'{{"kind":"Dialogue","speaker_name":"도윤","speaker_id":{doyun.id},"content":"움직이지 마라. 열쇠를 넘겨라."}},',
+                            f'{{"kind":"Dialogue","speaker_name":"미라","speaker_id":{mira.id},"content":"배신자...?"}}],',
+                            (
+                                '"event_summary":"선원들이 나타났고 도윤이 미라에게 열쇠를 요구했다.",'
+                                '"new_world_situation":"미라와 도윤이 지하 수로에서 대치 중이다.",'
+                                f'"involved_character_ids":[{mira.id}]}}'
+                            ),
+                        ]
+                        return make_stream(good_chunks)
+
+                    self.char_calls += 1
+                    captured_char_prompts.append(prompt)
+                    if self.char_calls == 1:
+                        # First character update attempt also mismatches target_character_name.
+                        return make_completion(
+                            json.dumps(
+                                {
+                                    "new_status": "경계하며 도주를 노린다.",
+                                    "new_memory": "도윤과 선원들에게 배신당했다.",
+                                    "opinion_alter": {
+                                        "alter_data": [
+                                            {
+                                                "target_character_name": "선원",
+                                                "target_character_id": doyun.id,
+                                                "new_opinion": "절대 믿을 수 없다.",
+                                            }
+                                        ]
+                                    },
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+
+                    return make_completion(
+                        json.dumps(
+                            {
+                                "new_status": "경계하며 도주를 노린다.",
+                                "new_memory": "도윤의 배신을 확인했다.",
+                                "opinion_alter": {
+                                    "alter_data": [
+                                        {
+                                            "target_character_name": "도윤",
+                                            "target_character_id": doyun.id,
+                                            "new_opinion": "밀수 조직과 한패인 배신자다.",
+                                        }
+                                    ]
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+            fake_llm = MismatchedNameFakeLLM()
+            attach_fake_llm(
+                test_engine.local_model_service,
+                create=fake_llm.create,
+                count_tokens=fake_llm.count_tokens,
+            )
+
+            events = [
+                event
+                async for event in test_engine.stream_story_creation(
+                    story.id,
+                    "선원들이 나타나고 도윤이 미라를 막아선다.",
+                )
+            ]
+            persisted_turns = test_engine.list_session_turns(session_narrative_id=story.id)
+            persisted_turn = (
+                test_engine.get_session_turn(persisted_turns[0].id)
+                if persisted_turns
+                else None
+            )
+            opinions = test_engine.list_session_character_opinions(story.id, mira.id)
+            return events, persisted_turns, persisted_turn, opinions, mira.id, doyun.id
+
+    events, persisted_turns, persisted_turn, opinions, mira_id, doyun_id = asyncio.run(run())
+
+    # Exact stream queue event timeline:
+    # - Items emitted before the mismatched Dialogue arrive as `content`
+    # - The mismatched '선원' Dialogue is NOT emitted; `error_retry` is put on the stream queue
+    # - Trailing chunks after the bad Dialogue are never consumed and the stream is closed
+    # - The retried attempt streams fresh `content` items and finishes with `done`
+    event_summary = [
+        (
+            event.type,
+            getattr(event.content, "kind", None),
+            getattr(event.content, "speaker_name", None),
+            getattr(event.content, "content", None),
+        )
+        for event in events
+    ]
+    assert event_summary == [
+        (StreamQueueItemType.content, "Narration", None, "1차 서술 #1"),
+        (StreamQueueItemType.content, "Narration", None, "1차 서술 #2"),
+        (StreamQueueItemType.error_retry, None, None, None),
+        (
+            StreamQueueItemType.content,
+            "Narration",
+            None,
+            "무장한 선원들이 나타나 '찾았다. 열쇠를 내놔라.'라고 외쳤다.",
+        ),
+        (StreamQueueItemType.content, "Dialogue", "도윤", "움직이지 마라. 열쇠를 넘겨라."),
+        (StreamQueueItemType.content, "Dialogue", "미라", "배신자...?"),
+        (StreamQueueItemType.done, None, None, None),
+    ]
+    assert trailing_chunks_consumed == [False]
+    assert stream_closed_flags == [True]
+
+    # Retry feedback for story creation explained the speaker_name/speaker_id mismatch.
+    assert len(captured_story_prompts) == 2
+    assert (
+        f"speaker_name '선원' does not match speaker_id {doyun_id} (expected '도윤')"
+        in captured_story_prompts[1]
+    )
+    assert "Use Narration for speakers not in the allowed list." in captured_story_prompts[1]
+
+    # Retry feedback for character update explained the target_character_name mismatch.
+    assert len(captured_char_prompts) == 2
+    assert (
+        f"target_character_name '선원' does not match target_character_id {doyun_id} (expected '도윤')"
+        in captured_char_prompts[1]
+    )
+
+    # Final persisted turn contains ONLY the retried narration & dialogues (not attempt 1).
+    assert len(persisted_turns) == 1
+    assert persisted_turn is not None
+    dialogues = persisted_turn.session_dialogues
+    assert [(d.kind, d.speaker_id, d.content) for d in dialogues] == [
+        (
+            DialogueType.Narration,
+            None,
+            "무장한 선원들이 나타나 '찾았다. 열쇠를 내놔라.'라고 외쳤다.",
+        ),
+        (DialogueType.Dialogue, doyun_id, "움직이지 마라. 열쇠를 넘겨라."),
+        (DialogueType.Dialogue, mira_id, "배신자...?"),
+    ]
+    assert opinions[0].opinion == "밀수 조직과 한패인 배신자다."
+
+
+def test_stream_story_creation_emits_error_fail_after_exhausting_speaker_name_retries(
+    tmp_path,
+    monkeypatch,
+):
+    patch_llama_server(monkeypatch)
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
+
+    story_calls = 0
+    char_calls = 0
+
+    async def run():
+        async with NarrativeEngine(
+            db_path=str(tmp_path / "speaker_name_exhaust.db"),
+            repo_id="test/model",
+            n_ctx=32768,
+            language="ko",
+        ) as test_engine:
+            await test_engine.initialize()
+            template = test_engine.create_template_narrative("항구", "지하 수로", "초기 상황")
+            story = test_engine.create_session_narrative(template.id)
+            mira = test_engine.create_session_character(story.id, "미라", "지도 제작자", "분노")
+            doyun = test_engine.create_session_character(story.id, "도윤", "경비대원", "냉정")
+            test_engine.create_session_character_opinion(story.id, mira.id, doyun.id, "의심")
+            test_engine.create_session_character_opinion(story.id, doyun.id, mira.id, "경계")
+
+            async def always_mismatch_create(**kwargs):
+                nonlocal story_calls, char_calls
+                if kwargs.get("stream"):
+                    story_calls += 1
+                    attempt = story_calls
+                    return make_stream(
+                        [
+                            f'{{"contents":[{{"kind":"Narration","content":"시도 {attempt} 서술"}},',
+                            f'{{"kind":"Dialogue","speaker_name":"선원","speaker_id":{doyun.id},"content":"열쇠를 내놔라."}}],',
+                            f'"event_summary":"요약","new_world_situation":"변화","involved_character_ids":[{mira.id}]}}',
+                        ]
+                    )
+                char_calls += 1
+                raise AssertionError("Character update must not run when story creation fails.")
+
+            attach_fake_llm(
+                test_engine.local_model_service,
+                create=always_mismatch_create,
+                count_tokens=lambda text: len(text.encode("utf-8")),
+            )
+
+            events = [
+                event
+                async for event in test_engine.stream_story_creation(
+                    story.id,
+                    "선원들이 나타난다.",
+                )
+            ]
+            turns = test_engine.list_session_turns(session_narrative_id=story.id)
+            situation = test_engine.get_session_narrative(story.id).situation
+            return events, turns, situation
+
+    events, turns, situation = asyncio.run(run())
+
+    # Default max_retries=3 -> 4 total attempts:
+    # 3 `error_retry` events followed by `error_fail`, never emitting the mismatched Dialogue.
+    assert story_calls == 4
+    assert char_calls == 0
+    assert [event.type for event in events] == [
+        StreamQueueItemType.content,
+        StreamQueueItemType.error_retry,
+        StreamQueueItemType.content,
+        StreamQueueItemType.error_retry,
+        StreamQueueItemType.content,
+        StreamQueueItemType.error_retry,
+        StreamQueueItemType.content,
+        StreamQueueItemType.error_fail,
+    ]
+    assert all(
+        getattr(event.content, "kind", None) == "Narration"
+        for event in events
+        if event.type is StreamQueueItemType.content
+    )
+    assert turns == []
+    assert situation == "초기 상황"

@@ -31,6 +31,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat.chat_completion import Choice
+from openai.types.completion_usage import CompletionUsage
+
 from narrative_engine.config import (
     CHARACTER_UPDATE_MAX_TOKENS_CAP,
     MAX_TOKENS,
@@ -62,9 +66,18 @@ def _utc_now_iso() -> str:
 
 def _extract_schema_title(kwargs: dict[str, Any]) -> str:
     response_format = kwargs.get("response_format") or {}
-    schema = response_format.get("schema") if isinstance(response_format, dict) else None
-    if isinstance(schema, dict):
-        return str(schema.get("title", "Unknown"))
+    if not isinstance(response_format, dict):
+        return "Unknown"
+    json_schema = response_format.get("json_schema")
+    if isinstance(json_schema, dict):
+        schema = json_schema.get("schema")
+        if isinstance(schema, dict) and schema.get("title"):
+            return str(schema["title"])
+        if json_schema.get("name"):
+            return str(json_schema["name"])
+    schema = response_format.get("schema")
+    if isinstance(schema, dict) and schema.get("title"):
+        return str(schema["title"])
     return "Unknown"
 
 
@@ -77,19 +90,91 @@ def _safe_parse_json(raw_text: str) -> tuple[Any | None, bool]:
         return None, False
 
 
-def _make_token_counter(engine: NarrativeEngine) -> Callable[[str], int] | None:
-    llm = engine.local_model_service.llm
-    if llm is None or not hasattr(llm, "tokenize"):
+def _usage_to_dict(usage: Any) -> dict[str, Any] | None:
+    if usage is None:
         return None
+    if isinstance(usage, dict):
+        return usage
+    if hasattr(usage, "model_dump"):
+        return usage.model_dump(mode="json")
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    total_tokens = getattr(usage, "total_tokens", None)
+    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return None
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
 
-    def count_tokens(text: str) -> int:
-        return len(llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
 
-    return count_tokens
+def _extract_completion_fields(response: Any) -> tuple[str, dict[str, Any] | None] | None:
+    """Return ``(content, usage_dict)`` if ``response`` is a non-stream completion."""
+    if isinstance(response, dict):
+        choices = response.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        return str(message.get("content") or ""), _usage_to_dict(response.get("usage"))
+    choices = getattr(response, "choices", None)
+    if choices is not None:
+        raw_text = ""
+        if choices:
+            message = getattr(choices[0], "message", None)
+            content = getattr(message, "content", None) if message is not None else None
+            raw_text = str(content or "")
+        return raw_text, _usage_to_dict(getattr(response, "usage", None))
+    return None
+
+
+def _extract_chunk_fields(
+    chunk: Any,
+) -> tuple[str | None, str | None, str | None, int | None, dict[str, Any] | None, str | None]:
+    """Return ``(delta_content, id, model, created, usage_dict, finish_reason)`` for a stream chunk."""
+    if isinstance(chunk, dict):
+        choices = chunk.get("choices") or []
+        delta_content = choices[0].get("delta", {}).get("content") if choices else None
+        finish_reason = choices[0].get("finish_reason") if choices else None
+        return (
+            delta_content,
+            str(chunk["id"]) if chunk.get("id") else None,
+            str(chunk["model"]) if chunk.get("model") else None,
+            chunk["created"] if isinstance(chunk.get("created"), int) else None,
+            _usage_to_dict(chunk.get("usage")),
+            str(finish_reason) if finish_reason else None,
+        )
+
+    choices = getattr(chunk, "choices", None) or []
+    delta_content = None
+    finish_reason = None
+    if choices:
+        delta = getattr(choices[0], "delta", None)
+        delta_content = getattr(delta, "content", None) if delta is not None else None
+        finish_reason = getattr(choices[0], "finish_reason", None)
+    chunk_id = getattr(chunk, "id", None)
+    chunk_model = getattr(chunk, "model", None)
+    chunk_created = getattr(chunk, "created", None)
+    return (
+        delta_content,
+        str(chunk_id) if chunk_id else None,
+        str(chunk_model) if chunk_model else None,
+        chunk_created if isinstance(chunk_created, int) else None,
+        _usage_to_dict(getattr(chunk, "usage", None)),
+        str(finish_reason) if finish_reason else None,
+    )
+
+
+def _make_token_counter(
+    engine: NarrativeEngine,
+    *,
+    dry_run: bool = False,
+) -> Callable[[str], int] | None:
+    if dry_run:
+        return None
+    return engine.local_model_service.make_token_counter()
 
 
 class LLMCallRecorder:
-    """Wrap ``llm.create_chat_completion`` to capture prompts, timings, and responses."""
+    """Wrap ``client.chat.completions.create`` to capture prompts, timings, and responses."""
 
     def __init__(
         self,
@@ -97,9 +182,9 @@ class LLMCallRecorder:
         token_counter: Callable[[str], int] | None = None,
     ) -> None:
         self._engine = engine
-        self._llm = engine.local_model_service.llm
+        self._completions = engine.local_model_service.client.chat.completions
         self._token_counter = token_counter
-        self._original_create_chat_completion = None
+        self._original_create = None
         self._lock = threading.Lock()
         self._active_calls: list[dict[str, Any]] = []
         self._current_phase: str = "foreground"
@@ -107,15 +192,15 @@ class LLMCallRecorder:
         self._request_call_index: int = 0
 
     def attach(self) -> None:
-        if self._llm is None or self._original_create_chat_completion is not None:
+        if self._completions is None or self._original_create is not None:
             return
-        self._original_create_chat_completion = self._llm.create_chat_completion
-        self._llm.create_chat_completion = self._wrapped_create_chat_completion
+        self._original_create = self._completions.create
+        self._completions.create = self._wrapped_create  # type: ignore[method-assign]
 
     def detach(self) -> None:
-        if self._llm is not None and self._original_create_chat_completion is not None:
-            self._llm.create_chat_completion = self._original_create_chat_completion
-            self._original_create_chat_completion = None
+        if self._completions is not None and self._original_create is not None:
+            self._completions.create = self._original_create  # type: ignore[method-assign]
+            self._original_create = None
 
     def begin_request(self, phase: str = "foreground") -> None:
         with self._lock:
@@ -143,8 +228,15 @@ class LLMCallRecorder:
         except Exception:
             return None
 
-    def _wrapped_create_chat_completion(self, *args: Any, **kwargs: Any) -> Any:
-        assert self._original_create_chat_completion is not None
+    async def _count_tokens_async(self, text: str) -> int | None:
+        if not text:
+            return 0
+        if self._token_counter is None:
+            return None
+        return await asyncio.to_thread(self._count_tokens, text)
+
+    async def _wrapped_create(self, *args: Any, **kwargs: Any) -> Any:
+        assert self._original_create is not None
         messages = kwargs.get("messages")
         if messages is None and args:
             messages = args[0]
@@ -156,6 +248,12 @@ class LLMCallRecorder:
         prompt_text = "\n\n".join(m["content"] for m in messages_list)
         schema_title = _extract_schema_title(kwargs)
         is_stream = bool(kwargs.get("stream", False))
+        extra_body = kwargs.get("extra_body")
+        repeat_penalty = (
+            extra_body.get("repeat_penalty")
+            if isinstance(extra_body, dict) and "repeat_penalty" in extra_body
+            else kwargs.get("repeat_penalty")
+        )
 
         with self._lock:
             self._global_call_index += 1
@@ -164,7 +262,7 @@ class LLMCallRecorder:
             request_idx = self._request_call_index
             phase = self._current_phase
 
-        prompt_tokens = self._count_tokens(prompt_text)
+        prompt_tokens = await self._count_tokens_async(prompt_text)
         started_at_iso = _utc_now_iso()
         started_at = time.perf_counter()
 
@@ -177,7 +275,7 @@ class LLMCallRecorder:
             "started_at": started_at_iso,
             "max_tokens": kwargs.get("max_tokens"),
             "temperature": kwargs.get("temperature"),
-            "repeat_penalty": kwargs.get("repeat_penalty"),
+            "repeat_penalty": repeat_penalty,
             "messages": messages_list,
             "prompt_text": prompt_text,
             "prompt_chars": len(prompt_text),
@@ -186,14 +284,14 @@ class LLMCallRecorder:
 
         # For non-streaming calls (e.g. CharacterUpdateResponse, Summary), enable
         # streaming internally so we can measure exact TTFT (first_token_seconds)
-        # while transparently returning a standard non-streaming dict to the caller.
+        # while transparently returning a standard non-streaming ChatCompletion.
         call_kwargs = dict(kwargs)
         measure_non_stream_ttft = not is_stream
         if measure_non_stream_ttft:
             call_kwargs["stream"] = True
 
         try:
-            response = self._original_create_chat_completion(*args, **call_kwargs)
+            response = await self._original_create(*args, **call_kwargs)
         except Exception as exc:
             elapsed = time.perf_counter() - started_at
             base_record.update(
@@ -215,17 +313,15 @@ class LLMCallRecorder:
                 self._active_calls.append(base_record)
             raise
 
-        if isinstance(response, dict):
+        non_stream_fields = _extract_completion_fields(response)
+        if non_stream_fields is not None:
+            raw_text, usage = non_stream_fields
             elapsed = time.perf_counter() - started_at
-            choices = response.get("choices") or []
-            message = choices[0].get("message", {}) if choices else {}
-            raw_text = str(message.get("content") or "")
             parsed, is_valid_json = _safe_parse_json(raw_text)
-            usage = response.get("usage")
             output_tokens = (
                 int(usage["completion_tokens"])
                 if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int)
-                else self._count_tokens(raw_text)
+                else await self._count_tokens_async(raw_text)
             )
             if (
                 base_record["prompt_tokens"] is None
@@ -259,7 +355,7 @@ class LLMCallRecorder:
             return response
 
         if measure_non_stream_ttft:
-            # Consume internal stream to measure exact TTFT, then return a non-stream dict.
+            # Consume internal stream to measure exact TTFT, then return a ChatCompletion.
             chunks: list[str] = []
             first_token_seconds: float | None = None
             last_usage: dict[str, Any] | None = None
@@ -269,31 +365,35 @@ class LLMCallRecorder:
             last_created: int | None = None
             stream_error: str | None = None
             try:
-                for chunk in response:
-                    if isinstance(chunk, dict):
-                        if chunk.get("id"):
-                            last_id = str(chunk["id"])
-                        if chunk.get("model"):
-                            last_model = str(chunk["model"])
-                        if isinstance(chunk.get("created"), int):
-                            last_created = chunk["created"]
-                        if isinstance(chunk.get("usage"), dict):
-                            last_usage = chunk["usage"]
-                        choices = chunk.get("choices") or []
-                        if choices:
-                            if choices[0].get("finish_reason"):
-                                last_finish_reason = str(choices[0]["finish_reason"])
-                            delta_content = choices[0].get("delta", {}).get("content")
-                            if delta_content:
-                                if first_token_seconds is None:
-                                    first_token_seconds = time.perf_counter() - started_at
-                                chunks.append(str(delta_content))
+                async for chunk in response:
+                    (
+                        delta_content,
+                        chunk_id,
+                        chunk_model,
+                        chunk_created,
+                        chunk_usage,
+                        chunk_finish_reason,
+                    ) = _extract_chunk_fields(chunk)
+                    if chunk_id:
+                        last_id = chunk_id
+                    if chunk_model:
+                        last_model = chunk_model
+                    if chunk_created is not None:
+                        last_created = chunk_created
+                    if chunk_usage is not None:
+                        last_usage = chunk_usage
+                    if chunk_finish_reason:
+                        last_finish_reason = chunk_finish_reason
+                    if delta_content:
+                        if first_token_seconds is None:
+                            first_token_seconds = time.perf_counter() - started_at
+                        chunks.append(str(delta_content))
             except Exception as exc:
                 stream_error = f"{type(exc).__name__}: {exc}"
                 elapsed = time.perf_counter() - started_at
                 raw_text = "".join(chunks)
                 parsed, is_valid_json = _safe_parse_json(raw_text)
-                output_tokens = self._count_tokens(raw_text)
+                output_tokens = await self._count_tokens_async(raw_text)
                 base_record.update(
                     {
                         "elapsed_seconds": round(elapsed, 6),
@@ -328,7 +428,7 @@ class LLMCallRecorder:
                 int(last_usage["completion_tokens"])
                 if isinstance(last_usage, dict)
                 and isinstance(last_usage.get("completion_tokens"), int)
-                else self._count_tokens(raw_text)
+                else await self._count_tokens_async(raw_text)
             )
             if (
                 base_record["prompt_tokens"] is None
@@ -364,42 +464,56 @@ class LLMCallRecorder:
             with self._lock:
                 self._active_calls.append(base_record)
 
-            assembled_response: dict[str, Any] = {
-                "id": last_id or f"chatcmpl-bench-{global_idx}",
-                "object": "chat.completion",
-                "created": last_created if last_created is not None else int(time.time()),
-                "model": last_model or "",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": raw_text},
-                        "finish_reason": last_finish_reason or "stop",
-                    }
-                ],
-            }
-            if last_usage is not None:
-                assembled_response["usage"] = last_usage
-            return assembled_response
+            usage_obj = None
+            if (
+                isinstance(last_usage, dict)
+                and isinstance(last_usage.get("prompt_tokens"), int)
+                and isinstance(last_usage.get("completion_tokens"), int)
+            ):
+                p_tok = last_usage["prompt_tokens"]
+                c_tok = last_usage["completion_tokens"]
+                usage_obj = CompletionUsage(
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=last_usage.get("total_tokens", p_tok + c_tok),
+                )
 
-        # Streaming generator response
-        def stream_wrapper():
+            finish_reason = (
+                last_finish_reason
+                if last_finish_reason in {"stop", "length", "tool_calls", "content_filter", "function_call"}
+                else "stop"
+            )
+            return ChatCompletion(
+                id=last_id or f"chatcmpl-bench-{global_idx}",
+                object="chat.completion",
+                created=last_created if last_created is not None else int(time.time()),
+                model=last_model or str(kwargs.get("model", "local-model")),
+                choices=[
+                    Choice(
+                        index=0,
+                        message=ChatCompletionMessage(role="assistant", content=raw_text),
+                        finish_reason=finish_reason,  # type: ignore[arg-type]
+                    )
+                ],
+                usage=usage_obj,
+            )
+
+        # Streaming async generator response
+        async def stream_wrapper():
             chunks: list[str] = []
             first_token_seconds: float | None = None
             last_usage: dict[str, Any] | None = None
             completed_naturally = False
             stream_error: str | None = None
             try:
-                for chunk in response:
-                    if isinstance(chunk, dict):
-                        if isinstance(chunk.get("usage"), dict):
-                            last_usage = chunk["usage"]
-                        choices = chunk.get("choices") or []
-                        if choices:
-                            delta_content = choices[0].get("delta", {}).get("content")
-                            if delta_content:
-                                if first_token_seconds is None:
-                                    first_token_seconds = time.perf_counter() - started_at
-                                chunks.append(str(delta_content))
+                async for chunk in response:
+                    delta_content, _, _, _, chunk_usage, _ = _extract_chunk_fields(chunk)
+                    if chunk_usage is not None:
+                        last_usage = chunk_usage
+                    if delta_content:
+                        if first_token_seconds is None:
+                            first_token_seconds = time.perf_counter() - started_at
+                        chunks.append(str(delta_content))
                     yield chunk
                 completed_naturally = True
             except GeneratorExit:
@@ -416,7 +530,7 @@ class LLMCallRecorder:
                     int(last_usage["completion_tokens"])
                     if isinstance(last_usage, dict)
                     and isinstance(last_usage.get("completion_tokens"), int)
-                    else self._count_tokens(raw_text)
+                    else await self._count_tokens_async(raw_text)
                 )
                 if (
                     base_record["prompt_tokens"] is None
@@ -1836,16 +1950,12 @@ async def run_benchmark(
     initial_language = packs[0].language if packs else "en"
     languages_in_run = sorted({pack.language for pack in packs})
 
-    # In dry-run mode without an explicit engine_override, avoid loading Llama.
-    orig_llama = None
+    # In dry-run mode without an explicit engine_override, avoid downloading models or starting llama-server.
     orig_resolve_model = None
     if dry_run and engine_override is None:
         import narrative_engine.engine as engine_module
-        import narrative_engine.services.local_model_service as lms_module
 
-        orig_llama = lms_module.Llama
         orig_resolve_model = engine_module.resolve_model_path
-        lms_module.Llama = lambda **kwargs: None  # type: ignore[assignment]
         engine_module.resolve_model_path = lambda **kwargs: "dry-run-model.gguf"  # type: ignore[assignment]
 
     try:
@@ -1863,20 +1973,24 @@ async def run_benchmark(
                 max_tokens=max_tokens,
                 language=initial_language,
             )
-            await engine.initialize()
+            if dry_run:
+                engine.database.migrate()
+            else:
+                await engine.initialize()
             owns_engine = True
         engine_init_seconds = time.perf_counter() - init_started
     finally:
-        if orig_llama is not None:
+        if orig_resolve_model is not None:
             import narrative_engine.engine as engine_module
-            import narrative_engine.services.local_model_service as lms_module
 
-            lms_module.Llama = orig_llama
             engine_module.resolve_model_path = orig_resolve_model
 
     summary_controller = SummaryRatioController(engine)
     summary_controller.attach()
-    token_counter = _make_token_counter(engine)
+    token_counter = _make_token_counter(
+        engine,
+        dry_run=dry_run and engine_override is None,
+    )
     recorder = LLMCallRecorder(engine, token_counter=token_counter)
     recorder.attach()
 

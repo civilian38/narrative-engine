@@ -14,22 +14,23 @@ from benchmarks.run_benchmark import run_benchmark, seed_scenario_pack, set_engi
 from benchmarks.scenarios import ALL_SCENARIO_PACKS, validate_scenario_pack
 from narrative_engine.engine import NarrativeEngine
 from narrative_engine.prompts import resolve_prompt_pack
+from tests._fake_llm import (
+    extract_schema_title,
+    make_completion,
+    make_stream,
+    patch_llama_server,
+)
 
 
-class FakeLlama:
-    """Minimal mock Llama client returning valid schema-constrained JSON responses."""
+class FakeLlamaServer:
+    """Minimal mock llama-server OpenAI client returning valid schema-constrained JSON responses."""
 
-    def __init__(self, n_ctx_value: int = 32768) -> None:
-        self._n_ctx = n_ctx_value
+    def __init__(self) -> None:
         self._call_counter = 0
 
-    def n_ctx(self) -> int:
-        return self._n_ctx
-
-    def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True) -> list[int]:
-        # Simple deterministic byte-chunk token count approximation for tests.
-        text = data.decode("utf-8", errors="ignore")
-        return list(range(max(1, len(text) // 3)))
+    def count_tokens(self, text: str) -> int:
+        # Simple deterministic token count approximation for tests.
+        return max(1, len(text) // 3)
 
     @staticmethod
     def _extract_first_character(prompt: str) -> tuple[str, int]:
@@ -50,7 +51,7 @@ class FakeLlama:
             for name, cid in re.findall(r"([가-힣A-Za-z0-9_]+)\(id:(\d+)\)", tail)
         ]
 
-    def create_chat_completion(
+    async def create(
         self,
         *,
         messages: list[dict[str, str]],
@@ -59,7 +60,7 @@ class FakeLlama:
         **kwargs: Any,
     ) -> Any:
         prompt = "\n".join(m.get("content", "") for m in messages)
-        schema_title = response_format.get("schema", {}).get("title", "")
+        schema_title = extract_schema_title({"response_format": response_format})
         allowed_pairs = self._extract_allowed_pairs(prompt)
 
         if schema_title == "StoryCreationResponse":
@@ -104,20 +105,16 @@ class FakeLlama:
             raise AssertionError(f"Unexpected schema_title: {schema_title}")
 
         text = json.dumps(payload, ensure_ascii=False)
+        usage = {
+            "prompt_tokens": max(1, len(prompt) // 3),
+            "completion_tokens": max(1, len(text) // 3),
+        }
         if stream:
             midpoint = max(1, len(text) // 2)
             chunks = [text[:midpoint], text[midpoint:]]
+            return make_stream(chunks, usage=usage)
 
-            def _gen():
-                for part in chunks:
-                    yield {"choices": [{"delta": {"content": part}}]}
-
-            return _gen()
-
-        return {
-            "choices": [{"message": {"content": text}}],
-            "usage": {"prompt_tokens": len(prompt) // 3, "completion_tokens": len(text) // 3},
-        }
+        return make_completion(text, usage=usage)
 
 
 def test_all_10_scenario_packs_pass_validation() -> None:
@@ -147,10 +144,7 @@ def test_all_10_scenario_packs_pass_validation() -> None:
 
 
 def test_seed_all_10_packs_and_build_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "narrative_engine.services.local_model_service.Llama",
-        lambda **kwargs: None,
-    )
+    patch_llama_server(monkeypatch)
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
         lambda **kwargs: str(tmp_path / "dummy.gguf"),
@@ -191,10 +185,11 @@ def test_benchmark_runner_records_prompts_timings_responses_and_db_reflection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_llm = FakeLlama()
-    monkeypatch.setattr(
-        "narrative_engine.services.local_model_service.Llama",
-        lambda **kwargs: fake_llm,
+    fake_server = FakeLlamaServer()
+    patch_llama_server(
+        monkeypatch,
+        create=fake_server.create,
+        count_tokens=fake_server.count_tokens,
     )
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
@@ -287,18 +282,18 @@ def test_per_pack_summary_triggers_on_ko_and_en_summary_packs_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Approximate Gemma-4 token density (~0.62 tok/char KO, ~0.24 tok/char EN)
-    class CalibratedFakeLlama(FakeLlama):
-        def tokenize(self, data: bytes, add_bos: bool = True, special: bool = True) -> list[int]:
-            text = data.decode("utf-8", errors="ignore")
+    class CalibratedFakeLlamaServer(FakeLlamaServer):
+        def count_tokens(self, text: str) -> int:
             non_ascii = sum(1 for ch in text if ord(ch) > 127)
             ascii_cnt = len(text) - non_ascii
             est = int(non_ascii * 1.1 + ascii_cnt * 0.25) + 40
-            return list(range(max(1, est)))
+            return max(1, est)
 
-    fake_llm = CalibratedFakeLlama()
-    monkeypatch.setattr(
-        "narrative_engine.services.local_model_service.Llama",
-        lambda **kwargs: fake_llm,
+    fake_server = CalibratedFakeLlamaServer()
+    patch_llama_server(
+        monkeypatch,
+        create=fake_server.create,
+        count_tokens=fake_server.count_tokens,
     )
     monkeypatch.setattr(
         "narrative_engine.engine.resolve_model_path",
