@@ -5,6 +5,7 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_WORLD_SITUATION_LENGTH
 from .template_character import TemplateCharacterList
 from .session_narrative import SessionNarrativeListBase
 
@@ -13,7 +14,7 @@ class TemplateNarrativeBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     template_description: str | None = None
     world_description: str
-    initial_situation: str
+    initial_situation: str = Field(max_length=MAX_WORLD_SITUATION_LENGTH)
 
 
 class TemplateNarrativeCreate(TemplateNarrativeBase):
@@ -29,7 +30,10 @@ class TemplateNarrativeUpdate(BaseModel):
         max_length=100,
     )
     world_description: str | None = None
-    initial_situation: str | None = None
+    initial_situation: str | None = Field(
+        default=None,
+        max_length=MAX_WORLD_SITUATION_LENGTH,
+    )
     template_description: str | None = None
 
     @field_validator(

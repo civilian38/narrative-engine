@@ -5,8 +5,11 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_MEMORY_LENGTH
+
+
 class SessionCharacterMemoryBase(BaseModel):
-    memory: str = Field(min_length=1)
+    memory: str = Field(min_length=1, max_length=MAX_MEMORY_LENGTH)
 
 
 class SessionCharacterMemoryCreate(SessionCharacterMemoryBase):
@@ -24,7 +27,11 @@ class SessionCharacterMemoryCreate(SessionCharacterMemoryBase):
 class SessionCharacterMemoryUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    memory: str | None = Field(default=None, min_length=1)
+    memory: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_MEMORY_LENGTH,
+    )
 
     @field_validator("memory")
     @classmethod

@@ -2,8 +2,14 @@
 
 import asyncio
 import json
+import sys
 import time
 
+from narrative_engine.config import (
+    CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    SUMMARY_TARGET_CONTEXT_RATIO,
+    SUMMARY_TRIGGER_CONTEXT_RATIO,
+)
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
@@ -14,14 +20,29 @@ from narrative_engine.domain.models import (
     SessionNarrative,
     SessionTurn,
 )
-from narrative_engine.services.local_model_service import (
+from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
 from narrative_engine.engine import NarrativeEngine
+from narrative_engine.exceptions import ResourceNotFoundError
+from narrative_engine.prompts import (
+    CharacterMemorySummaryInput,
+    PromptBuilder,
+    TurnMemoryPairInput,
+    resolve_prompt_pack,
+)
 
 MODEL_REPO_ID = "unsloth/gemma-4-E4B-it-GGUF"
 MODEL_FILENAME = "gemma-4-E4B-it-Q8_0.gguf"
 MODEL_REVISION = "main"
+
+# main.py 데모 세션(5턴)에서도 요약 파이프라인이 실제로 트리거되도록 낮춘 비율
+DEMO_SUMMARY_TRIGGER_RATIO = 0.05
+DEMO_SUMMARY_TARGET_RATIO = 0.01
+
+SUMMARY_SCHEMA_TITLES = frozenset(
+    {"StorySummaryResponse", "CharacterMemorySummaryResponse"}
+)
 
 def print_json_block(title: str, value: object) -> None:
     """Print a titled JSON value in a readable, Unicode-preserving format."""
@@ -227,29 +248,652 @@ def print_database_results(
     if not updated_character_ids:
         print("이번 턴의 캐릭터 기억 저장 결과가 없습니다.")
     else:
+        accumulated_memories_by_character = {
+            character_id: len(
+                engine.list_session_character_memories_for_character(character_id)
+            )
+            for character_id in sorted(updated_character_ids)
+        }
         print_json_block(
             "캐릭터 업데이트 DB 저장 요약",
             {
                 "updated_character_count": len(updated_character_ids),
                 "memory_rows_for_this_turn": len(memories),
+                "accumulated_memory_counts_by_character_id": accumulated_memories_by_character,
                 "new_or_changed_opinion_count": changed_opinion_count,
             },
         )
 
 
-def main(
+def make_token_counter(engine: NarrativeEngine):
+    """Build a token counter backed by the loaded local Llama tokenizer."""
+    llm = engine.local_model_service.llm
+
+    def count_tokens(text: str) -> int:
+        return len(llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
+
+    return count_tokens
+
+
+def print_prompt_token_diagnostics(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    title: str = "다음 턴 프롬프트 토큰 크기 및 압축 진단",
+) -> None:
+    """Measure next-turn story and character-update prompt tokens via PromptBuilder helpers."""
+    llm_service = engine.local_model_service.llm_service
+    builder = llm_service.prompt_builder
+    token_counter = make_token_counter(engine)
+    n_ctx = engine.local_model_service.llm.n_ctx()
+    story_max_output_tokens = engine.local_model_service.max_tokens
+    character_max_output_tokens = min(
+        engine.local_model_service.max_tokens,
+        CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    )
+    trigger_tokens = int(n_ctx * SUMMARY_TRIGGER_CONTEXT_RATIO)
+    target_tokens = int(n_ctx * SUMMARY_TARGET_CONTEXT_RATIO)
+
+    try:
+        story_input = llm_service.load_story_prompt_input(session_narrative_id)
+    except ResourceNotFoundError:
+        print(f"\n--- 프롬프트 토큰 진단 실패: SessionNarrative id={session_narrative_id} 없음 ---")
+        return
+
+    current_story_cutoff_index = story_input.narrative.story_cutoff_index
+    story_prompt_tokens = builder.count_story_prompt_tokens(
+        story_input,
+        token_counter,
+    )
+    story_projected_tokens = builder.estimate_story_projected_tokens(
+        story_input,
+        token_counter,
+        n_ctx=n_ctx,
+        max_output_tokens=story_max_output_tokens,
+    )
+    target_story_cutoff = builder.find_target_story_cutoff_index(
+        story_input,
+        token_counter,
+        target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
+        n_ctx=n_ctx,
+        max_output_tokens=story_max_output_tokens,
+    )
+
+    character_reports = []
+    for character in story_input.characters:
+        update_input = llm_service.load_character_update_prompt_input(character.id)
+        char_prompt_tokens = builder.count_character_update_prompt_tokens(
+            update_input,
+            token_counter,
+        )
+        char_projected_tokens = builder.estimate_character_update_projected_tokens(
+            update_input,
+            token_counter,
+            n_ctx=n_ctx,
+            max_output_tokens=character_max_output_tokens,
+        )
+        target_memory_cutoff = builder.find_target_character_memory_cutoff_index(
+            update_input,
+            token_counter,
+            target_context_ratio=SUMMARY_TARGET_CONTEXT_RATIO,
+            n_ctx=n_ctx,
+            max_output_tokens=character_max_output_tokens,
+        )
+        character_reports.append(
+            {
+                "character_id": character.id,
+                "name": character.name,
+                "prompt_tokens": char_prompt_tokens,
+                "projected_tokens": char_projected_tokens,
+                "projected_ratio": round(char_projected_tokens / n_ctx, 4),
+                "exceeds_trigger": char_projected_tokens >= trigger_tokens,
+                "current_memory_cutoff_index": character.memory_cutoff_index,
+                "target_memory_cutoff_index": target_memory_cutoff,
+            }
+        )
+
+    print_json_block(
+        title,
+        {
+            "n_ctx": n_ctx,
+            "trigger_context_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
+            "trigger_tokens": trigger_tokens,
+            "target_context_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
+            "target_tokens": target_tokens,
+            "story_prompt": {
+                "prompt_tokens": story_prompt_tokens,
+                "projected_tokens": story_projected_tokens,
+                "projected_ratio": round(story_projected_tokens / n_ctx, 4),
+                "exceeds_trigger": story_projected_tokens >= trigger_tokens,
+                "current_story_cutoff_index": current_story_cutoff_index,
+                "target_story_cutoff_index": target_story_cutoff,
+            },
+            "character_update_prompts": character_reports,
+        },
+    )
+
+
+def print_character_memory_summary_prompt_preview(
+    engine: NarrativeEngine,
+    session_character_id: int,
+    target_turn_index: int,
+    *,
+    n_ctx_override: int | None = None,
+    max_output_tokens: int | None = None,
+    title: str = "캐릭터 기억 요약 프롬프트 미리보기",
+) -> None:
+    """Build and print a character memory summary prompt using the engine's DB and tokenizer."""
+    llm_service = engine.local_model_service.llm_service
+    token_counter = make_token_counter(engine)
+    effective_n_ctx = (
+        engine.local_model_service.llm.n_ctx()
+        if n_ctx_override is None
+        else n_ctx_override
+    )
+    effective_max_output = (
+        min(engine.local_model_service.max_tokens, CHARACTER_UPDATE_MAX_TOKENS_CAP)
+        if max_output_tokens is None
+        else max_output_tokens
+    )
+    prompt = llm_service.create_character_memory_summary_prompt(
+        session_character_id,
+        target_turn_index=target_turn_index,
+        token_counter=token_counter,
+        n_ctx=effective_n_ctx,
+        max_output_tokens=effective_max_output,
+    )
+    prompt_tokens = token_counter(prompt)
+    print(
+        f"\n========== [{title} | character_id={session_character_id} | "
+        f"target_turn={target_turn_index} | {prompt_tokens} tokens / n_ctx={effective_n_ctx}] =========="
+    )
+    print(prompt)
+    print("=" * 72)
+
+
+def test_character_memory_summary_prompt(language: str = "ko") -> None:
+    """Print assembled character memory summary prompts (normal & n_ctx-overflow) without loading a GGUF model."""
+    pack = resolve_prompt_pack(language=language)
+    builder = PromptBuilder(pack)
+
+    sample_input = CharacterMemorySummaryInput(
+        character_id=1,
+        character_name="미라",
+        background_description="항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있다.",
+        memory_cutoff_index=3,
+        pre_cutoff_memory_summary=(
+            "사흘째 꺼진 등대와 정체불명의 배 때문에 불안하던 차에 왕실 경비대원 도윤이 "
+            "동행을 제안해 안도감을 느꼈고, 옛 북부 항로 문양이 새겨진 황동 열쇠를 발견하며 "
+            "도윤을 든든한 동료로 신뢰하게 되었다."
+        ),
+        turn_pairs=(
+            TurnMemoryPairInput(
+                turn_index=0,
+                event_summary="북쪽 선착장에 깃발 없는 배가 정박했고, 미라와 도윤이 합류해 등대 쪽을 함께 조사하기로 했다.",
+                memory="사흘째 꺼진 등대 때문에 불안했는데, 왕실 경비대원인 도윤이 먼저 합류를 제안해 큰 안도감을 느꼈다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=1,
+                event_summary="미라가 등대 계단 아래에서 항로 문양이 새겨진 황동 열쇠를 발견해 챙겼고, 도윤이 그 문양을 확인했다.",
+                memory="옛 항로 문양이 새겨진 황동 열쇠를 손에 쥐자 등대 아래 숨겨진 진실에 가까워진 기분이 들었다. 도윤도 수사에 진심인 듯 보였다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=2,
+                event_summary="미라가 황동 열쇠를 꺼내 보였고, 도윤은 입구의 젖은 발자국을 살핀 뒤 아래쪽 통로를 확인하자고 제안했다.",
+                memory="도윤이 젖은 발자국과 밀물 시간까지 챙겨주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 확신했다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=3,
+                event_summary="미라와 도윤이 등대 지하 계단으로 내려갔고, 지하 수로 너머에서 낯선 사람들의 목소리가 들렸다.",
+                memory="어두운 지하 수로에서 낯선 목소리가 들려 등골이 서늘했지만, 도윤이 앞장서서 나를 보호하려 한다고 느껴 열쇠를 더 단단히 쥐었다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=4,
+                event_summary="수로 너머 선원들이 도윤의 이름을 부르며 열쇠 인계를 요구했고, 도윤이 미라 앞을 막아서며 열쇠를 내놓으라 했다.",
+                memory="믿었던 도윤이 밀수 조직과 한패였다는 사실에 큰 배신감과 충격을 받았고, 이제 누구도 쉽게 믿어선 안 된다고 깨달았다.",
+            ),
+            TurnMemoryPairInput(
+                turn_index=5,
+                event_summary="미라가 안개 낀 비상 수로 쪽으로 몸을 던져 도주했고, 떨어뜨린 지도 조각 하나가 선원들의 손에 넘어갔다.",
+                memory="간신히 빠져나왔지만 북부 항로 일부가 적힌 지도 조각을 잃어버려 불안하다. 열쇠를 지키며 도윤보다 먼저 지하 수로의 끝을 찾아야 한다.",
+            ),
+        ),
+    )
+
+    full_prompt = builder.build_character_memory_summary_prompt(
+        sample_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=32768,
+    )
+    print(f"\n========== [CASE 1: 기본 (전체 턴 포함) | {len(full_prompt)} chars] ==========")
+    print(full_prompt)
+
+    tight_n_ctx = len(full_prompt) + builder.calculate_context_safety_margin(len(full_prompt)) - 10
+    overflow_prompt = builder.build_character_memory_summary_prompt(
+        sample_input,
+        target_turn_index=5,
+        token_counter=len,
+        n_ctx=tight_n_ctx,
+        max_output_tokens=0,
+    )
+    print(
+        f"\n========== [CASE 2: N_CTX 초과 폴백 (기존 요약 + 최근 턴 최대 포함) | "
+        f"{len(overflow_prompt)} chars / tight_n_ctx={tight_n_ctx}] =========="
+    )
+    print(overflow_prompt)
+    print("=" * 72)
+
+
+def format_raw_model_output(raw_text: str) -> tuple[str, bool]:
+    """Pretty-print raw JSON text, returning ``(text, is_valid_json)``."""
+    if not raw_text:
+        return "(빈 응답)", False
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return raw_text, False
+
+    return json.dumps(parsed, ensure_ascii=False, indent=2), True
+
+
+def _extract_schema_title(kwargs: dict) -> str:
+    response_format = kwargs.get("response_format") or {}
+    schema = response_format.get("schema") if isinstance(response_format, dict) else None
+    if isinstance(schema, dict):
+        return str(schema.get("title", "Unknown"))
+    return "Unknown"
+
+
+def attach_prompt_printer(engine: NarrativeEngine) -> None:
+    """Wrap the local LLM call so every prompt sent to the model is printed."""
+    llm = engine.local_model_service.llm
+    token_counter = make_token_counter(engine)
+    original_create_chat_completion = llm.create_chat_completion
+    call_count = 0
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        messages = kwargs.get("messages")
+        if messages is None and args:
+            messages = args[0]
+
+        schema_title = _extract_schema_title(kwargs)
+        total_prompt_tokens = sum(
+            token_counter(message.get("content", ""))
+            for message in (messages or [])
+        )
+
+        print(
+            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title} | "
+            f"{total_prompt_tokens} tokens] =========="
+        )
+        for message in messages or []:
+            role = message.get("role", "unknown")
+            content = message.get("content", "")
+            print(f"[role={role}]\n{content}")
+        print("=" * 64)
+
+        return original_create_chat_completion(*args, **kwargs)
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+
+
+def attach_raw_output_printer(engine: NarrativeEngine) -> None:
+    """Wrap the local LLM call so every raw model output is formatted and printed."""
+    llm = engine.local_model_service.llm
+    token_counter = make_token_counter(engine)
+    original_create_chat_completion = llm.create_chat_completion
+    call_count = 0
+
+    def print_raw_output(
+        call_index: int,
+        schema_title: str,
+        mode: str,
+        raw_text: str,
+    ) -> None:
+        formatted_text, is_valid_json = format_raw_model_output(raw_text)
+        output_tokens = token_counter(raw_text) if raw_text else 0
+        format_note = "" if is_valid_json else " | raw (invalid JSON)"
+        print(
+            f"\n========== [LLM Raw 출력 #{call_index} | {schema_title} | "
+            f"{mode} | {output_tokens} tokens{format_note}] =========="
+        )
+        print(formatted_text)
+        print("=" * 64)
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        current_call = call_count
+        schema_title = _extract_schema_title(kwargs)
+
+        response = original_create_chat_completion(*args, **kwargs)
+
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            message = choices[0].get("message", {}) if choices else {}
+            raw_text = message.get("content") or ""
+            print_raw_output(current_call, schema_title, "non-stream", raw_text)
+            return response
+
+        def stream_wrapper():
+            chunks: list[str] = []
+            try:
+                for chunk in response:
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        content = choices[0].get("delta", {}).get("content")
+                        if content is not None:
+                            chunks.append(content)
+                    yield chunk
+            finally:
+                print_raw_output(
+                    current_call,
+                    schema_title,
+                    "stream",
+                    "".join(chunks),
+                )
+
+        return stream_wrapper()
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+
+
+def enable_demo_summary_trigger(
+    engine: NarrativeEngine,
+    *,
+    trigger_ratio: float = DEMO_SUMMARY_TRIGGER_RATIO,
+    target_ratio: float = DEMO_SUMMARY_TARGET_RATIO,
+) -> None:
+    """Lower summary trigger/target ratios so the short demo session triggers compaction."""
+    llm_service = engine.local_model_service.llm_service
+    original_find_story_cutoff = llm_service.find_target_story_summary_cutoff_index
+    original_find_memory_cutoff = llm_service.find_target_character_memory_cutoff_index
+
+    def wrapped_find_story_cutoff(
+        session_narrative_id,
+        n_ctx,
+        token_counter,
+        target_ratio_arg=target_ratio,
+        trigger_ratio_arg=trigger_ratio,
+        **kwargs,
+    ):
+        return original_find_story_cutoff(
+            session_narrative_id,
+            n_ctx,
+            token_counter,
+            target_ratio=target_ratio_arg,
+            trigger_ratio=trigger_ratio_arg,
+            **kwargs,
+        )
+
+    def wrapped_find_memory_cutoff(
+        session_character_id,
+        n_ctx,
+        token_counter,
+        target_ratio_arg=target_ratio,
+        trigger_ratio_arg=trigger_ratio,
+        **kwargs,
+    ):
+        return original_find_memory_cutoff(
+            session_character_id,
+            n_ctx,
+            token_counter,
+            target_ratio=target_ratio_arg,
+            trigger_ratio=trigger_ratio_arg,
+            **kwargs,
+        )
+
+    llm_service.find_target_story_summary_cutoff_index = wrapped_find_story_cutoff
+    llm_service.find_target_character_memory_cutoff_index = wrapped_find_memory_cutoff
+
+
+def attach_summary_observer(engine: NarrativeEngine) -> None:
+    """Log summary prompts, raw LLM outputs, and DB persistence results as summaries run."""
+    llm = engine.local_model_service.llm
+    llm_service = engine.local_model_service.llm_service
+    token_counter = make_token_counter(engine)
+
+    original_create_chat_completion = llm.create_chat_completion
+    original_push_story_summary = llm_service.push_story_summary_result
+    original_push_memory_summary = llm_service.push_character_memory_summary_result
+    summary_call_count = 0
+
+    def wrapped_create_chat_completion(*args, **kwargs):
+        nonlocal summary_call_count
+        schema_title = _extract_schema_title(kwargs)
+        if schema_title not in SUMMARY_SCHEMA_TITLES:
+            return original_create_chat_completion(*args, **kwargs)
+
+        summary_call_count += 1
+        current_call = summary_call_count
+        summary_label = (
+            "스토리 요약"
+            if schema_title == "StorySummaryResponse"
+            else "캐릭터 기억 요약"
+        )
+
+        messages = kwargs.get("messages")
+        if messages is None and args:
+            messages = args[0]
+
+        prompt_tokens = sum(
+            token_counter(message.get("content", ""))
+            for message in (messages or [])
+        )
+        print(
+            f"\n========== [요약 프롬프트 #{current_call} | {summary_label} "
+            f"({schema_title}) | {prompt_tokens} tokens] =========="
+        )
+        for message in messages or []:
+            role = message.get("role", "unknown")
+            content = message.get("content", "")
+            print(f"[role={role}]\n{content}")
+        print("=" * 72)
+
+        started_at = time.perf_counter()
+        response = original_create_chat_completion(*args, **kwargs)
+        elapsed = time.perf_counter() - started_at
+
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+            message = choices[0].get("message", {}) if choices else {}
+            raw_text = message.get("content") or ""
+            formatted_text, is_valid_json = format_raw_model_output(raw_text)
+            output_tokens = token_counter(raw_text) if raw_text else 0
+            char_len_note = ""
+            if is_valid_json:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("new_summary"), str):
+                    char_len_note = f" | new_summary={len(parsed['new_summary'])} chars"
+            format_note = "" if is_valid_json else " | raw (invalid JSON)"
+            print(
+                f"\n========== [요약 LLM 생성 값 #{current_call} | {summary_label} "
+                f"({schema_title}) | {output_tokens} tokens{char_len_note} | "
+                f"{elapsed:.3f}초{format_note}] =========="
+            )
+            print(formatted_text)
+            print("=" * 72)
+
+        return response
+
+    def wrapped_push_story_summary(
+        session_narrative_id: int,
+        story_cutoff_index: int,
+        summary_result,
+    ):
+        persisted = original_push_story_summary(
+            session_narrative_id,
+            story_cutoff_index,
+            summary_result,
+        )
+        print_json_block(
+            f"스토리 요약 검증 통과 및 DB 저장 완료 "
+            f"(SessionNarrative id={session_narrative_id})",
+            {
+                "session_narrative_id": persisted.id,
+                "story_cutoff_index": persisted.story_cutoff_index,
+                "summary_length": len(persisted.pre_cutoff_story_summary or ""),
+                "pre_cutoff_story_summary": persisted.pre_cutoff_story_summary,
+            },
+        )
+        return persisted
+
+    def wrapped_push_memory_summary(
+        character_id: int,
+        memory_cutoff_index: int,
+        summary_result,
+    ):
+        persisted = original_push_memory_summary(
+            character_id,
+            memory_cutoff_index,
+            summary_result,
+        )
+        print_json_block(
+            f"캐릭터 기억 요약 검증 통과 및 DB 저장 완료 "
+            f"(SessionCharacter id={character_id}, name={persisted.name})",
+            {
+                "character_id": persisted.id,
+                "character_name": persisted.name,
+                "memory_cutoff_index": persisted.memory_cutoff_index,
+                "summary_length": len(persisted.pre_cutoff_memory_summary or ""),
+                "pre_cutoff_memory_summary": persisted.pre_cutoff_memory_summary,
+            },
+        )
+        return persisted
+
+    llm.create_chat_completion = wrapped_create_chat_completion
+    llm_service.push_story_summary_result = wrapped_push_story_summary
+    llm_service.push_character_memory_summary_result = wrapped_push_memory_summary
+
+
+def snapshot_compaction_state(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+) -> dict[str, object]:
+    """Capture current story/character cutoff indices and pre-cutoff summaries from DB."""
+    narrative = engine.get_session_narrative(session_narrative_id)
+    characters = {}
+    for char_item in engine.list_session_characters(
+        session_narrative_id=session_narrative_id
+    ):
+        character = engine.get_session_character(char_item.id)
+        characters[character.id] = {
+            "name": character.name,
+            "memory_cutoff_index": character.memory_cutoff_index,
+            "pre_cutoff_memory_summary": character.pre_cutoff_memory_summary,
+        }
+    return {
+        "story_cutoff_index": narrative.story_cutoff_index,
+        "pre_cutoff_story_summary": narrative.pre_cutoff_story_summary,
+        "characters": characters,
+    }
+
+
+def print_summary_database_results(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    before_state: dict[str, object],
+) -> None:
+    """Re-query DB after summary tasks finish and print before/after summary records."""
+    after_state = snapshot_compaction_state(engine, session_narrative_id)
+    before_characters = before_state["characters"]
+    after_characters = after_state["characters"]
+
+    story_changed = (
+        before_state["story_cutoff_index"] != after_state["story_cutoff_index"]
+        or before_state["pre_cutoff_story_summary"] != after_state["pre_cutoff_story_summary"]
+    )
+
+    character_diffs = []
+    for char_id, after_char in sorted(after_characters.items()):
+        before_char = before_characters.get(char_id, {})
+        changed = (
+            before_char.get("memory_cutoff_index") != after_char["memory_cutoff_index"]
+            or before_char.get("pre_cutoff_memory_summary")
+            != after_char["pre_cutoff_memory_summary"]
+        )
+        character_diffs.append(
+            {
+                "character_id": char_id,
+                "name": after_char["name"],
+                "updated": changed,
+                "before_memory_cutoff_index": before_char.get("memory_cutoff_index"),
+                "after_memory_cutoff_index": after_char["memory_cutoff_index"],
+                "before_summary": before_char.get("pre_cutoff_memory_summary"),
+                "after_summary": after_char["pre_cutoff_memory_summary"],
+                "after_summary_length": len(after_char["pre_cutoff_memory_summary"] or ""),
+            }
+        )
+
+    print("\n========== DB 재조회: 요약 전/후 비교 및 저장 결과 ==========")
+    print_json_block(
+        "스토리 요약 DB 반영 비교",
+        {
+            "session_narrative_id": session_narrative_id,
+            "updated": story_changed,
+            "before_story_cutoff_index": before_state["story_cutoff_index"],
+            "after_story_cutoff_index": after_state["story_cutoff_index"],
+            "before_summary": before_state["pre_cutoff_story_summary"],
+            "after_summary": after_state["pre_cutoff_story_summary"],
+            "after_summary_length": len(after_state["pre_cutoff_story_summary"] or ""),
+        },
+    )
+    print_database_record(
+        engine,
+        SessionNarrative,
+        session_narrative_id,
+        "요약 반영 후 SessionNarrative 레코드",
+    )
+
+    print_json_block("캐릭터 기억 요약 DB 반영 비교", character_diffs)
+    for diff in character_diffs:
+        print_database_record(
+            engine,
+            SessionCharacter,
+            diff["character_id"],
+            f"요약 반영 후 SessionCharacter 레코드 ({diff['name']})",
+        )
+
+
+async def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
     model_revision: str = MODEL_REVISION,
 ) -> None:
     # An in-memory database keeps this diagnostic example repeatable.
-    with NarrativeEngine(
+    async with NarrativeEngine(
         ":memory:",
         repo_id=repo_id,
         model_filename=model_filename,
         model_revision=model_revision,
+        language="ko",
     ) as engine:
-        engine.initialize()
+        await engine.initialize()
+
+        # uncomment to see all prompts (story / character update / summary)
+        # attach_prompt_printer(engine)
+        # uncomment to see all formatted raw model outputs
+        # attach_raw_output_printer(engine)
+
+        # 요약 실행 과정을 확인할 수 있도록 데모 트리거 비율과 요약 옵저버를 연결합니다.
+        enable_demo_summary_trigger(engine)
+        attach_summary_observer(engine)
+        print_json_block(
+            "요약 데모 설정 안내",
+            {
+                "default_trigger_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
+                "default_target_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
+                "demo_trigger_ratio": DEMO_SUMMARY_TRIGGER_RATIO,
+                "demo_target_ratio": DEMO_SUMMARY_TARGET_RATIO,
+                "note": (
+                    "짧은 5턴 데모 세션에서도 스토리/캐릭터 기억 요약이 실제로 실행되도록 "
+                    "트리거·타깃 비율을 낮춰 적용했습니다."
+                ),
+            },
+        )
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -281,7 +925,13 @@ def main(
             ),
         )
 
-        story = engine.create_session_narrative(template.id)
+        story = engine.create_session_narrative(
+            template.id,
+            user_note=(
+                "누아르 스릴러 분위기를 유지하고, 인물들의 대사는 짧고 긴장감 있게 작성하라. "
+                "항구의 안개와 파도 소리 같은 감각적 묘사를 적절히 활용하라."
+            ),
+        )
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
         )
@@ -298,23 +948,192 @@ def main(
             opinion="항구의 사정을 잘 알지만 위험을 무릅쓰는 성격이라고 본다.",
         )
 
-        # Add a short prior turn so the generated turn has story context.
-        engine.create_session_turn(
-            session_narrative_id=story.id,
-            user_input="등대 안에서 누군가의 흔적을 발견한다.",
-            session_dialogues=[
-                SessionDialogue(
-                    content="이 열쇠가 등대 문에 맞을지도 몰라.",
-                    position=0,
-                    kind=DialogueType.Dialogue,
-                    speaker_id=mira.id,
+        # Seed 4 prior turns (turn_index 0-3). Turn 0 is compacted behind
+        # cutoff_index = 1 via pre_cutoff_*_summary, while in character-update
+        # prompts turn 1 becomes an event_summary entry and turns 2-3 remain
+        # verbatim (RECENT_FULL_TURNS_COUNT = 2).
+        prior_turns_data = [
+            {
+                "user_input": "항구 선착장에서 정체불명의 배를 발견하고 도윤과 합류한다.",
+                "event_summary": (
+                    "북쪽 선착장에 깃발 없는 배가 정박했고, 미라와 도윤이 합류해 "
+                    "불빛이 꺼진 등대 쪽을 함께 조사하기로 했다."
                 ),
-                SessionDialogue(
-                    content="도윤은 등대 입구의 젖은 발자국을 살폈다.",
-                    position=1,
-                    kind=DialogueType.Narration,
+                "dialogues": [
+                    SessionDialogue(
+                        content="짙은 안개 너머 북쪽 선착장에 깃발 없는 검은 배가 소리 없이 닻을 내렸다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="미라 씨, 혼자 움직이긴 위험합니다. 등대 쪽부터 같이 확인하죠.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                    SessionDialogue(
+                        content="마침 잘 왔어. 등대 불빛이 꺼진 시점이랑 저 배가 들어온 시점이 겹쳐.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "사흘째 꺼진 등대 때문에 불안했는데, 왕실 경비대원인 도윤이 먼저 합류를 제안해 "
+                    "큰 안도감을 느꼈다. 혼자 감당하기 버거운 밀수 사건을 믿음직한 동료와 함께 풀 수 있을 거라 믿었다."
                 ),
-            ],
+                "doyoon_memory": (
+                    "미라가 북쪽 선착장의 밀수선을 눈치챈 것을 확인했다. 그녀가 혼자 돌아다니며 거래를 "
+                    "방해하지 못하도록 동행을 자청해 가까이에서 감시하기로 마음먹었다."
+                ),
+            },
+            {
+                "user_input": "등대 주변을 수색하다가 낡은 황동 열쇠를 주워 챙긴다.",
+                "event_summary": (
+                    "미라가 등대 계단 아래에서 항로 문양이 새겨진 황동 열쇠를 발견해 챙겼고, "
+                    "도윤이 그 문양을 확인했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="미라는 등대 돌계단 틈새에서 바닷물에 녹슨 황동 열쇠를 집어 들었다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="이 문양... 옛 북부 항로 지도에만 쓰이던 표식이야.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="쉽게 볼 수 없는 물건이군요. 잃어버리지 않게 잘 챙겨 두시죠.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "옛 항로 문양이 새겨진 황동 열쇠를 손에 쥐자 등대 아래 숨겨진 진실에 가까워진 기분이 들었다. "
+                    "도윤이 열쇠 문양을 유심히 살필 때도 그저 수사에 진심인 경비대원이라고만 여겼다."
+                ),
+                "doyoon_memory": (
+                    "미라가 주운 황동 열쇠가 밀수 조직이 찾던 지하 수로 봉인 열쇠임을 단번에 알아봤다. "
+                    "당장 빼앗으면 의심을 살 테니, 등대 안쪽으로 유인한 뒤 회수할 기회를 노려야겠다고 계산했다."
+                ),
+            },
+            {
+                "user_input": "등대 입구에서 젖은 발자국을 발견하고 문을 열 방법을 의논한다.",
+                "event_summary": (
+                    "미라가 등대 문에 맞을 황동 열쇠를 꺼내 보였고, 도윤은 입구의 젖은 발자국을 살핀 뒤 "
+                    "밀물이 차기 전에 아래쪽 통로를 확인하자고 제안했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="이 열쇠가 등대 문에 맞을지도 몰라.",
+                        position=0,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="도윤은 등대 입구의 젖은 발자국을 살폈다.",
+                        position=1,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="방금 누군가 안으로 들어간 흔적입니다. 밀물이 차기 전에 아래 통로부터 내려가죠.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "등대 앞에서 황동 열쇠 이야기를 꺼냈을 때 도윤이 젖은 발자국을 꼼꼼히 살피고 "
+                    "밀물 시간까지 챙겨주어, 함께 밀수꾼의 흔적을 쫓는 든든한 동료라고 확신했다."
+                ),
+                "doyoon_memory": (
+                    "미라가 순순히 황동 열쇠를 꺼내 보여준 덕에 위치를 정확히 파악했다. "
+                    "젖은 발자국을 살피는 척하며 지하 수로의 선원들에게 보낼 신호 시점을 계산했다."
+                ),
+            },
+            {
+                "user_input": "등대 지하 계단으로 내려가자 수로 너머에서 낯선 속삭임이 들려온다.",
+                "event_summary": (
+                    "미라와 도윤이 등대 지하 계단으로 내려갔고, 지하 수로 너머에서 낯선 사람들의 목소리가 들렸다. "
+                    "도윤은 미라에게 자기 뒤에 있으라고 말했다."
+                ),
+                "dialogues": [
+                    SessionDialogue(
+                        content="등대 문을 열고 습한 지하 계단을 내려가자, 어두운 수로 너머에서 낮은 목소리와 노 젓는 소리가 울렸다.",
+                        position=0,
+                        kind=DialogueType.Narration,
+                    ),
+                    SessionDialogue(
+                        content="도윤, 저기 아래에 이미 누군가 와 있어.",
+                        position=1,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=mira.id,
+                    ),
+                    SessionDialogue(
+                        content="목소리 낮추고 내 뒤에 서세요. 곧 정체가 드러날 겁니다.",
+                        position=2,
+                        kind=DialogueType.Dialogue,
+                        speaker_id=doyoon.id,
+                    ),
+                ],
+                "mira_memory": (
+                    "어두운 지하 수로에서 낯선 목소리가 들려 등골이 서늘했지만, 도윤이 앞장서서 나를 "
+                    "보호하려 한다고 느껴 두려움을 억누른 채 품 안의 열쇠를 더 단단히 쥐었다."
+                ),
+                "doyoon_memory": (
+                    "수로 너머 선원들이 약속한 시간에 맞춰 도착했음을 확인했다. 미라는 여전히 나를 "
+                    "지켜주는 동료로 믿고 있으니, 이제 막다른 길에서 가면을 벗고 열쇠만 회수하면 거래가 끝난다고 생각했다."
+                ),
+            },
+        ]
+
+        for turn_data in prior_turns_data:
+            prior_turn = engine.create_session_turn(
+                session_narrative_id=story.id,
+                user_input=turn_data["user_input"],
+                session_dialogues=turn_data["dialogues"],
+                event_summary=turn_data["event_summary"],
+            )
+            engine.create_session_character_memory(
+                session_character_id=mira.id,
+                session_turn_id=prior_turn.id,
+                memory=turn_data["mira_memory"],
+            )
+            engine.create_session_character_memory(
+                session_character_id=doyoon.id,
+                session_turn_id=prior_turn.id,
+                memory=turn_data["doyoon_memory"],
+            )
+
+        engine.update_session_narrative_story_compaction(
+            story.id,
+            story_cutoff_index=1,
+            pre_cutoff_story_summary=(
+                "짙은 안개 속 북쪽 선착장에 깃발 없는 검은 배가 정박하자, 미라는 등대 불빛이 "
+                "꺼진 시점과 배의 입항이 겹친다고 의심했다. 이때 도윤이 혼자 움직이면 위험하다며 "
+                "합류를 제안했고, 두 사람은 함께 등대 쪽을 조사하기로 했다."
+            ),
+        )
+        engine.update_session_character_memory_compaction(
+            mira.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary=(
+                "사흘째 꺼진 등대와 정체불명의 배 때문에 불안하던 차에 왕실 경비대원 도윤이 "
+                "먼저 동행을 제안해 큰 안도감을 느꼈으며, 그를 믿고 밀수 사건을 함께 해결할 "
+                "동료로 여기게 되었다."
+            ),
+        )
+        engine.update_session_character_memory_compaction(
+            doyoon.id,
+            memory_cutoff_index=1,
+            pre_cutoff_memory_summary=(
+                "미라가 북쪽 선착장의 밀수선을 눈치챈 것을 확인하고, 그녀가 혼자 움직여 "
+                "거래를 방해하지 못하도록 동행을 자청해 가까이에서 감시하기로 마음먹었다."
+            ),
         )
 
         user_input = (
@@ -328,17 +1147,36 @@ def main(
                 session_narrative_id=story.id
             )
         }
+        before_compaction_state = snapshot_compaction_state(engine, story.id)
 
-        turn_id, total_seconds = asyncio.run(
-            stream_story_turn(engine, story.id, user_input)
+        turn_id, total_seconds = await stream_story_turn(
+            engine,
+            story.id,
+            user_input,
         )
         if turn_id is None:
             print("\nDB 저장 결과: 생성된 이야기가 없어 확인할 SessionTurn이 없습니다.")
             return
 
+        print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
+        summary_wait_started = time.perf_counter()
+        await engine.local_model_service.task_queue.join()
+        summary_seconds = time.perf_counter() - summary_wait_started
+        print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
+
+        print_summary_database_results(engine, story.id, before_compaction_state)
         print_database_results(engine, story.id, turn_id, previous_opinions)
-        print(f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지): {total_seconds:.3f}초")
+        print_prompt_token_diagnostics(engine, story.id)
+        # uncomment to inspect the live DB/tokenizer character memory summary prompt
+        print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
+        print(
+            f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지: {total_seconds:.3f}초 | "
+            f"백그라운드 요약 대기: {summary_seconds:.3f}초)"
+        )
 
 
 if __name__ == "__main__":
-    main()
+    if "--test-memory-summary" in sys.argv:
+        test_character_memory_summary_prompt(language="ko")
+    else:
+        asyncio.run(main())

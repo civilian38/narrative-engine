@@ -5,12 +5,17 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import MAX_TURN_EVENT_SUMMARY_LENGTH
 from .session_dialogue import SessionDialogueList
 
 
 class SessionTurnBase(BaseModel):
     turn_index: int = Field(ge=0)
     user_input: str
+    event_summary: str = Field(
+        default="",
+        max_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
+    )
 
 
 class SessionTurnCreate(SessionTurnBase):
@@ -21,12 +26,16 @@ class SessionTurnUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     user_input: str | None = None
+    event_summary: str | None = Field(
+        default=None,
+        max_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
+    )
 
-    @field_validator("user_input")
+    @field_validator("user_input", "event_summary")
     @classmethod
-    def reject_none(cls, value):
+    def reject_none(cls, value, info):
         if value is None:
-            raise ValueError("user_input cannot be null.")
+            raise ValueError(f"{info.field_name} cannot be null.")
         return value
 
 
@@ -47,3 +56,4 @@ class SessionTurnList(BaseModel):
     id: int
     turn_index: int
     user_input: str
+    event_summary: str

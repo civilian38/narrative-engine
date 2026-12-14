@@ -23,7 +23,8 @@ class SessionTurnService:
         self,
         session_narrative_id: int,
         user_input: str,
-        session_dialogues: list[SessionDialogue]
+        session_dialogues: list[SessionDialogue],
+        event_summary: str = "",
     ) -> SessionTurnRetrieve:
 
         with self.database.session() as session:
@@ -50,6 +51,7 @@ class SessionTurnService:
             data = SessionTurnCreate(
                 turn_index=next_turn_index,
                 user_input=user_input,
+                event_summary=event_summary,
                 session_narrative_id=session_narrative_id,
             )
 

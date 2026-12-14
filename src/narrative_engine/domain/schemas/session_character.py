@@ -6,6 +6,10 @@ from pydantic import (
     field_validator,
 )
 
+from narrative_engine.config import (
+    MAX_CHARACTER_STATUS_LENGTH,
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
+)
 from .session_character_memory import SessionCharacterMemoryCharacterList
 from .session_character_opinion import (
     SessionCharacterOpinionToOthers,
@@ -16,7 +20,7 @@ from .session_character_opinion import (
 class SessionCharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     background_description: str
-    status: str
+    status: str = Field(max_length=MAX_CHARACTER_STATUS_LENGTH)
 
 
 class SessionCharacterCreate(SessionCharacterBase):
@@ -32,7 +36,10 @@ class SessionCharacterUpdate(BaseModel):
         max_length=100,
     )
     background_description: str | None = None
-    status: str | None = None
+    status: str | None = Field(
+        default=None,
+        max_length=MAX_CHARACTER_STATUS_LENGTH,
+    )
 
     @field_validator(
         "name",
@@ -46,11 +53,32 @@ class SessionCharacterUpdate(BaseModel):
         return value
 
 
+class SessionCharacterMemoryCompactionUpdate(BaseModel):
+    """Atomic update payload for ``memory_cutoff_index`` and ``pre_cutoff_memory_summary``.
+
+    Kept separate from :class:`SessionCharacterUpdate` to avoid accidental
+    misalignment between the summary and remaining verbatim memories.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_cutoff_index: int = Field(ge=0)
+    pre_cutoff_memory_summary: str | None = Field(
+        default=None,
+        max_length=MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
+    )
+
+
 class SessionCharacterRetrieve(SessionCharacterBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     session_narrative_id: int
+    memory_cutoff_index: int = Field(default=0, ge=0)
+    pre_cutoff_memory_summary: str | None = Field(
+        default=None,
+        max_length=MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
+    )
 
     character_memories: list[SessionCharacterMemoryCharacterList] = Field(
         default_factory=list

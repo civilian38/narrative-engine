@@ -1,3 +1,4 @@
+import asyncio
 
 import pytest
 
@@ -28,8 +29,8 @@ def engine(tmp_path, monkeypatch):
     )
 
     try:
-        narrative_engine.initialize()
+        asyncio.run(narrative_engine.initialize())
         yield narrative_engine
     finally:
-        narrative_engine.close()
+        asyncio.run(narrative_engine.close())
 

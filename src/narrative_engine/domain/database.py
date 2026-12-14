@@ -65,9 +65,17 @@ class Database:
             str(package_dir / "migrations")
         )
 
-        with self.engine.begin() as connection:
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
+        # SQLite batch table recreations require foreign key enforcement to be
+        # toggled outside a transaction so existing rows are not cascaded away.
+        with self.engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                config.attributes["connection"] = connection
+                command.upgrade(config, "head")
+            finally:
+                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
     def close(self):
         self.engine.dispose()

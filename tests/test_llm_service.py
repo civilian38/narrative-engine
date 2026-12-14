@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import event
 
 from narrative_engine.domain.models import DialogueType
 from narrative_engine.domain.schemas.llm_io import (
@@ -18,6 +19,8 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
     engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
     turn = engine.create_session_turn(story.id, "Find shelter", [])
     engine.create_session_dialogue(turn.id, "The inn is open.", 0, DialogueType.Narration)
+    engine.create_session_character_memory(alice.id, turn.id, "Alice noticed warm lantern light from the inn.")
+    engine.create_session_character_memory(bob.id, turn.id, "Bob checked that the storm shutters were latched.")
 
     allowed_ids, prompt = LLMService(engine.database).create_story_prompt(
         story.id,
@@ -28,6 +31,9 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
     assert allowed_ids == [alice.id, bob.id]
     assert "A mountain town" in prompt
     assert "Alice" in prompt and "Bob" in prompt
+    # Story creation omits raw character memories and relies on character status/opinions.
+    assert "Alice noticed warm lantern light from the inn." not in prompt
+    assert "Bob checked that the storm shutters were latched." not in prompt
     assert "The inn is open." in prompt
     assert "Find shelter" not in prompt
     assert "Let's go inside." in prompt
@@ -50,6 +56,7 @@ def test_push_story_and_character_updates_persists_complete_turn(engine):
                     "content": "We can enter.",
                 },
             ],
+            "event_summary": "The gate opened and Alice stated they could enter.",
             "new_world_situation": "The gate is open.",
             "involved_character_ids": [alice.id],
         },
@@ -78,6 +85,7 @@ def test_push_story_and_character_updates_persists_complete_turn(engine):
     )
 
     assert turn.turn_index == 0
+    assert turn.event_summary == "The gate opened and Alice stated they could enter."
     assert [dialogue.content for dialogue in turn.session_dialogues] == [
         "The gate opens.",
         "We can enter.",
@@ -99,6 +107,7 @@ def test_push_story_and_character_updates_rolls_back_on_invalid_opinion_target(e
     story_result = StoryCreationResponse.model_validate(
         {
             "contents": [{"kind": "Narration", "content": "A door opens."}],
+            "event_summary": "A door opened.",
             "new_world_situation": "The door is open.",
             "involved_character_ids": [alice.id],
         },
@@ -131,3 +140,105 @@ def test_push_story_and_character_updates_rolls_back_on_invalid_opinion_target(e
     assert engine.get_session_narrative(story.id).situation == "Before"
     assert engine.get_session_character(alice.id).status == "Calm"
     assert engine.list_session_character_memories_for_character(alice.id) == []
+
+
+def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
+    template = engine.create_template_narrative("Harbor", "Foggy port", "Storm incoming")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Alert")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
+    engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
+
+    def seed_turns(count: int, *, empty_summary: bool = False) -> None:
+        existing = len(engine.list_session_turns(session_narrative_id=story.id))
+        for i in range(existing, existing + count):
+            turn = engine.create_session_turn(
+                story.id,
+                f"Action {i}",
+                [],
+                event_summary="" if empty_summary else f"Event {i}.",
+            )
+            engine.create_session_dialogue(turn.id, f"Narration {i}", 0, DialogueType.Narration)
+            engine.create_session_dialogue(
+                turn.id,
+                f"Alice says {i}",
+                1,
+                DialogueType.Dialogue,
+                speaker_id=alice.id,
+            )
+            engine.create_session_dialogue(
+                turn.id,
+                f"Bob says {i}",
+                2,
+                DialogueType.Dialogue,
+                speaker_id=bob.id,
+            )
+            engine.create_session_character_memory(alice.id, turn.id, f"Alice memory {i}")
+            engine.create_session_character_memory(bob.id, turn.id, f"Bob memory {i}")
+
+    service = LLMService(engine.database)
+    story_result = StoryCreationResponse.model_validate(
+        {
+            "contents": [{"kind": "Narration", "content": "Next beat."}],
+            "event_summary": "Next beat happened.",
+            "new_world_situation": "Updated.",
+            "involved_character_ids": [alice.id, bob.id],
+        },
+        context={"allowed_ids": {alice.id, bob.id}},
+    )
+
+    def count_queries(fn) -> int:
+        queries: list[str] = []
+
+        def _before_execute(conn, cursor, statement, parameters, context, executemany):
+            queries.append(statement)
+
+        event.listen(engine.database.engine, "before_cursor_execute", _before_execute)
+        try:
+            fn()
+        finally:
+            event.remove(engine.database.engine, "before_cursor_execute", _before_execute)
+        return len(queries)
+
+    # Measure query counts with 3 turns.
+    seed_turns(3)
+    story_q_small = count_queries(lambda: service.create_story_prompt(story.id, "Move"))
+    update_q_small = count_queries(
+        lambda: service.create_character_update_prompt(alice.id, story_result)
+    )
+    summary_q_small = count_queries(
+        lambda: service.create_character_memory_summary_prompt(alice.id, 2, len)
+    )
+    story_summary_q_small = count_queries(
+        lambda: service.create_story_summary_prompt(story.id, 2, len)
+    )
+    # Character memory summary uses only 2 queries (character PK + JOIN turn/memory).
+    assert summary_q_small == 2
+    # Story summary uses constant bounded queries (narrative + turns + dialogues + speakers).
+    assert story_summary_q_small <= 4
+
+    # Scale to 18 turns -> query counts must stay strictly constant (zero N+1).
+    seed_turns(15)
+    story_q_large = count_queries(lambda: service.create_story_prompt(story.id, "Move"))
+    update_q_large = count_queries(
+        lambda: service.create_character_update_prompt(alice.id, story_result)
+    )
+    summary_q_large = count_queries(
+        lambda: service.create_character_memory_summary_prompt(alice.id, 17, len)
+    )
+    story_summary_q_large = count_queries(
+        lambda: service.create_story_summary_prompt(story.id, 17, len)
+    )
+
+    assert story_q_large == story_q_small
+    assert update_q_large == update_q_small
+    assert summary_q_large == 2
+    assert story_summary_q_large == story_summary_q_small
+
+    # Legacy empty event_summary turns also stay O(1) via batched dialogue/speaker fetch.
+    seed_turns(4, empty_summary=True)
+    summary_q_legacy = count_queries(
+        lambda: service.create_character_memory_summary_prompt(alice.id, 21, len)
+    )
+    assert summary_q_legacy <= 4
