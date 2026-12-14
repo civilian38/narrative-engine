@@ -37,6 +37,7 @@ from openai.types.completion_usage import CompletionUsage
 
 from narrative_engine.config import (
     CHARACTER_UPDATE_MAX_TOKENS_CAP,
+    MAX_CONCURRENCY,
     MAX_TOKENS,
     N_CTX,
     SUMMARY_TARGET_CONTEXT_RATIO,
@@ -173,6 +174,34 @@ def _make_token_counter(
     return engine.local_model_service.make_token_counter()
 
 
+def _compute_union_wall_seconds(calls: list[dict[str, Any]]) -> float:
+    """Compute non-overlapping wall-clock duration covered by possibly concurrent LLM calls."""
+    intervals: list[tuple[float, float]] = []
+    for call in calls:
+        start = call.get("started_offset_seconds")
+        end = call.get("finished_offset_seconds")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end >= start:
+            intervals.append((float(start), float(end)))
+        else:
+            return sum(float(c.get("elapsed_seconds", 0.0)) for c in calls)
+
+    if not intervals:
+        return 0.0
+
+    intervals.sort()
+    merged_start, merged_end = intervals[0]
+    total = 0.0
+    for start, end in intervals[1:]:
+        if start <= merged_end:
+            if end > merged_end:
+                merged_end = end
+        else:
+            total += merged_end - merged_start
+            merged_start, merged_end = start, end
+    total += merged_end - merged_start
+    return total
+
+
 class LLMCallRecorder:
     """Wrap ``client.chat.completions.create`` to capture prompts, timings, and responses."""
 
@@ -190,6 +219,7 @@ class LLMCallRecorder:
         self._current_phase: str = "foreground"
         self._global_call_index: int = 0
         self._request_call_index: int = 0
+        self._request_started_perf: float = 0.0
 
     def attach(self) -> None:
         if self._completions is None or self._original_create is not None:
@@ -207,6 +237,7 @@ class LLMCallRecorder:
             self._active_calls = []
             self._current_phase = phase
             self._request_call_index = 0
+            self._request_started_perf = time.perf_counter()
 
     def set_phase(self, phase: str) -> None:
         with self._lock:
@@ -214,7 +245,10 @@ class LLMCallRecorder:
 
     def end_request(self) -> list[dict[str, Any]]:
         with self._lock:
-            calls = list(self._active_calls)
+            calls = sorted(
+                self._active_calls,
+                key=lambda item: int(item.get("request_call_index", 0)),
+            )
             self._active_calls = []
             return calls
 
@@ -261,10 +295,12 @@ class LLMCallRecorder:
             global_idx = self._global_call_index
             request_idx = self._request_call_index
             phase = self._current_phase
+            request_started_perf = self._request_started_perf
 
         prompt_tokens = await self._count_tokens_async(prompt_text)
         started_at_iso = _utc_now_iso()
         started_at = time.perf_counter()
+        started_offset = max(0.0, started_at - request_started_perf)
 
         base_record: dict[str, Any] = {
             "global_call_index": global_idx,
@@ -273,6 +309,7 @@ class LLMCallRecorder:
             "schema_title": schema_title,
             "stream": is_stream,
             "started_at": started_at_iso,
+            "started_offset_seconds": round(started_offset, 6),
             "max_tokens": kwargs.get("max_tokens"),
             "temperature": kwargs.get("temperature"),
             "repeat_penalty": repeat_penalty,
@@ -293,9 +330,11 @@ class LLMCallRecorder:
         try:
             response = await self._original_create(*args, **call_kwargs)
         except Exception as exc:
-            elapsed = time.perf_counter() - started_at
+            finished_at = time.perf_counter()
+            elapsed = finished_at - started_at
             base_record.update(
                 {
+                    "finished_offset_seconds": round(max(started_offset, finished_at - request_started_perf), 6),
                     "elapsed_seconds": round(elapsed, 6),
                     "first_token_seconds": None,
                     "raw_output": "",
@@ -316,7 +355,8 @@ class LLMCallRecorder:
         non_stream_fields = _extract_completion_fields(response)
         if non_stream_fields is not None:
             raw_text, usage = non_stream_fields
-            elapsed = time.perf_counter() - started_at
+            finished_at = time.perf_counter()
+            elapsed = finished_at - started_at
             parsed, is_valid_json = _safe_parse_json(raw_text)
             output_tokens = (
                 int(usage["completion_tokens"])
@@ -337,6 +377,7 @@ class LLMCallRecorder:
             )
             base_record.update(
                 {
+                    "finished_offset_seconds": round(max(started_offset, finished_at - request_started_perf), 6),
                     "elapsed_seconds": round(elapsed, 6),
                     "first_token_seconds": None,
                     "raw_output": raw_text,
@@ -390,12 +431,14 @@ class LLMCallRecorder:
                         chunks.append(str(delta_content))
             except Exception as exc:
                 stream_error = f"{type(exc).__name__}: {exc}"
-                elapsed = time.perf_counter() - started_at
+                finished_at = time.perf_counter()
+                elapsed = finished_at - started_at
                 raw_text = "".join(chunks)
                 parsed, is_valid_json = _safe_parse_json(raw_text)
                 output_tokens = await self._count_tokens_async(raw_text)
                 base_record.update(
                     {
+                        "finished_offset_seconds": round(max(started_offset, finished_at - request_started_perf), 6),
                         "elapsed_seconds": round(elapsed, 6),
                         "first_token_seconds": (
                             round(first_token_seconds, 6)
@@ -421,7 +464,8 @@ class LLMCallRecorder:
                     self._active_calls.append(base_record)
                 raise
 
-            elapsed = time.perf_counter() - started_at
+            finished_at = time.perf_counter()
+            elapsed = finished_at - started_at
             raw_text = "".join(chunks)
             parsed, is_valid_json = _safe_parse_json(raw_text)
             output_tokens = (
@@ -444,6 +488,7 @@ class LLMCallRecorder:
             )
             base_record.update(
                 {
+                    "finished_offset_seconds": round(max(started_offset, finished_at - request_started_perf), 6),
                     "elapsed_seconds": round(elapsed, 6),
                     "first_token_seconds": (
                         round(first_token_seconds, 6)
@@ -523,7 +568,8 @@ class LLMCallRecorder:
                 stream_error = f"{type(exc).__name__}: {exc}"
                 raise
             finally:
-                elapsed = time.perf_counter() - started_at
+                finished_at = time.perf_counter()
+                elapsed = finished_at - started_at
                 raw_text = "".join(chunks)
                 parsed, is_valid_json = _safe_parse_json(raw_text)
                 output_tokens = (
@@ -546,6 +592,7 @@ class LLMCallRecorder:
                 )
                 base_record.update(
                     {
+                        "finished_offset_seconds": round(max(started_offset, finished_at - request_started_perf), 6),
                         "elapsed_seconds": round(elapsed, 6),
                         "first_token_seconds": (
                             round(first_token_seconds, 6)
@@ -1151,7 +1198,7 @@ async def run_single_request(
     # and DB compaction effects are cleanly attributed to this request.
     recorder.set_phase("background_summary")
     bg_started_at = time.perf_counter()
-    await engine.local_model_service.task_queue.join()
+    await engine.local_model_service.join_task_queue()
     background_summary_seconds = time.perf_counter() - bg_started_at
     total_request_seconds = foreground_seconds + background_summary_seconds
 
@@ -1175,17 +1222,19 @@ async def run_single_request(
 
     story_llm_seconds = sum(float(c["elapsed_seconds"]) for c in story_calls)
     char_llm_seconds = sum(float(c["elapsed_seconds"]) for c in char_calls)
+    char_wall_seconds = _compute_union_wall_seconds(char_calls)
     summary_llm_seconds = sum(float(c["elapsed_seconds"]) for c in summary_calls)
     total_llm_seconds = sum(float(c["elapsed_seconds"]) for c in llm_calls)
-    non_llm_overhead = max(0.0, total_request_seconds - total_llm_seconds)
+    total_llm_wall_seconds = _compute_union_wall_seconds(llm_calls)
+    non_llm_overhead = max(0.0, total_request_seconds - total_llm_wall_seconds)
 
     prompt_token_values = [c["prompt_tokens"] for c in llm_calls if c["prompt_tokens"] is not None]
     output_token_values = [c["output_tokens"] for c in llm_calls if c["output_tokens"] is not None]
     total_prompt_tokens = sum(prompt_token_values) if prompt_token_values else None
     total_output_tokens = sum(output_token_values) if output_token_values else None
     avg_output_tps = (
-        round(total_output_tokens / total_llm_seconds, 3)
-        if total_output_tokens is not None and total_llm_seconds > 0
+        round(total_output_tokens / total_llm_wall_seconds, 3)
+        if total_output_tokens is not None and total_llm_wall_seconds > 0
         else None
     )
 
@@ -1237,8 +1286,10 @@ async def run_single_request(
             "total_ttft_seconds": round(sum(all_ttfts), 6) if all_ttfts else None,
             "story_llm_seconds": round(story_llm_seconds, 6),
             "character_update_llm_seconds": round(char_llm_seconds, 6),
+            "character_update_wall_seconds": round(char_wall_seconds, 6),
             "summary_llm_seconds": round(summary_llm_seconds, 6),
             "total_llm_seconds": round(total_llm_seconds, 6),
+            "total_llm_wall_seconds": round(total_llm_wall_seconds, 6),
             "non_llm_overhead_seconds": round(non_llm_overhead, 6),
         },
         "llm_stats": {
@@ -1342,7 +1393,10 @@ def compute_language_stats(pack_summaries: list[dict[str, Any]]) -> dict[str, di
             for c in r.get("llm_calls_summary", [])
             if c.get("first_token_seconds") is not None
         ]
-        total_llm_seconds = sum(float(r["timings"]["total_llm_seconds"]) for r in reqs)
+        total_llm_wall_seconds = sum(
+            float(r["timings"].get("total_llm_wall_seconds", r["timings"]["total_llm_seconds"]))
+            for r in reqs
+        )
         prompt_toks = [
             int(r["llm_stats"]["total_prompt_tokens"])
             for r in reqs
@@ -1356,8 +1410,8 @@ def compute_language_stats(pack_summaries: list[dict[str, Any]]) -> dict[str, di
         total_prompt = sum(prompt_toks) if prompt_toks else None
         total_output = sum(output_toks) if output_toks else None
         avg_tps = (
-            round(total_output / total_llm_seconds, 3)
-            if total_output is not None and total_llm_seconds > 0
+            round(total_output / total_llm_wall_seconds, 3)
+            if total_output is not None and total_llm_wall_seconds > 0
             else None
         )
         result[lang] = {
@@ -1399,7 +1453,7 @@ def render_markdown_report(run_summary: dict[str, Any]) -> str:
         f"- 실행 시각 (UTC): `{meta['started_at']}` ~ `{meta.get('finished_at', '진행 중')}`",
         f"- 모드: `{'DRY-RUN' if meta['dry_run'] else 'LIVE LLM'}`",
         f"- 모델: `{meta['repo_id']}` / `{meta['model_filename']}` (revision=`{meta['model_revision']}`)",
-        f"- 설정: `languages={meta['languages']}`, `n_ctx={meta['n_ctx']}`, `max_tokens={meta['max_tokens']}`",
+        f"- 설정: `languages={meta['languages']}`, `n_ctx={meta['n_ctx']}`, `max_tokens={meta['max_tokens']}`, `max_concurrency={meta.get('max_concurrency', MAX_CONCURRENCY)}`",
         f"- DB: `{meta['db_path']}`",
         f"- 시나리오 팩 수: `{overall['pack_count']}` / 총 요청 수: `{overall['total_requests']}`",
         "",
@@ -1592,6 +1646,10 @@ def compute_overall_stats(
         if c.get("first_token_seconds") is not None
     ]
     total_llm_seconds = sum(float(r["timings"]["total_llm_seconds"]) for r in all_requests)
+    total_llm_wall_seconds = sum(
+        float(r["timings"].get("total_llm_wall_seconds", r["timings"]["total_llm_seconds"]))
+        for r in all_requests
+    )
     prompt_tokens_list = [
         int(r["llm_stats"]["total_prompt_tokens"])
         for r in all_requests
@@ -1605,8 +1663,8 @@ def compute_overall_stats(
     total_prompt_tokens = sum(prompt_tokens_list) if prompt_tokens_list else None
     total_output_tokens = sum(output_tokens_list) if output_tokens_list else None
     avg_tps = (
-        round(total_output_tokens / total_llm_seconds, 3)
-        if total_output_tokens is not None and total_llm_seconds > 0
+        round(total_output_tokens / total_llm_wall_seconds, 3)
+        if total_output_tokens is not None and total_llm_wall_seconds > 0
         else None
     )
 
@@ -1649,6 +1707,7 @@ def compute_overall_stats(
             int(r["llm_stats"]["summary_calls"]) for r in all_requests
         ),
         "total_llm_seconds": round(total_llm_seconds, 6),
+        "total_llm_wall_seconds": round(total_llm_wall_seconds, 6),
         "total_prompt_tokens": total_prompt_tokens,
         "total_output_tokens": total_output_tokens,
         "avg_output_tokens_per_sec": avg_tps,
@@ -1735,8 +1794,10 @@ async def run_scenario_pack(
                         "story_ttft_seconds": None,
                         "story_llm_seconds": 0.0,
                         "character_update_llm_seconds": 0.0,
+                        "character_update_wall_seconds": 0.0,
                         "summary_llm_seconds": 0.0,
                         "total_llm_seconds": 0.0,
+                        "total_llm_wall_seconds": 0.0,
                         "non_llm_overhead_seconds": round(elapsed, 6),
                     },
                     "llm_stats": {
@@ -1844,6 +1905,10 @@ async def run_scenario_pack(
         if r["timings"]["first_content_seconds"] is not None
     ]
     total_llm_seconds = sum(float(r["timings"]["total_llm_seconds"]) for r in requests_reports)
+    total_llm_wall_seconds = sum(
+        float(r["timings"].get("total_llm_wall_seconds", r["timings"]["total_llm_seconds"]))
+        for r in requests_reports
+    )
     prompt_toks = [
         int(r["llm_stats"]["total_prompt_tokens"])
         for r in requests_reports
@@ -1857,8 +1922,8 @@ async def run_scenario_pack(
     total_prompt_tokens = sum(prompt_toks) if prompt_toks else None
     total_output_tokens = sum(output_toks) if output_toks else None
     avg_tps = (
-        round(total_output_tokens / total_llm_seconds, 3)
-        if total_output_tokens is not None and total_llm_seconds > 0
+        round(total_output_tokens / total_llm_wall_seconds, 3)
+        if total_output_tokens is not None and total_llm_wall_seconds > 0
         else None
     )
 
@@ -1892,6 +1957,7 @@ async def run_scenario_pack(
                 round(sum(fc_totals) / len(fc_totals), 6) if fc_totals else None
             ),
             "total_llm_seconds": round(total_llm_seconds, 6),
+            "total_llm_wall_seconds": round(total_llm_wall_seconds, 6),
         },
         "stats": {
             "succeeded_requests": sum(1 for r in requests_reports if r["status"] == "done"),
@@ -1924,6 +1990,7 @@ async def run_benchmark(
     model_revision: str = DEFAULT_MODEL_REVISION,
     n_ctx: int = N_CTX,
     max_tokens: int = MAX_TOKENS,
+    max_concurrency: int = MAX_CONCURRENCY,
     in_memory_db: bool = False,
     summary_trigger_ratio: float | None = None,
     summary_target_ratio: float | None = None,
@@ -1971,6 +2038,7 @@ async def run_benchmark(
                 model_revision=model_revision,
                 n_ctx=n_ctx,
                 max_tokens=max_tokens,
+                max_concurrency=max_concurrency,
                 language=initial_language,
             )
             if dry_run:
@@ -2006,6 +2074,7 @@ async def run_benchmark(
         "model_revision": model_revision,
         "n_ctx": n_ctx,
         "max_tokens": max_tokens,
+        "max_concurrency": max_concurrency,
         "languages": languages_in_run,
         "db_path": db_path,
         "output_dir": str(output_dir),
@@ -2159,6 +2228,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Max output tokens per LLM call (default: {MAX_TOKENS}).",
     )
     parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=MAX_CONCURRENCY,
+        help=f"Max concurrent character-update LLM calls / llama-server slots (default: {MAX_CONCURRENCY}).",
+    )
+    parser.add_argument(
         "--language-filter",
         choices=["ko", "en"],
         default=None,
@@ -2238,6 +2313,7 @@ def main(argv: list[str] | None = None) -> int:
             model_revision=args.model_revision,
             n_ctx=args.n_ctx,
             max_tokens=args.max_tokens,
+            max_concurrency=args.max_concurrency,
             in_memory_db=args.in_memory_db,
             summary_trigger_ratio=args.summary_trigger_ratio,
             summary_target_ratio=args.summary_target_ratio,

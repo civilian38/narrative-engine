@@ -549,6 +549,7 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
     async def wrapped_create(*args, **kwargs):
         nonlocal call_count
         call_count += 1
+        current_call = call_count
         messages = kwargs.get("messages")
         if messages is None and args:
             messages = args[0]
@@ -562,7 +563,7 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
         )
 
         print(
-            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title} | "
+            f"\n========== [LLM 프롬프트 #{current_call} | {schema_title} | "
             f"{total_prompt_tokens} tokens] =========="
         )
         for message in messages or []:
@@ -1196,7 +1197,7 @@ async def main(
 
         print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
         summary_wait_started = time.perf_counter()
-        await engine.local_model_service.task_queue.join()
+        await engine.local_model_service.join_task_queue()
         summary_seconds = time.perf_counter() - summary_wait_started
         print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
 

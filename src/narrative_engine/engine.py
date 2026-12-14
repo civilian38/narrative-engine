@@ -52,7 +52,7 @@ from narrative_engine.services.session_dialogue_service import (
 from narrative_engine.services.session_turn_service import (
     SessionTurnService
 )
-from narrative_engine.config import DEFAULT_LANGUAGE, MAX_TOKENS, N_CTX
+from narrative_engine.config import DEFAULT_LANGUAGE, MAX_TOKENS, N_CTX, MAX_CONCURRENCY
 from narrative_engine.model_download import resolve_model_path
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 
@@ -72,6 +72,7 @@ class NarrativeEngine:
         model_filename: str | None = None,
         model_revision: str = "main",
         n_ctx: int | None = None,
+        max_concurrency: int | None = None,
         max_tokens: int | None = None,
         apply_kv_q8_quantization: bool = True,
         enable_thinking: bool = False,
@@ -83,10 +84,14 @@ class NarrativeEngine:
         Does not run migrations or start ``llama-server`` / the background worker; call :meth:`initialize`.
         ``prompt_pack`` overrides ``language`` (default ``"en"``). ``model_filename`` may
         be omitted only if ``repo_id`` contains a single ``.gguf`` file.
+        ``max_concurrency`` (default ``4``) sets both the character-update batch concurrency
+        limit and the number of parallel ``llama-server`` slots (allocating
+        ``n_ctx * max_concurrency`` total KV-cache context tokens).
 
         Raises:
             ConfigurationError: If ``language`` is unsupported or ``prompt_pack`` is invalid.
-            ValueError: If ``repo_id``/``model_filename`` is invalid or GGUF selection is ambiguous.
+            ValueError: If ``repo_id``/``model_filename`` is invalid, GGUF selection is ambiguous,
+                or ``max_concurrency`` is not a positive integer.
         """
         self.prompt_pack = resolve_prompt_pack(
             language=language,
@@ -115,6 +120,7 @@ class NarrativeEngine:
             apply_kv_q8_quantization=apply_kv_q8_quantization,
             enable_thinking=enable_thinking,
             max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
+            max_concurrency=MAX_CONCURRENCY if max_concurrency is None else max_concurrency,
             verbose=False,
             prompt_pack=self.prompt_pack,
         )
@@ -126,9 +132,8 @@ class NarrativeEngine:
 
     async def close(self) -> None:
         """Drain pending LLM tasks, stop the worker and llama-server, and close the database."""
-        worker_task = self.local_model_service._worker_task
-        if worker_task is not None and not worker_task.done():
-            await self.local_model_service.task_queue.join()
+        if self.local_model_service.is_worker_running():
+            await self.local_model_service.join_task_queue()
         await self.local_model_service.stop()
         self.database.close()
 

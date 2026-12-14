@@ -5,6 +5,7 @@ MODEL_DIR = Path(__file__).resolve().parents[1] / "LLMs"
 MODEL_STATE_PATH = MODEL_DIR.parent / ".narrative_engine_model.json"
 N_CTX = 32768
 MAX_TOKENS = 4096
+MAX_CONCURRENCY = 4
 
 DEFAULT_LANGUAGE = "en"
 

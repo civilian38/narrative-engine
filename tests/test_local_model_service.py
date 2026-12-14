@@ -3,8 +3,10 @@ import json
 import re
 
 import httpx
+import pytest
+from pydantic import ValidationError
 
-from narrative_engine.config import SUMMARY_TRIGGER_CONTEXT_RATIO
+from narrative_engine.config import MAX_CONCURRENCY, SUMMARY_TRIGGER_CONTEXT_RATIO
 from narrative_engine.domain.models import DialogueType
 from narrative_engine.domain.schemas.llm_io import (
     CharacterMemorySummaryResponse,
@@ -15,7 +17,7 @@ from narrative_engine.prompts.locales.en import EN_PROMPT_PACK
 from narrative_engine.services import local_model_service
 from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
-    SCHEDULE_PRIORITY,
+    SUMMARY_PRIORITY,
     SummaryCharacterMemoryTask,
 )
 from tests._fake_llm import (
@@ -184,15 +186,14 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
                         assert 2 not in story_prompts
                         allow_turn1_story_finish.set()
 
-                        # Wait until Turn 2's first character update is in progress, then submit Turn 3
-                        # before Turn 2's remaining character update prompt is even constructed.
+                        # Wait until Turn 2's character update batch is in progress, then submit Turn 3
+                        # while Turn 2's character updates have not yet committed.
                         await asyncio.wait_for(turn2_first_char_started.wait(), timeout=5)
                         assert turn2_first_char_started.is_set()
 
                         queue3 = await service.schedule_story_creation(story.id, "USER_INPUT_3")
                         await asyncio.sleep(0)
                         assert 3 not in story_prompts
-                        assert (2, alice.id) not in char_update_prompts
                         allow_turn2_first_char_finish.set()
 
                         events1, events2, events3 = await asyncio.gather(
@@ -257,14 +258,12 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
     bob_id = overlap_run["bob_id"]
     assert (alice_id, bob_id) == (sequential_run["alice_id"], sequential_run["bob_id"])
 
-    # Overlapping requests must produce byte-for-byte identical prompts and execution order
-    # compared to waiting for each prior turn to finish completely before submitting the next.
-    assert overlap_run["execution_log"] == sequential_run["execution_log"]
+    # Overlapping requests must produce byte-for-byte identical prompts and preserve
+    # per-turn execution boundaries compared to waiting for each prior turn to finish.
     assert overlap_run["story_prompts"] == sequential_run["story_prompts"]
     assert overlap_run["char_update_prompts"] == sequential_run["char_update_prompts"]
 
     events1, events2, events3 = overlap_run["events"]
-    execution_log = overlap_run["execution_log"]
     story_prompts = overlap_run["story_prompts"]
     char_update_prompts = overlap_run["char_update_prompts"]
 
@@ -276,18 +275,17 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
     assert events2[-1].content.turn_index == 2
     assert events3[-1].content.turn_index == 3
 
-    # Pending user inputs never preempted in-flight story or character updates.
-    assert execution_log == [
-        ("story", 1),
-        ("character_update", 1, bob_id),
-        ("character_update", 1, alice_id),
-        ("story", 2),
-        ("character_update", 2, bob_id),
-        ("character_update", 2, alice_id),
-        ("story", 3),
-        ("character_update", 3, bob_id),
-        ("character_update", 3, alice_id),
-    ]
+    # Pending user inputs never preempted in-flight story or batched character updates.
+    for run_result in (overlap_run, sequential_run):
+        run_log = run_result["execution_log"]
+        assert len(run_log) == 9
+        for turn_idx in (1, 2, 3):
+            base = (turn_idx - 1) * 3
+            assert run_log[base] == ("story", turn_idx)
+            assert set(run_log[base + 1 : base + 3]) == {
+                ("character_update", turn_idx, alice_id),
+                ("character_update", turn_idx, bob_id),
+            }
 
     # Turn 1 character prompts (built while Turn 2 was pending) see Turn 0 as prior history
     # and Turn 1 as the current turn—never leaking Turn 2 or duplicating Turn 1.
@@ -727,7 +725,7 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
             # Enqueue a memory summary task while character updates are still mid-flight.
             await service.task_queue.put(
                 SummaryCharacterMemoryTask(
-                    priority=SCHEDULE_PRIORITY,
+                    priority=SUMMARY_PRIORITY,
                     user_input="Summarize Charlie's memory.",
                     response_model=CharacterMemorySummaryResponse,
                     error_history="",
@@ -749,13 +747,14 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
     events = asyncio.run(run())
 
     assert events[-1].type is StreamQueueItemType.done
-    # WAIT_PRIORITY (character updates) beats SCHEDULE_PRIORITY (memory summaries),
-    # so Alice's remaining character update finishes before Charlie's queued summary runs.
-    assert execution_log == [
-        ("character_update", bob.id),
+    # Batched character updates complete atomically within StoryCreationTask before
+    # the worker dequeues Charlie's queued SUMMARY_PRIORITY memory summary.
+    assert len(execution_log) == 3
+    assert set(execution_log[:2]) == {
         ("character_update", alice.id),
-        ("memory_summary", charlie.id),
-    ]
+        ("character_update", bob.id),
+    }
+    assert execution_log[2] == ("memory_summary", charlie.id)
     refreshed_charlie = engine.get_session_character(charlie.id)
     assert refreshed_charlie.memory_cutoff_index == 1
     assert refreshed_charlie.pre_cutoff_memory_summary == "Charlie summary."
@@ -801,7 +800,7 @@ def test_multiple_pending_user_inputs_preserve_fifo_order_after_character_update
                             "contents": [{"kind": "Narration", "content": f"Scene for {user_input}"}],
                             "event_summary": f"Summary for {user_input}",
                             "new_world_situation": f"After {user_input}",
-                            # Turn 1 triggers a CharacterUpdateTask (priority=2) while 3 pending
+                            # Turn 1 runs character updates while 3 pending
                             # USER_INPUT_PRIORITY tasks (T2, T3, T4) sit in the heap.
                             "involved_character_ids": [alice.id] if self.story_calls == 1 else [],
                         }
@@ -915,13 +914,20 @@ def test_llama_server_startup_flags_and_tokenize_endpoint(tmp_path, monkeypatch)
     monkeypatch.setattr(local_model_service.LocalModelService, "_wait_for_server_ready", fake_wait_ready)
 
     async def run():
-        for apply_q8 in (True, False):
+        for apply_q8, custom_concurrency in (
+            (True, None),
+            (False, 2),
+        ):
+            kwargs = {}
+            if custom_concurrency is not None:
+                kwargs["max_concurrency"] = custom_concurrency
             service = local_model_service.LocalModelService(
                 database=None,
                 model_path="model.gguf",
                 n_gpu_layers=-1,
                 n_ctx=4096,
                 apply_kv_q8_quantization=apply_q8,
+                **kwargs,
             )
             transport = httpx.MockTransport(
                 lambda req: httpx.Response(
@@ -934,8 +940,7 @@ def test_llama_server_startup_flags_and_tokenize_endpoint(tmp_path, monkeypatch)
 
             await service.start()
             try:
-                assert service._worker_task is not None
-                assert not service._worker_task.done()
+                assert service.is_worker_running()
                 assert service.count_tokens("hello world") == 4
             finally:
                 await service.stop()
@@ -948,13 +953,15 @@ def test_llama_server_startup_flags_and_tokenize_endpoint(tmp_path, monkeypatch)
 
     assert q8_cmd[0] == str(fake_bin)
     assert "-ctk" in q8_cmd and "q8_0" in q8_cmd and "-fa" in q8_cmd
-    assert "-np" in q8_cmd and "1" in q8_cmd
-    assert "-c" in q8_cmd and "4096" in q8_cmd
+    assert q8_cmd[q8_cmd.index("-np") + 1] == str(MAX_CONCURRENCY)
+    assert q8_cmd[q8_cmd.index("-c") + 1] == str(4096 * MAX_CONCURRENCY)
     assert "--reasoning" in q8_cmd and q8_cmd[q8_cmd.index("--reasoning") + 1] == "off"
     assert str(fake_bin.parent) in q8_kwargs["env"]["LD_LIBRARY_PATH"]
 
     assert plain_cmd[0] == str(fake_bin)
     assert "-ctk" not in plain_cmd and "-fa" not in plain_cmd
+    assert plain_cmd[plain_cmd.index("-np") + 1] == "2"
+    assert plain_cmd[plain_cmd.index("-c") + 1] == str(4096 * 2)
     assert str(fake_bin.parent) in plain_kwargs["env"]["LD_LIBRARY_PATH"]
 
 
@@ -1398,3 +1405,298 @@ def test_stream_story_creation_emits_error_fail_after_exhausting_speaker_name_re
     )
     assert turns == []
     assert situation == "초기 상황"
+
+
+def test_character_updates_run_concurrently_and_respect_max_concurrency_limit(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Arena", "Grand hall", "Before.")
+    story = engine.create_session_narrative(template.id)
+    characters = [
+        engine.create_session_character(story.id, f"Char{i}", f"Role {i}", "Calm")
+        for i in range(5)
+    ]
+    for src in characters:
+        for dst in characters:
+            if src.id != dst.id:
+                engine.create_session_character_opinion(story.id, src.id, dst.id, "Neutral")
+
+    in_flight = 0
+    peak_in_flight = 0
+    seen_char_ids: list[int] = []
+    patch_llama_server(monkeypatch)
+
+    async def run():
+        nonlocal in_flight, peak_in_flight
+        reached_limit = asyncio.Event()
+
+        async def fake_create(**kwargs):
+            nonlocal in_flight, peak_in_flight
+            prompt = kwargs["messages"][0]["content"]
+            if kwargs.get("stream"):
+                payload = json.dumps(
+                    {
+                        "contents": [{"kind": "Narration", "content": "Everyone reacts."}],
+                        "event_summary": "Everyone reacted.",
+                        "new_world_situation": "After.",
+                        "involved_character_ids": [c.id for c in characters],
+                    }
+                )
+                return make_stream([payload])
+
+            char_id = _extract_target_character_id(
+                prompt,
+                EN_PROMPT_PACK.character_update_target_header,
+            )
+            seen_char_ids.append(char_id)
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                if in_flight == 2:
+                    reached_limit.set()
+                await asyncio.wait_for(reached_limit.wait(), timeout=2)
+                await asyncio.sleep(0.01)
+            finally:
+                in_flight -= 1
+
+            return make_completion(
+                json.dumps(
+                    {
+                        "new_memory": f"Memory for {char_id}",
+                        "opinion_alter": {"alter_data": []},
+                        "new_status": f"Status {char_id}",
+                    }
+                )
+            )
+
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+            max_concurrency=2,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_create,
+            count_tokens=lambda text: len(text.encode("utf-8")),
+        )
+
+        await service.start()
+        try:
+            queue = await service.schedule_story_creation(story.id, "Signal the crowd.")
+            events = await _drain_stream(service, queue)
+            await service.join_task_queue()
+            return events
+        finally:
+            await service.stop()
+
+    events = asyncio.run(run())
+
+    assert events[-1].type is StreamQueueItemType.done
+    assert peak_in_flight == 2
+    assert set(seen_char_ids) == {c.id for c in characters}
+    for char in characters:
+        refreshed = engine.get_session_character(char.id)
+        assert refreshed.status == f"Status {char.id}"
+        memories = engine.list_session_character_memories_for_character(char.id)
+        assert [m.memory for m in memories] == [f"Memory for {char.id}"]
+
+
+def test_character_update_batch_cancels_siblings_and_rolls_back_on_failure(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Vault", "Deep vault", "Sealed.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+    bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
+    charlie = engine.create_session_character(story.id, "Charlie", "Scholar", "Calm")
+    for src in (alice, bob, charlie):
+        for dst in (alice, bob, charlie):
+            if src.id != dst.id:
+                engine.create_session_character_opinion(story.id, src.id, dst.id, "Neutral")
+
+    cancelled_ids: set[int] = set()
+    patch_llama_server(monkeypatch)
+
+    async def run():
+        slow_started = {alice.id: asyncio.Event(), charlie.id: asyncio.Event()}
+        never_set = asyncio.Event()
+
+        async def fake_create(**kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            if kwargs.get("stream"):
+                payload = json.dumps(
+                    {
+                        "contents": [{"kind": "Narration", "content": "The lock snaps."}],
+                        "event_summary": "The lock snapped.",
+                        "new_world_situation": "Unlocked.",
+                        "involved_character_ids": [alice.id, bob.id, charlie.id],
+                    }
+                )
+                return make_stream([payload])
+
+            char_id = _extract_target_character_id(
+                prompt,
+                EN_PROMPT_PACK.character_update_target_header,
+            )
+            if char_id in slow_started:
+                slow_started[char_id].set()
+                try:
+                    await never_set.wait()
+                except asyncio.CancelledError:
+                    cancelled_ids.add(char_id)
+                    raise
+
+            # Wait until both sibling tasks are actively running, then fail validation.
+            await asyncio.wait_for(slow_started[alice.id].wait(), timeout=2)
+            await asyncio.wait_for(slow_started[charlie.id].wait(), timeout=2)
+            return make_completion("{}")
+
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=100_000,
+            max_concurrency=3,
+        )
+        attach_fake_llm(
+            service,
+            create=fake_create,
+            count_tokens=lambda text: len(text.encode("utf-8")),
+        )
+
+        await service.start()
+        try:
+            stream_queue = asyncio.Queue()
+            await service.task_queue.put(
+                local_model_service.StoryCreationTask(
+                    priority=local_model_service.USER_INPUT_PRIORITY,
+                    session_narrative_id=story.id,
+                    user_input="Open the vault.",
+                    prompt="Continue.",
+                    response_model=local_model_service.StoryCreationResponse,
+                    error_history="",
+                    stream_queue=stream_queue,
+                    validation_context=service.llm_service.build_validation_context(
+                        [alice.id, bob.id, charlie.id]
+                    ),
+                    max_retries=0,
+                )
+            )
+            events = await _drain_stream(service, stream_queue)
+            await service.join_task_queue()
+            return events
+        finally:
+            await service.stop()
+
+    events = asyncio.run(run())
+
+    assert events[-1].type is StreamQueueItemType.error_fail
+    assert cancelled_ids == {alice.id, charlie.id}
+    assert engine.list_session_turns(session_narrative_id=story.id) == []
+    assert engine.get_session_narrative(story.id).situation == "Sealed."
+    for char in (alice, bob, charlie):
+        assert engine.get_session_character(char.id).status == "Calm"
+        assert engine.list_session_character_memories_for_character(char.id) == []
+
+
+def test_max_concurrency_validation_rejects_invalid_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
+    for bad_value in (0, -1, True, False, "2"):
+        with pytest.raises(ValueError, match="max_concurrency"):
+            local_model_service.LocalModelService(
+                database=None,
+                model_path="unused.gguf",
+                n_gpu_layers=0,
+                n_ctx=4096,
+                max_concurrency=bad_value,  # type: ignore[arg-type]
+            )
+
+    with pytest.raises(ValueError, match="max_concurrency"):
+        NarrativeEngine(
+            db_path=str(tmp_path / "bad_concurrency.db"),
+            repo_id="test/model",
+            max_concurrency=0,
+        )
+
+
+def test_db_validation_error_after_story_creation_does_not_retry_story_generation(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Tower", "High spire", "Quiet.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+
+    story_calls = 0
+    patch_llama_server(monkeypatch)
+
+    async def fake_create(**kwargs):
+        nonlocal story_calls
+        if kwargs.get("stream"):
+            story_calls += 1
+            return make_stream(
+                [
+                    json.dumps(
+                        {
+                            "contents": [{"kind": "Narration", "content": "Wind blows."}],
+                            "event_summary": "Wind blew.",
+                            "new_world_situation": "Windy.",
+                            "involved_character_ids": [alice.id],
+                        }
+                    )
+                ]
+            )
+        return make_completion(
+            json.dumps(
+                {
+                    "new_memory": "Felt the wind.",
+                    "opinion_alter": {"alter_data": []},
+                    "new_status": "Cold",
+                }
+            )
+        )
+
+    service = local_model_service.LocalModelService(
+        database=engine.database,
+        model_path="unused.gguf",
+        n_gpu_layers=0,
+        n_ctx=100_000,
+    )
+    attach_fake_llm(
+        service,
+        create=fake_create,
+        count_tokens=lambda text: len(text.encode("utf-8")),
+    )
+
+    def raise_db_validation_error(*args, **kwargs):
+        # Simulate an unexpected Pydantic ValidationError during DB persistence.
+        raise ValidationError.from_exception_data("SessionTurnCreate", [])
+
+    monkeypatch.setattr(
+        service.llm_service,
+        "push_story_and_character_updates",
+        raise_db_validation_error,
+    )
+
+    async def run():
+        await service.start()
+        try:
+            queue = await service.schedule_story_creation(story.id, "Step onto the ledge.")
+            events = await _drain_stream(service, queue)
+            await service.join_task_queue()
+            return events
+        finally:
+            await service.stop()
+
+    events = asyncio.run(run())
+
+    assert story_calls == 1
+    assert StreamQueueItemType.error_retry not in [e.type for e in events]
+    assert events[-1].type is StreamQueueItemType.error_fail

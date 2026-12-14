@@ -206,11 +206,13 @@ def test_benchmark_runner_records_prompts_timings_responses_and_db_reflection(
             output_dir=output_dir,
             repo_id="test/model",
             model_filename="fake.gguf",
+            max_concurrency=2,
             max_inputs=2,
             dry_run=False,
         )
     )
 
+    assert summary["metadata"]["max_concurrency"] == 2
     assert summary["overall_stats"]["pack_count"] == 2
     assert summary["overall_stats"]["total_requests"] == 4
     assert summary["overall_stats"]["succeeded_requests"] == 4
@@ -235,6 +237,9 @@ def test_benchmark_runner_records_prompts_timings_responses_and_db_reflection(
             assert req["timings"]["story_ttft_seconds"] is not None
             assert req["timings"]["avg_char_update_ttft_seconds"] is not None
             assert req["timings"]["total_ttft_seconds"] is not None
+            assert req["timings"]["character_update_wall_seconds"] > 0
+            assert req["timings"]["total_llm_wall_seconds"] > 0
+            assert req["timings"]["total_llm_wall_seconds"] <= req["timings"]["total_llm_seconds"] + 1e-6
             # 1 StoryCreationResponse + 2 CharacterUpdateResponse calls
             assert len(req["prompts_and_llm_calls"]) == 3
             for call in req["prompts_and_llm_calls"]:

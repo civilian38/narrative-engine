@@ -41,12 +41,10 @@ from narrative_engine.prompts import EN_PROMPT_PACK, KO_PROMPT_PACK
 from narrative_engine.services import local_model_service
 from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
-    CharacterUpdateTask,
     StoryCreationTask,
     SummaryCharacterMemoryTask,
     SummaryStoryTask,
     USER_INPUT_PRIORITY,
-    WAIT_PRIORITY,
 )
 from tests._fake_llm import (
     attach_fake_llm,
@@ -495,7 +493,16 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
 
         async def create(self, **kwargs):
             self.calls += 1
-            if self.calls == 1:
+            if kwargs.get("stream"):
+                return make_stream(
+                    [
+                        '{"contents":[{"kind":"Narration","content":"The lantern flickered."}],'
+                        '"event_summary":"The lantern flickered.",'
+                        '"new_world_situation":"Dim hall.",'
+                        f'"involved_character_ids":[{alice.id}]}}'
+                    ]
+                )
+            if self.calls == 2:
                 return make_completion(
                     '{"new_memory":"Alice noticed the lantern.",'
                     '"opinion_alter":{"alter_data":[]},'
@@ -505,7 +512,7 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
             prompt_text = kwargs["messages"][0]["content"]
             self.summary_prompts.append(prompt_text)
             if prompt_text.startswith("Summarize story."):
-                if self.calls == 2:
+                if self.calls == 3:
                     # Exceeds KO limit (700) while within global bound (1200).
                     text = "이" * (KO_PROMPT_PACK.max_story_summary_length + 1)
                 else:
@@ -513,7 +520,7 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
                 return make_completion(f'{{"new_summary":"{text}"}}')
 
             if prompt_text.startswith("Summarize memory."):
-                if self.calls == 4:
+                if self.calls == 5:
                     # Exceeds KO limit (500) while within global bound (900).
                     text = "기" * (KO_PROMPT_PACK.max_memory_summary_length + 1)
                 else:
@@ -563,31 +570,17 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
         ),
     )
 
-    story_data = StoryCreationResponse.model_validate(
-        {
-            "contents": [{"kind": "Narration", "content": "The lantern flickered."}],
-            "event_summary": "The lantern flickered.",
-            "new_world_situation": "Dim hall.",
-            "involved_character_ids": [alice.id],
-        },
-        context={"allowed_ids": {alice.id}},
-    )
-
     async def run():
         stream_queue = asyncio.Queue()
-        task = CharacterUpdateTask(
-            priority=WAIT_PRIORITY,
+        task = StoryCreationTask(
+            priority=USER_INPUT_PRIORITY,
             session_narrative_id=story.id,
             user_input="Check the hall.",
-            prompt="Update Alice.",
-            response_model=CharacterUpdateResponse,
+            prompt="Continue the story.",
+            response_model=StoryCreationResponse,
             error_history="",
             stream_queue=stream_queue,
-            validation_context=service.llm_service.build_validation_context([]),
-            target_character_id=alice.id,
-            remaining_character_ids=[],
-            story_data=story_data,
-            character_data=[],
+            validation_context=service.llm_service.build_validation_context([alice.id]),
         )
         try:
             await service.process_task(task)
