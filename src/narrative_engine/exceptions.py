@@ -10,6 +10,12 @@ class ResourceNotFoundError(NarrativeEngineError):
         resource: str,
         resource_id: int,
     ) -> None:
+        """Initialize the exception for a missing resource.
+
+        Args:
+            resource: Domain resource name (e.g., ``"SessionNarrative"``).
+            resource_id: Missing resource primary key.
+        """
         self.resource = resource
         self.resource_id = resource_id
 

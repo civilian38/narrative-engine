@@ -10,7 +10,15 @@ from narrative_engine.config import DEBUG_MODE
 
 
 class Database:
+    """Manage SQLite connections, foreign-key enforcement, sessions, and Alembic migrations."""
+
     def __init__(self, db_path: str):
+        """Initialize the SQLAlchemy SQLite engine and session factory.
+
+        Args:
+            db_path: Path to the SQLite database file, or ``":memory:"`` for a
+                shared in-memory database.
+        """
         engine_options = {}
         if db_path == ":memory:":
             # Keep one in-memory SQLite database shared by worker threads.
@@ -28,6 +36,12 @@ class Database:
 
         @event.listens_for(self.engine, "connect")
         def enable_foreign_keys(dbapi_connection, connection_record):
+            """Enable SQLite ``PRAGMA foreign_keys=ON`` on every new DBAPI connection.
+
+            Args:
+                dbapi_connection: Raw DBAPI connection opened by SQLAlchemy.
+                connection_record: SQLAlchemy pool connection record.
+            """
             autocommit = getattr(dbapi_connection, "autocommit", None)
 
             if autocommit is not None:
@@ -48,12 +62,15 @@ class Database:
         )
 
     def create_session(self):
+        """Create and return a new unmanaged SQLAlchemy session."""
         return self.session_factory()
 
     def session(self):
+        """Return a transactional SQLAlchemy session context manager."""
         return self.session_factory.begin()
 
     def migrate(self):
+        """Run all pending Alembic migrations up to ``head``."""
         package_dir = Path(__file__).resolve().parents[1]
 
         config = Config(
@@ -78,4 +95,5 @@ class Database:
                 connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
     def close(self):
+        """Dispose of the underlying SQLAlchemy engine and connection pool."""
         self.engine.dispose()

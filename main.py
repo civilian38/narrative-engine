@@ -266,13 +266,8 @@ def print_database_results(
 
 
 def make_token_counter(engine: NarrativeEngine):
-    """Build a token counter backed by the loaded local Llama tokenizer."""
-    llm = engine.local_model_service.llm
-
-    def count_tokens(text: str) -> int:
-        return len(llm.tokenize(text.encode("utf-8"), add_bos=True, special=True))
-
-    return count_tokens
+    """Build a token counter backed by the running llama-server /tokenize endpoint."""
+    return engine.local_model_service.make_token_counter()
 
 
 def print_prompt_token_diagnostics(
@@ -284,7 +279,7 @@ def print_prompt_token_diagnostics(
     llm_service = engine.local_model_service.llm_service
     builder = llm_service.prompt_builder
     token_counter = make_token_counter(engine)
-    n_ctx = engine.local_model_service.llm.n_ctx()
+    n_ctx = engine.local_model_service.n_ctx
     story_max_output_tokens = engine.local_model_service.max_tokens
     character_max_output_tokens = min(
         engine.local_model_service.max_tokens,
@@ -385,7 +380,7 @@ def print_character_memory_summary_prompt_preview(
     llm_service = engine.local_model_service.llm_service
     token_counter = make_token_counter(engine)
     effective_n_ctx = (
-        engine.local_model_service.llm.n_ctx()
+        engine.local_model_service.n_ctx
         if n_ctx_override is None
         else n_ctx_override
     )
@@ -499,34 +494,76 @@ def format_raw_model_output(raw_text: str) -> tuple[str, bool]:
 
 def _extract_schema_title(kwargs: dict) -> str:
     response_format = kwargs.get("response_format") or {}
-    schema = response_format.get("schema") if isinstance(response_format, dict) else None
-    if isinstance(schema, dict):
-        return str(schema.get("title", "Unknown"))
+    if not isinstance(response_format, dict):
+        return "Unknown"
+    json_schema = response_format.get("json_schema")
+    if isinstance(json_schema, dict):
+        schema = json_schema.get("schema")
+        if isinstance(schema, dict) and schema.get("title"):
+            return str(schema["title"])
+        if json_schema.get("name"):
+            return str(json_schema["name"])
+    schema = response_format.get("schema")
+    if isinstance(schema, dict) and schema.get("title"):
+        return str(schema["title"])
     return "Unknown"
+
+
+def _extract_completion_text(response: object) -> str | None:
+    """Extract assistant content from an OpenAI ChatCompletion or dict response."""
+    if isinstance(response, dict):
+        choices = response.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        return str(message.get("content") or "")
+    choices = getattr(response, "choices", None)
+    if choices is not None:
+        if not choices:
+            return ""
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None) if message is not None else None
+        return str(content or "")
+    return None
+
+
+def _extract_chunk_delta_content(chunk: object) -> str | None:
+    """Extract delta content from an OpenAI ChatCompletionChunk or dict chunk."""
+    if isinstance(chunk, dict):
+        choices = chunk.get("choices") or []
+        if not choices:
+            return None
+        return choices[0].get("delta", {}).get("content")
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return None
+    delta = getattr(choices[0], "delta", None)
+    return getattr(delta, "content", None) if delta is not None else None
 
 
 def attach_prompt_printer(engine: NarrativeEngine) -> None:
     """Wrap the local LLM call so every prompt sent to the model is printed."""
-    llm = engine.local_model_service.llm
+    completions = engine.local_model_service.client.chat.completions
     token_counter = make_token_counter(engine)
-    original_create_chat_completion = llm.create_chat_completion
+    original_create = completions.create
     call_count = 0
 
-    def wrapped_create_chat_completion(*args, **kwargs):
+    async def wrapped_create(*args, **kwargs):
         nonlocal call_count
         call_count += 1
+        current_call = call_count
         messages = kwargs.get("messages")
         if messages is None and args:
             messages = args[0]
 
         schema_title = _extract_schema_title(kwargs)
-        total_prompt_tokens = sum(
-            token_counter(message.get("content", ""))
-            for message in (messages or [])
+        total_prompt_tokens = await asyncio.to_thread(
+            lambda: sum(
+                token_counter(message.get("content", ""))
+                for message in (messages or [])
+            )
         )
 
         print(
-            f"\n========== [LLM 프롬프트 #{call_count} | {schema_title} | "
+            f"\n========== [LLM 프롬프트 #{current_call} | {schema_title} | "
             f"{total_prompt_tokens} tokens] =========="
         )
         for message in messages or []:
@@ -535,26 +572,28 @@ def attach_prompt_printer(engine: NarrativeEngine) -> None:
             print(f"[role={role}]\n{content}")
         print("=" * 64)
 
-        return original_create_chat_completion(*args, **kwargs)
+        return await original_create(*args, **kwargs)
 
-    llm.create_chat_completion = wrapped_create_chat_completion
+    completions.create = wrapped_create
 
 
 def attach_raw_output_printer(engine: NarrativeEngine) -> None:
     """Wrap the local LLM call so every raw model output is formatted and printed."""
-    llm = engine.local_model_service.llm
+    completions = engine.local_model_service.client.chat.completions
     token_counter = make_token_counter(engine)
-    original_create_chat_completion = llm.create_chat_completion
+    original_create = completions.create
     call_count = 0
 
-    def print_raw_output(
+    async def print_raw_output(
         call_index: int,
         schema_title: str,
         mode: str,
         raw_text: str,
     ) -> None:
         formatted_text, is_valid_json = format_raw_model_output(raw_text)
-        output_tokens = token_counter(raw_text) if raw_text else 0
+        output_tokens = (
+            await asyncio.to_thread(token_counter, raw_text) if raw_text else 0
+        )
         format_note = "" if is_valid_json else " | raw (invalid JSON)"
         print(
             f"\n========== [LLM Raw 출력 #{call_index} | {schema_title} | "
@@ -563,33 +602,29 @@ def attach_raw_output_printer(engine: NarrativeEngine) -> None:
         print(formatted_text)
         print("=" * 64)
 
-    def wrapped_create_chat_completion(*args, **kwargs):
+    async def wrapped_create(*args, **kwargs):
         nonlocal call_count
         call_count += 1
         current_call = call_count
         schema_title = _extract_schema_title(kwargs)
 
-        response = original_create_chat_completion(*args, **kwargs)
+        response = await original_create(*args, **kwargs)
 
-        if isinstance(response, dict):
-            choices = response.get("choices") or []
-            message = choices[0].get("message", {}) if choices else {}
-            raw_text = message.get("content") or ""
-            print_raw_output(current_call, schema_title, "non-stream", raw_text)
+        raw_text = _extract_completion_text(response)
+        if raw_text is not None:
+            await print_raw_output(current_call, schema_title, "non-stream", raw_text)
             return response
 
-        def stream_wrapper():
+        async def stream_wrapper():
             chunks: list[str] = []
             try:
-                for chunk in response:
-                    choices = chunk.get("choices") or []
-                    if choices:
-                        content = choices[0].get("delta", {}).get("content")
-                        if content is not None:
-                            chunks.append(content)
+                async for chunk in response:
+                    content = _extract_chunk_delta_content(chunk)
+                    if content is not None:
+                        chunks.append(content)
                     yield chunk
             finally:
-                print_raw_output(
+                await print_raw_output(
                     current_call,
                     schema_title,
                     "stream",
@@ -598,7 +633,7 @@ def attach_raw_output_printer(engine: NarrativeEngine) -> None:
 
         return stream_wrapper()
 
-    llm.create_chat_completion = wrapped_create_chat_completion
+    completions.create = wrapped_create
 
 
 def enable_demo_summary_trigger(
@@ -609,7 +644,7 @@ def enable_demo_summary_trigger(
 ) -> None:
     """Lower summary trigger/target ratios so the short demo session triggers compaction."""
     llm_service = engine.local_model_service.llm_service
-    original_find_story_cutoff = llm_service.find_target_story_summary_cutoff_index
+    original_find_story_cutoff = llm_service.find_target_story_cutoff_index
     original_find_memory_cutoff = llm_service.find_target_character_memory_cutoff_index
 
     def wrapped_find_story_cutoff(
@@ -646,26 +681,26 @@ def enable_demo_summary_trigger(
             **kwargs,
         )
 
-    llm_service.find_target_story_summary_cutoff_index = wrapped_find_story_cutoff
+    llm_service.find_target_story_cutoff_index = wrapped_find_story_cutoff
     llm_service.find_target_character_memory_cutoff_index = wrapped_find_memory_cutoff
 
 
 def attach_summary_observer(engine: NarrativeEngine) -> None:
     """Log summary prompts, raw LLM outputs, and DB persistence results as summaries run."""
-    llm = engine.local_model_service.llm
+    completions = engine.local_model_service.client.chat.completions
     llm_service = engine.local_model_service.llm_service
     token_counter = make_token_counter(engine)
 
-    original_create_chat_completion = llm.create_chat_completion
+    original_create = completions.create
     original_push_story_summary = llm_service.push_story_summary_result
     original_push_memory_summary = llm_service.push_character_memory_summary_result
     summary_call_count = 0
 
-    def wrapped_create_chat_completion(*args, **kwargs):
+    async def wrapped_create(*args, **kwargs):
         nonlocal summary_call_count
         schema_title = _extract_schema_title(kwargs)
         if schema_title not in SUMMARY_SCHEMA_TITLES:
-            return original_create_chat_completion(*args, **kwargs)
+            return await original_create(*args, **kwargs)
 
         summary_call_count += 1
         current_call = summary_call_count
@@ -679,9 +714,11 @@ def attach_summary_observer(engine: NarrativeEngine) -> None:
         if messages is None and args:
             messages = args[0]
 
-        prompt_tokens = sum(
-            token_counter(message.get("content", ""))
-            for message in (messages or [])
+        prompt_tokens = await asyncio.to_thread(
+            lambda: sum(
+                token_counter(message.get("content", ""))
+                for message in (messages or [])
+            )
         )
         print(
             f"\n========== [요약 프롬프트 #{current_call} | {summary_label} "
@@ -694,15 +731,15 @@ def attach_summary_observer(engine: NarrativeEngine) -> None:
         print("=" * 72)
 
         started_at = time.perf_counter()
-        response = original_create_chat_completion(*args, **kwargs)
+        response = await original_create(*args, **kwargs)
         elapsed = time.perf_counter() - started_at
 
-        if isinstance(response, dict):
-            choices = response.get("choices") or []
-            message = choices[0].get("message", {}) if choices else {}
-            raw_text = message.get("content") or ""
+        raw_text = _extract_completion_text(response)
+        if raw_text is not None:
             formatted_text, is_valid_json = format_raw_model_output(raw_text)
-            output_tokens = token_counter(raw_text) if raw_text else 0
+            output_tokens = (
+                await asyncio.to_thread(token_counter, raw_text) if raw_text else 0
+            )
             char_len_note = ""
             if is_valid_json:
                 parsed = json.loads(raw_text)
@@ -764,7 +801,7 @@ def attach_summary_observer(engine: NarrativeEngine) -> None:
         )
         return persisted
 
-    llm.create_chat_completion = wrapped_create_chat_completion
+    completions.create = wrapped_create
     llm_service.push_story_summary_result = wrapped_push_story_summary
     llm_service.push_character_memory_summary_result = wrapped_push_memory_summary
 
@@ -1160,7 +1197,7 @@ async def main(
 
         print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
         summary_wait_started = time.perf_counter()
-        await engine.local_model_service.task_queue.join()
+        await engine.local_model_service.join_task_queue()
         summary_seconds = time.perf_counter() - summary_wait_started
         print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
 

@@ -19,7 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 class SessionNarrativeService:
+    """CRUD and compaction service for :class:`SessionNarrative` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     def create(
@@ -28,9 +35,15 @@ class SessionNarrativeService:
             title: str | None = None,
             user_note: str | None = None,
     ) -> SessionNarrativeRetrieve:
+        """Create a playable session narrative snapshot from a template and clone its characters.
 
+        Args:
+            template_narrative_id: Source ``TemplateNarrative`` ID.
+            title: Optional session title (1-100 chars); defaults to template ``name``.
+            user_note: Optional user-authored guidance injected into prompts.
+        """
         with self.database.session() as session:
-            template = session.get(
+            template_narrative = session.get(
                 TemplateNarrative,
                 template_narrative_id,
                 options=[
@@ -40,7 +53,7 @@ class SessionNarrativeService:
                 ],
             )
 
-            if template is None:
+            if template_narrative is None:
                 raise ResourceNotFoundError(
                     resource="TemplateNarrative",
                     resource_id=template_narrative_id,
@@ -48,9 +61,9 @@ class SessionNarrativeService:
 
             data = SessionNarrativeCreate(
                 template_narrative_id=template_narrative_id,
-                title=title if title is not None else template.name,
-                world_description=template.world_description,
-                situation=template.initial_situation,
+                title=title if title is not None else template_narrative.name,
+                world_description=template_narrative.world_description,
+                situation=template_narrative.initial_situation,
                 user_note=user_note,
             )
 
@@ -58,11 +71,11 @@ class SessionNarrativeService:
                 **data.model_dump(),
                 session_characters=[
                     SessionCharacter(
-                        name=character.name,
-                        background_description=character.background_description,
-                        status=character.initial_status,
+                        name=template_character.name,
+                        background_description=template_character.background_description,
+                        status=template_character.initial_status,
                     )
-                    for character in template.template_characters
+                    for template_character in template_narrative.template_characters
                 ],
             )
 
@@ -75,11 +88,16 @@ class SessionNarrativeService:
 
         return result
 
-    def get(self, id: int) -> SessionNarrativeRetrieve:
+    def get(self, resource_id: int) -> SessionNarrativeRetrieve:
+        """Fetch a session narrative by ID with its characters.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrative``.
+        """
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionNarrative.session_characters)
                 ]
@@ -88,7 +106,7 @@ class SessionNarrativeService:
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             return SessionNarrativeRetrieve.model_validate(
@@ -99,7 +117,11 @@ class SessionNarrativeService:
         self,
         search_term: str | None = None,
     ) -> list[SessionNarrativeList]:
+        """List session narratives ordered by ID.
 
+        Args:
+            search_term: Optional substring filter matched against ``title``.
+        """
         statement = select(SessionNarrative)
 
         if search_term and search_term.strip():
@@ -121,17 +143,22 @@ class SessionNarrativeService:
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs,
     ) -> SessionNarrativeRetrieve:
+        """Partially update a session narrative.
 
+        Args:
+            resource_id: Primary key of the ``SessionNarrative`` to update.
+            **kwargs: Fields accepted by :class:`SessionNarrativeUpdate`.
+        """
         data = SessionNarrativeUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionNarrative.session_characters)
                 ]
@@ -140,7 +167,7 @@ class SessionNarrativeService:
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             for field, value in update_data.items():
@@ -152,7 +179,7 @@ class SessionNarrativeService:
 
     def update_story_compaction(
         self,
-        id: int,
+        resource_id: int,
         story_cutoff_index: int,
         pre_cutoff_story_summary: str | None,
     ) -> SessionNarrativeRetrieve:
@@ -160,6 +187,11 @@ class SessionNarrativeService:
 
         Not editable via :meth:`update`. Changing ``story_cutoff_index`` emits a
         warning log because misalignment with verbatim turns can degrade LLM output.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrative`` to update.
+            story_cutoff_index: Non-negative compaction boundary turn index.
+            pre_cutoff_story_summary: Consolidated summary before the cutoff, or ``None``.
         """
         data = SessionNarrativeStoryCompactionUpdate(
             story_cutoff_index=story_cutoff_index,
@@ -169,7 +201,7 @@ class SessionNarrativeService:
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionNarrative.session_characters)
                 ],
@@ -178,7 +210,7 @@ class SessionNarrativeService:
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             previous_cutoff = session_narrative.story_cutoff_index
@@ -192,21 +224,26 @@ class SessionNarrativeService:
                     "SessionNarrative %s story_cutoff_index changed (%s -> %s). "
                     "Arbitrarily modifying story_cutoff_index may desynchronize "
                     "pre_cutoff_story_summary from turn history and degrade LLM response quality.",
-                    id,
+                    resource_id,
                     previous_cutoff,
                     data.story_cutoff_index,
                 )
 
             return SessionNarrativeRetrieve.model_validate(session_narrative)
 
-    def delete(self, id: int) -> None:
+    def delete(self, resource_id: int) -> None:
+        """Delete a session narrative by ID, cascading to child session records.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrative`` to delete.
+        """
         with self.database.session() as session:
-            session_narrative = session.get(SessionNarrative, id)
+            session_narrative = session.get(SessionNarrative, resource_id)
 
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             session.delete(session_narrative)

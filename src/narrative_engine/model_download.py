@@ -17,7 +17,14 @@ def resolve_model_path(
     model_filename: str | None = None,
     revision: str = "main",
 ) -> str:
-    """Check a Hub model, then keep or replace the single local GGUF file."""
+    """Resolve and cache a single local GGUF model file from Hugging Face Hub.
+
+    Args:
+        repo_id: Hugging Face repository ID in ``"organization/model"`` format.
+        model_filename: Relative path to a ``.gguf`` file within the repository;
+            may be omitted only when the repository contains exactly one GGUF file.
+        revision: Branch name, tag, or commit hash to resolve.
+    """
     _validate_repo_id(repo_id)
     if model_filename is not None:
         _validate_model_filename(model_filename)
@@ -157,6 +164,7 @@ def resolve_model_path(
 
 
 def _read_model_state() -> dict[str, Any] | None:
+    """Read and return cached active model metadata, or ``None`` if unavailable."""
     if not MODEL_STATE_PATH.is_file():
         return None
     try:
@@ -168,18 +176,29 @@ def _read_model_state() -> dict[str, Any] | None:
 
 
 def _delete_model_state() -> None:
+    """Remove the cached model metadata file if it exists."""
     if MODEL_STATE_PATH.is_file():
         logger.info("Deleting previous model metadata: %s", MODEL_STATE_PATH)
         MODEL_STATE_PATH.unlink()
 
 
 def _validate_repo_id(repo_id: str) -> None:
+    """Validate that a Hugging Face repository ID has ``organization/model`` format.
+
+    Args:
+        repo_id: Repository identifier to validate.
+    """
     parts = repo_id.split("/")
     if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
         raise ValueError("repo_id must have the form 'organization/model'.")
 
 
 def _validate_model_filename(model_filename: str) -> None:
+    """Validate that a model filename is a safe relative ``.gguf`` path.
+
+    Args:
+        model_filename: Relative GGUF filename to validate.
+    """
     path = Path(model_filename)
     if path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".gguf":
         raise ValueError("model_filename must be a relative path to a .gguf file.")

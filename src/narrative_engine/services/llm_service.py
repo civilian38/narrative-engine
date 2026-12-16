@@ -1,4 +1,5 @@
-from typing import cast, Dict
+from collections.abc import Mapping
+from typing import cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import raiseload, selectinload
@@ -67,6 +68,13 @@ class LLMService:
         language: str | None = None,
         prompt_pack: PromptPack | None = None,
     ):
+        """Initialize the LLM service with database access and localized prompt builder.
+
+        Args:
+            database: Active :class:`Database` instance.
+            language: Optional built-in prompt language code; defaults to ``DEFAULT_LANGUAGE``.
+            prompt_pack: Optional custom :class:`PromptPack` overriding ``language``.
+        """
         self.database = database
         self.prompt_pack = resolve_prompt_pack(
             language=language,
@@ -75,16 +83,41 @@ class LLMService:
         self.prompt_builder = PromptBuilder(self.prompt_pack)
 
     @staticmethod
-    def allowed_id_config_generator(
+    def create_validation_context(
         allowed_ids: list[int] | None = None,
         prompt_pack: PromptPack | None = None,
+        *,
+        allowed_character_names: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
-        if allowed_ids is None and prompt_pack is None:
+        """Build a Pydantic validation context dictionary for LLM output schemas.
+
+        Args:
+            allowed_ids: Optional list of permitted character IDs.
+            prompt_pack: Optional :class:`PromptPack` supplying per-language length limits.
+            allowed_character_names: Optional ``{character_id: character_name}`` map used
+                to verify returned character names match DB records.
+        """
+        if (
+            allowed_ids is None
+            and prompt_pack is None
+            and allowed_character_names is None
+        ):
             return None
 
         context: dict[str, object] = {}
         if allowed_ids is not None:
-            context["allowed_ids"] = set(allowed_ids)
+            allowed_id_set = set(allowed_ids)
+            context["allowed_ids"] = allowed_id_set
+            if allowed_character_names is not None:
+                context["allowed_character_names"] = {
+                    character_id: name
+                    for character_id, name in allowed_character_names.items()
+                    if character_id in allowed_id_set
+                }
+        elif allowed_character_names is not None:
+            names_map = dict(allowed_character_names)
+            context["allowed_ids"] = set(names_map.keys())
+            context["allowed_character_names"] = names_map
         if prompt_pack is not None:
             context.update(
                 {
@@ -102,40 +135,58 @@ class LLMService:
     def build_validation_context(
         self,
         allowed_ids: list[int] | None = None,
+        *,
+        allowed_character_names: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
-        """Build Pydantic validation context with allowed IDs and active locale length limits."""
-        return self.allowed_id_config_generator(
+        """Build Pydantic validation context using this service's active prompt pack.
+
+        Args:
+            allowed_ids: Optional list of permitted character IDs.
+            allowed_character_names: Optional ``{character_id: character_name}`` mapping.
+        """
+        return self.create_validation_context(
             allowed_ids,
             prompt_pack=self.prompt_pack,
+            allowed_character_names=allowed_character_names,
         )
 
     @staticmethod
-    def _to_dialogue_input(dialogue: SessionDialogue) -> DialogueInput:
-        kind = cast(DialogueKind, dialogue.kind.value)
-        if dialogue.kind == DialogueType.Narration:
-            return DialogueInput(kind=kind, content=dialogue.content)
+    def _to_dialogue_input(session_dialogue: SessionDialogue) -> DialogueInput:
+        """Convert a :class:`SessionDialogue` ORM row into a :class:`DialogueInput` DTO.
 
-        if dialogue.speaker is None:
+        Args:
+            session_dialogue: Loaded ``SessionDialogue`` instance (with ``speaker`` if dialogue).
+        """
+        kind = cast(DialogueKind, session_dialogue.kind.value)
+        if session_dialogue.kind == DialogueType.Narration:
+            return DialogueInput(kind=kind, content=session_dialogue.content)
+
+        if session_dialogue.speaker is None:
             raise InvalidOperationError(
-                f"Dialogue {dialogue.id} is missing its speaker."
+                f"Dialogue {session_dialogue.id} is missing its speaker."
             )
         return DialogueInput(
             kind=kind,
-            content=dialogue.content,
-            speaker_id=dialogue.speaker.id,
-            speaker_name=dialogue.speaker.name,
+            content=session_dialogue.content,
+            speaker_id=session_dialogue.speaker.id,
+            speaker_name=session_dialogue.speaker.name,
         )
 
     @classmethod
-    def _to_turn_input(cls, turn: SessionTurn) -> TurnInput:
+    def _to_turn_input(cls, session_turn: SessionTurn) -> TurnInput:
+        """Convert a :class:`SessionTurn` ORM row into a :class:`TurnInput` DTO.
+
+        Args:
+            session_turn: Loaded ``SessionTurn`` instance with eager-loaded dialogues.
+        """
         return TurnInput(
-            turn_index=turn.turn_index,
-            event_summary=turn.event_summary,
+            turn_index=session_turn.turn_index,
+            event_summary=session_turn.event_summary,
             dialogues=tuple(
-                cls._to_dialogue_input(dialogue)
-                for dialogue in turn.session_dialogues
+                cls._to_dialogue_input(session_dialogue)
+                for session_dialogue in session_turn.session_dialogues
             ),
-            user_input=turn.user_input,
+            user_input=session_turn.user_input,
         )
 
     @classmethod
@@ -143,6 +194,11 @@ class LLMService:
         cls,
         session_narrative: SessionNarrative,
     ) -> NarrativeContextInput:
+        """Convert a :class:`SessionNarrative` ORM row into a :class:`NarrativeContextInput` DTO.
+
+        Args:
+            session_narrative: Loaded ``SessionNarrative`` instance with eager-loaded turns.
+        """
         return NarrativeContextInput(
             title=session_narrative.title,
             world_description=session_narrative.world_description,
@@ -151,43 +207,50 @@ class LLMService:
             story_cutoff_index=session_narrative.story_cutoff_index,
             pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
             turns=tuple(
-                cls._to_turn_input(turn)
-                for turn in session_narrative.session_turns
+                cls._to_turn_input(session_turn)
+                for session_turn in session_narrative.session_turns
             ),
         )
 
     @staticmethod
     def _to_character_prompt_input(
-        character: SessionCharacter,
+        session_character: SessionCharacter,
         *,
         include_memories: bool,
     ) -> CharacterPromptInput:
+        """Convert a :class:`SessionCharacter` ORM row into a :class:`CharacterPromptInput` DTO.
+
+        Args:
+            session_character: Loaded ``SessionCharacter`` instance with eager-loaded opinions
+                (and memories when ``include_memories=True``).
+            include_memories: Whether to populate ``memories`` on the returned DTO.
+        """
         memories = (
             tuple(
                 CharacterMemoryInput(
-                    turn_index=memory.session_turn.turn_index,
-                    memory=memory.memory,
+                    turn_index=memory_record.session_turn.turn_index,
+                    memory=memory_record.memory,
                 )
-                for memory in character.session_character_memories
+                for memory_record in session_character.session_character_memories
             )
             if include_memories
             else ()
         )
         opinions_to_others = tuple(
             CharacterOpinionInput(
-                character_id=opinion.to_character.id,
-                character_name=opinion.to_character.name,
-                opinion=opinion.opinion,
+                character_id=opinion_record.to_character.id,
+                character_name=opinion_record.to_character.name,
+                opinion=opinion_record.opinion,
             )
-            for opinion in character.opinions_to_others
+            for opinion_record in session_character.opinions_to_others
         )
         return CharacterPromptInput(
-            id=character.id,
-            name=character.name,
-            background_description=character.background_description,
-            status=character.status,
-            memory_cutoff_index=character.memory_cutoff_index,
-            pre_cutoff_memory_summary=character.pre_cutoff_memory_summary,
+            id=session_character.id,
+            name=session_character.name,
+            background_description=session_character.background_description,
+            status=session_character.status,
+            memory_cutoff_index=session_character.memory_cutoff_index,
+            pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
             memories=memories,
             opinions_to_others=opinions_to_others,
         )
@@ -196,7 +259,11 @@ class LLMService:
         self,
         session_narrative_id: int,
     ) -> StoryPromptInput:
-        """Load an immutable :class:`StoryPromptInput` snapshot without lazy queries."""
+        """Load an immutable :class:`StoryPromptInput` snapshot without lazy queries.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+        """
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
@@ -228,8 +295,8 @@ class LLMService:
             return StoryPromptInput(
                 narrative=self._to_narrative_context_input(session_narrative),
                 characters=tuple(
-                    self._to_character_prompt_input(character, include_memories=False)
-                    for character in session_narrative.session_characters
+                    self._to_character_prompt_input(session_character, include_memories=False)
+                    for session_character in session_narrative.session_characters
                 ),
             )
 
@@ -237,9 +304,13 @@ class LLMService:
         self,
         session_character_id: int,
     ) -> CharacterUpdatePromptInput:
-        """Load an immutable :class:`CharacterUpdatePromptInput` snapshot without lazy queries."""
+        """Load an immutable :class:`CharacterUpdatePromptInput` snapshot without lazy queries.
+
+        Args:
+            session_character_id: Primary key of the target ``SessionCharacter``.
+        """
         with self.database.session() as session:
-            character = session.get(
+            session_character = session.get(
                 SessionCharacter,
                 session_character_id,
                 options=[
@@ -265,21 +336,21 @@ class LLMService:
                     raiseload("*"),
                 ],
             )
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=session_character_id,
                 )
 
-            story = character.session_narrative
+            session_narrative = session_character.session_narrative
             other_characters = tuple(
                 CharacterIdentityInput(id=other.id, name=other.name)
-                for other in story.session_characters
-                if other.id != character.id
+                for other in session_narrative.session_characters
+                if other.id != session_character.id
             )
             return CharacterUpdatePromptInput(
-                narrative=self._to_narrative_context_input(story),
-                character=self._to_character_prompt_input(character, include_memories=True),
+                narrative=self._to_narrative_context_input(session_narrative),
+                character=self._to_character_prompt_input(session_character, include_memories=True),
                 other_characters=other_characters,
             )
 
@@ -288,7 +359,12 @@ class LLMService:
         session_narrative_id: int,
         target_turn_index: int,
     ) -> StorySummaryInput:
-        """Load a :class:`StorySummaryInput` via bounded queries up through ``target_turn_index``."""
+        """Load a :class:`StorySummaryInput` via bounded queries up through ``target_turn_index``.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            target_turn_index: Inclusive non-negative upper bound turn index to fetch.
+        """
         if (
             isinstance(target_turn_index, bool)
             or not isinstance(target_turn_index, int)
@@ -330,7 +406,7 @@ class LLMService:
                 world_description=session_narrative.world_description,
                 story_cutoff_index=session_narrative.story_cutoff_index,
                 pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
-                turns=tuple(self._to_turn_input(turn) for turn in turn_rows),
+                turns=tuple(self._to_turn_input(session_turn) for session_turn in turn_rows),
             )
 
     def load_character_memory_summary_input(
@@ -338,7 +414,12 @@ class LLMService:
         session_character_id: int,
         target_turn_index: int,
     ) -> CharacterMemorySummaryInput:
-        """Load a :class:`CharacterMemorySummaryInput` via bounded JOIN queries up through ``target_turn_index``."""
+        """Load a :class:`CharacterMemorySummaryInput` via bounded JOIN queries up through ``target_turn_index``.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            target_turn_index: Inclusive non-negative upper bound turn index to fetch.
+        """
         if (
             isinstance(target_turn_index, bool)
             or not isinstance(target_turn_index, int)
@@ -347,12 +428,12 @@ class LLMService:
             raise ValueError("target_turn_index must be a non-negative integer.")
 
         with self.database.session() as session:
-            character = session.get(
+            session_character = session.get(
                 SessionCharacter,
                 session_character_id,
                 options=[raiseload("*")],
             )
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=session_character_id,
@@ -390,9 +471,9 @@ class LLMService:
                     )
                     .order_by(SessionDialogue.session_turn_id, SessionDialogue.position)
                 ).all()
-                for dialogue in dialogue_rows:
-                    dialogues_by_turn_id.setdefault(dialogue.session_turn_id, []).append(
-                        self._to_dialogue_input(dialogue)
+                for session_dialogue in dialogue_rows:
+                    dialogues_by_turn_id.setdefault(session_dialogue.session_turn_id, []).append(
+                        self._to_dialogue_input(session_dialogue)
                     )
 
             turn_pairs = tuple(
@@ -405,11 +486,11 @@ class LLMService:
                 for row in rows
             )
             return CharacterMemorySummaryInput(
-                character_id=character.id,
-                character_name=character.name,
-                background_description=character.background_description,
-                memory_cutoff_index=character.memory_cutoff_index,
-                pre_cutoff_memory_summary=character.pre_cutoff_memory_summary,
+                character_id=session_character.id,
+                character_name=session_character.name,
+                background_description=session_character.background_description,
+                memory_cutoff_index=session_character.memory_cutoff_index,
+                pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
                 turn_pairs=turn_pairs,
             )
 
@@ -419,7 +500,14 @@ class LLMService:
         user_input: str,
         return_allowed_ids: bool = False,
     ) -> tuple[list[int], str] | str:
-        """Create a story-generation prompt from the current session state."""
+        """Create a story-generation prompt from the current session state.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or direction text driving the next turn.
+            return_allowed_ids: When ``True``, returns ``(allowed_ids, prompt)``;
+                otherwise returns only ``prompt``.
+        """
         story_input = self.load_story_prompt_input(session_narrative_id)
         character_ids, prompt = self.prompt_builder.build_story_prompt(
             story_input,
@@ -428,6 +516,32 @@ class LLMService:
         if return_allowed_ids:
             return character_ids, prompt
         return prompt
+
+    def create_story_prompt_and_validation_context(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a story-generation prompt and its DB-backed validation context from one snapshot.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or direction text driving the next turn.
+        """
+        story_input = self.load_story_prompt_input(session_narrative_id)
+        character_ids, prompt = self.prompt_builder.build_story_prompt(
+            story_input,
+            user_input,
+        )
+        allowed_character_names = {
+            character.id: character.name
+            for character in story_input.characters
+        }
+        validation_context = self.build_validation_context(
+            character_ids,
+            allowed_character_names=allowed_character_names,
+        )
+        return prompt, validation_context
 
     def create_story_summary_prompt(
         self,
@@ -438,7 +552,15 @@ class LLMService:
         *,
         max_output_tokens: int = MAX_TOKENS,
     ) -> str:
-        """Create a story compaction prompt for turns up through ``target_turn_index``."""
+        """Create a story compaction prompt for turns up through ``target_turn_index``.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            target_turn_index: Inclusive upper bound turn index to summarize.
+            token_counter: Tokenizer callback used for budget checks.
+            n_ctx: Total model context window size in tokens.
+            max_output_tokens: Reserved output tokens for the summary response.
+        """
         summary_input = self.load_story_summary_input(
             session_narrative_id,
             target_turn_index,
@@ -460,7 +582,15 @@ class LLMService:
         *,
         max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP,
     ) -> str:
-        """Create a character memory compaction prompt for turns up through ``target_turn_index``."""
+        """Create a character memory compaction prompt for turns up through ``target_turn_index``.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            target_turn_index: Inclusive upper bound turn index to summarize.
+            token_counter: Tokenizer callback used for budget checks.
+            n_ctx: Total model context window size in tokens.
+            max_output_tokens: Reserved output tokens for the summary response.
+        """
         summary_input = self.load_character_memory_summary_input(
             session_character_id,
             target_turn_index,
@@ -477,14 +607,21 @@ class LLMService:
         self,
         session_narrative_id: int,
         user_input: str,
-        creation_result: StoryCreationResponse
+        story_result: StoryCreationResponse,
     ) -> SessionTurnRetrieve:
+        """Persist a newly generated story turn and updated world situation.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or prompt text that produced this turn.
+            story_result: Validated story creation output from the LLM.
+        """
         with self.database.session() as session:
             session_turn = self._push_story_creation_result(
                 session,
                 session_narrative_id,
                 user_input,
-                creation_result,
+                story_result,
             )
             return SessionTurnRetrieve.model_validate(session_turn)
 
@@ -495,7 +632,14 @@ class LLMService:
         story_result: StoryCreationResponse,
         character_updates: list[tuple[int, CharacterUpdateResponse]],
     ) -> SessionTurnRetrieve:
-        """Persist the new turn and all character updates in one transaction."""
+        """Persist the new turn and all character updates in one transaction.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or prompt text that produced this turn.
+            story_result: Validated story creation output from the LLM.
+            character_updates: Sequence of ``(session_character_id, CharacterUpdateResponse)`` pairs.
+        """
         with self.database.session() as session:
             session_turn = self._push_story_creation_result(
                 session,
@@ -504,10 +648,10 @@ class LLMService:
                 story_result,
             )
 
-            for character_id, update_result in character_updates:
+            for session_character_id, update_result in character_updates:
                 self._push_character_update_result(
                     session,
-                    character_id,
+                    session_character_id,
                     session_turn,
                     update_result,
                 )
@@ -519,51 +663,73 @@ class LLMService:
         self,
         session_narrative_id: int,
         story_cutoff_index: int,
-        summary_result: StorySummaryResponse
+        summary_result: StorySummaryResponse,
     ) -> SessionNarrativeRetrieve:
+        """Persist updated story compaction cutoff and pre-cutoff summary.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            story_cutoff_index: New non-negative story compaction cutoff index.
+            summary_result: Validated story summary output from the LLM.
+        """
         with self.database.session() as session:
-            narrative = session.get(SessionNarrative, session_narrative_id)
-            if narrative is None:
+            session_narrative = session.get(SessionNarrative, session_narrative_id)
+            if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
                 )
 
-            narrative.story_cutoff_index = story_cutoff_index
-            narrative.pre_cutoff_story_summary = summary_result.new_summary
+            session_narrative.story_cutoff_index = story_cutoff_index
+            session_narrative.pre_cutoff_story_summary = summary_result.new_summary
             session.flush()
 
-            return SessionNarrativeRetrieve.model_validate(narrative)
+            return SessionNarrativeRetrieve.model_validate(session_narrative)
 
     def push_character_memory_summary_result(
         self,
-        character_id: int,
+        session_character_id: int,
         memory_cutoff_index: int,
-        summary_result: CharacterMemorySummaryResponse
+        summary_result: CharacterMemorySummaryResponse,
     ) -> SessionCharacterRetrieve:
+        """Persist updated character memory compaction cutoff and pre-cutoff summary.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            memory_cutoff_index: New non-negative memory compaction cutoff index.
+            summary_result: Validated character memory summary output from the LLM.
+        """
         with self.database.session() as session:
-            character = session.get(SessionCharacter, character_id)
-            if character is None:
+            session_character = session.get(SessionCharacter, session_character_id)
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=character_id,
+                    resource_id=session_character_id,
                 )
 
-            character.memory_cutoff_index = memory_cutoff_index
-            character.pre_cutoff_memory_summary = summary_result.new_summary
+            session_character.memory_cutoff_index = memory_cutoff_index
+            session_character.pre_cutoff_memory_summary = summary_result.new_summary
             session.flush()
 
-            return SessionCharacterRetrieve.model_validate(character)
+            return SessionCharacterRetrieve.model_validate(session_character)
 
     @staticmethod
     def _push_story_creation_result(
         session,
         session_narrative_id: int,
         user_input: str,
-        creation_result: StoryCreationResponse,
+        story_result: StoryCreationResponse,
     ) -> SessionTurn:
-        story = session.get(SessionNarrative, session_narrative_id)
-        if story is None:
+        """Insert the turn, dialogues, and updated world situation inside an open session.
+
+        Args:
+            session: Active SQLAlchemy session.
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or prompt text for the turn.
+            story_result: Validated story creation output from the LLM.
+        """
+        session_narrative = session.get(SessionNarrative, session_narrative_id)
+        if session_narrative is None:
             raise ResourceNotFoundError(
                 resource="SessionNarrative",
                 resource_id=session_narrative_id,
@@ -577,14 +743,14 @@ class LLMService:
         session_turn_data = SessionTurnCreate(
             turn_index=(next_turn_index + 1) if next_turn_index is not None else 0,
             user_input=user_input,
-            event_summary=creation_result.event_summary,
+            event_summary=story_result.event_summary,
             session_narrative_id=session_narrative_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
         session.add(session_turn)
         session.flush()
 
-        for index, content in enumerate(creation_result.contents):
+        for index, content in enumerate(story_result.contents):
             dialogue_data = SessionDialogueCreate(
                 session_turn_id=session_turn.id,
                 content=content.content,
@@ -592,14 +758,20 @@ class LLMService:
                 kind=cast(DialogueType, cast(object, content.kind)),
                 speaker_id=content.speaker_id if isinstance(content, DialogueOutput) else None,
             )
-            SessionDialogueService.validate_speaker(
+            speaker = SessionDialogueService.validate_speaker(
                 session,
                 session_turn,
                 dialogue_data.speaker_id,
             )
+            if isinstance(content, DialogueOutput) and speaker is not None:
+                if content.speaker_name != speaker.name:
+                    raise InvalidOperationError(
+                        f"Dialogue speaker_name {content.speaker_name!r} does not match "
+                        f"SessionCharacter id={speaker.id} (expected {speaker.name!r})."
+                    )
             session.add(SessionDialogue(**dialogue_data.model_dump()))
 
-        story.situation = creation_result.new_world_situation
+        session_narrative.situation = story_result.new_world_situation
         session.flush()
         return session_turn
 
@@ -609,7 +781,14 @@ class LLMService:
         story_result: StoryCreationResponse,
         return_allowed_ids: bool = False,
     ) -> tuple[list[int], str] | str:
-        """Create a prompt to update one character from their perspective."""
+        """Create a prompt to update one character from their perspective.
+
+        Args:
+            session_character_id: Primary key of the target ``SessionCharacter``.
+            story_result: Newly generated story output for the current turn.
+            return_allowed_ids: When ``True``, returns ``(allowed_target_ids, prompt)``;
+                otherwise returns only ``prompt``.
+        """
         update_input = self.load_character_update_prompt_input(session_character_id)
         other_character_ids, prompt = (
             self.prompt_builder.build_character_update_prompt(
@@ -621,12 +800,48 @@ class LLMService:
             return other_character_ids, prompt
         return prompt
 
+    def create_character_update_prompt_and_validation_context(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a character-update prompt and its DB-backed validation context from one snapshot.
+
+        Args:
+            session_character_id: Primary key of the target ``SessionCharacter``.
+            story_result: Newly generated story output for the current turn.
+        """
+        update_input = self.load_character_update_prompt_input(session_character_id)
+        other_character_ids, prompt = (
+            self.prompt_builder.build_character_update_prompt(
+                update_input,
+                story_result,
+            )
+        )
+        allowed_character_names = {
+            other.id: other.name
+            for other in update_input.other_characters
+            if other.id != update_input.character.id
+        }
+        validation_context = self.build_validation_context(
+            other_character_ids,
+            allowed_character_names=allowed_character_names,
+        )
+        return prompt, validation_context
+
     def push_character_update_result(
         self,
         session_character_id: int,
         session_turn_id: int,
-        creation_result: CharacterUpdateResponse
+        update_result: CharacterUpdateResponse,
     ) -> SessionCharacterRetrieve:
+        """Persist a single character's status, memory, and changed opinions for a turn.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            session_turn_id: Primary key of the ``SessionTurn``.
+            update_result: Validated character update output from the LLM.
+        """
         with self.database.session() as session:
             session_turn = session.get(
                 SessionTurn,
@@ -638,51 +853,69 @@ class LLMService:
                     resource_id=session_turn_id,
                 )
 
-            character = self._push_character_update_result(
+            session_character = self._push_character_update_result(
                 session,
                 session_character_id,
                 session_turn,
-                creation_result,
+                update_result,
             )
-            return SessionCharacterRetrieve.model_validate(character)
+            return SessionCharacterRetrieve.model_validate(session_character)
 
     @staticmethod
     def _push_character_update_result(
         session,
         session_character_id: int,
         session_turn: SessionTurn,
-        creation_result: CharacterUpdateResponse,
+        update_result: CharacterUpdateResponse,
     ) -> SessionCharacter:
-        character = session.get(
+        """Apply status, opinion changes, and new turn memory inside an open session.
+
+        Args:
+            session: Active SQLAlchemy session.
+            session_character_id: Primary key of the ``SessionCharacter``.
+            session_turn: Persisted ``SessionTurn`` ORM instance.
+            update_result: Validated character update output from the LLM.
+        """
+        session_character = session.get(
             SessionCharacter,
             session_character_id,
-            options=[selectinload(SessionCharacter.opinions_to_others)],
+            options=[
+                selectinload(SessionCharacter.opinions_to_others).selectinload(
+                    SessionCharacterOpinion.to_character
+                )
+            ],
         )
-        if character is None:
+        if session_character is None:
             raise ResourceNotFoundError(
                 resource="SessionCharacter",
                 resource_id=session_character_id,
             )
 
-        if character.session_narrative_id != session_turn.session_narrative_id:
+        if session_character.session_narrative_id != session_turn.session_narrative_id:
             raise InvalidOperationError(
                 "The character update cannot be applied because the character and turn belong to different sessions.",
             )
 
-        character.status = creation_result.new_status
+        session_character.status = update_result.new_status
 
-        for alter_data in creation_result.opinion_alter.alter_data:
+        for alter_data in update_result.opinion_alter.alter_data:
             opinion_to = next(
-                (opinion for opinion in character.opinions_to_others
+                (opinion for opinion in session_character.opinions_to_others
                  if opinion.to_character_id == alter_data.target_character_id),
                 None,
             )
 
             if opinion_to is None:
                 to_character = session.get(SessionCharacter, alter_data.target_character_id)
-                if to_character is not None and to_character.session_narrative_id == character.session_narrative_id:
+                if to_character is not None and to_character.session_narrative_id == session_character.session_narrative_id:
+                    if alter_data.target_character_name != to_character.name:
+                        raise InvalidOperationError(
+                            f"Opinion target_character_name {alter_data.target_character_name!r} "
+                            f"does not match SessionCharacter id={to_character.id} "
+                            f"(expected {to_character.name!r})."
+                        )
                     new_opinion_data = SessionCharacterOpinionCreate(
-                        session_narrative_id=character.session_narrative_id,
+                        session_narrative_id=session_character.session_narrative_id,
                         from_character_id=session_character_id,
                         to_character_id=alter_data.target_character_id,
                         opinion=alter_data.new_opinion
@@ -697,22 +930,37 @@ class LLMService:
                         "which does not belong to the current session."
                     )
             else:
+                to_character = opinion_to.to_character
+                if (
+                    to_character is not None
+                    and alter_data.target_character_name != to_character.name
+                ):
+                    raise InvalidOperationError(
+                        f"Opinion target_character_name {alter_data.target_character_name!r} "
+                        f"does not match SessionCharacter id={to_character.id} "
+                        f"(expected {to_character.name!r})."
+                    )
                 opinion_to.opinion = alter_data.new_opinion
 
         new_memory_data = SessionCharacterMemoryCreate(
             session_character_id=session_character_id,
             session_turn_id=session_turn.id,
-            memory=creation_result.new_memory
+            memory=update_result.new_memory
         )
         new_memory = SessionCharacterMemory(**new_memory_data.model_dump())
         session.add(new_memory)
 
-        return character
+        return session_character
 
-    def get_session_narrative_cutoff_index(
+    def get_story_cutoff_index(
         self,
         session_narrative_id: int,
     ) -> int:
+        """Return the current ``story_cutoff_index`` of a session narrative.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+        """
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
@@ -726,7 +974,7 @@ class LLMService:
 
             return session_narrative.story_cutoff_index
 
-    def find_target_story_summary_cutoff_index(
+    def find_target_story_cutoff_index(
         self,
         session_narrative_id: int,
         n_ctx: int,
@@ -736,6 +984,17 @@ class LLMService:
         max_output_tokens: int = MAX_TOKENS,
         sample_user_input: str = "",
     ) -> int:
+        """Compute the next ``story_cutoff_index`` if projected tokens exceed ``trigger_ratio``.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            n_ctx: Total model context window size in tokens.
+            token_counter: Tokenizer callback returning prompt token count.
+            target_ratio: Post-compaction context ratio target in ``(0.0, 1.0]``.
+            trigger_ratio: Context ratio threshold in ``(0.0, 1.0]`` that triggers compaction.
+            max_output_tokens: Output tokens reserved for story generation.
+            sample_user_input: Optional representative user input text for token projection.
+        """
         if not (0.0 < trigger_ratio <= 1.0):
             raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")
         if not (0.0 < target_ratio <= 1.0):
@@ -762,10 +1021,15 @@ class LLMService:
             )
         return story_input.narrative.story_cutoff_index
 
-    def get_character_id_to_cutoff_index_dictionary(
+    def get_character_memory_cutoff_indices(
         self,
         session_narrative_id: int,
-    ) -> Dict[int, int]:
+    ) -> dict[int, int]:
+        """Return a ``{session_character_id: memory_cutoff_index}`` map for a session narrative.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+        """
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
@@ -780,10 +1044,10 @@ class LLMService:
                     resource_id=session_narrative_id,
                 )
 
-            data = dict()
-            for character in session_narrative.session_characters:
-                data[character.id] = character.memory_cutoff_index
-            return data
+            return {
+                session_character.id: session_character.memory_cutoff_index
+                for session_character in session_narrative.session_characters
+            }
 
     def find_target_character_memory_cutoff_index(
         self,
@@ -794,6 +1058,16 @@ class LLMService:
         trigger_ratio: float = SUMMARY_TRIGGER_CONTEXT_RATIO,
         max_output_tokens: int = CHARACTER_UPDATE_MAX_TOKENS_CAP
     ) -> int:
+        """Compute the next ``memory_cutoff_index`` if projected tokens exceed ``trigger_ratio``.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            n_ctx: Total model context window size in tokens.
+            token_counter: Tokenizer callback returning prompt token count.
+            target_ratio: Post-compaction context ratio target in ``(0.0, 1.0]``.
+            trigger_ratio: Context ratio threshold in ``(0.0, 1.0]`` that triggers compaction.
+            max_output_tokens: Output tokens reserved for character updates.
+        """
         if not (0.0 < trigger_ratio <= 1.0):
             raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")
         if not (0.0 < target_ratio <= 1.0):

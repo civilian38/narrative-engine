@@ -45,6 +45,11 @@ class SessionNarrativeUpdate(BaseModel):
     )
     @classmethod
     def reject_none(cls, value):
+        """Reject explicit ``None`` values for non-nullable update fields.
+
+        Args:
+            value: Field value supplied to the partial update payload.
+        """
         if value is None:
             raise ValueError("Fields in a session narrative update cannot be null.")
         return value

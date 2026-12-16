@@ -19,7 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 class SessionCharacterService:
+    """CRUD and memory-compaction service for :class:`SessionCharacter` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     def create(
@@ -29,6 +36,14 @@ class SessionCharacterService:
         background_description: str,
         status: str
     ) -> SessionCharacterRetrieve:
+        """Add a character to an existing session narrative.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            name: Character name (1-100 chars).
+            background_description: Character backstory and traits.
+            status: Current character state (<=500 chars).
+        """
         data = SessionCharacterCreate(
             session_narrative_id=session_narrative_id,
             name=name,
@@ -36,7 +51,7 @@ class SessionCharacterService:
             status=status
         )
 
-        character = SessionCharacter(**data.model_dump())
+        session_character = SessionCharacter(**data.model_dump())
 
         with self.database.session() as session:
             if session.get(SessionNarrative, session_narrative_id) is None:
@@ -44,34 +59,39 @@ class SessionCharacterService:
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
                 )
-            session.add(character)
+            session.add(session_character)
             session.flush()
 
             result = SessionCharacterRetrieve.model_validate(
-                character
+                session_character
             )
 
         return result
 
-    def get(self, id: int) -> SessionCharacterRetrieve:
+    def get(self, resource_id: int) -> SessionCharacterRetrieve:
+        """Fetch a session character by ID with outgoing and incoming opinions.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacter``.
+        """
         with self.database.session() as session:
-            character = session.get(
+            session_character = session.get(
                 SessionCharacter,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others)
                 ],
             )
 
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             return SessionCharacterRetrieve.model_validate(
-                character
+                session_character
             )
 
     def list(
@@ -79,7 +99,12 @@ class SessionCharacterService:
         search_term: str | None = None,
         session_narrative_id: int | None = None
     ) -> list[SessionCharacterList]:
+        """List session characters ordered by ID.
 
+        Args:
+            search_term: Optional substring filter matched against ``name``.
+            session_narrative_id: Optional ``SessionNarrative`` ID filter.
+        """
         statement = select(SessionCharacter)
         if session_narrative_id is not None:
             statement = statement.where(
@@ -96,50 +121,55 @@ class SessionCharacterService:
         statement = statement.order_by(SessionCharacter.id)
 
         with self.database.session() as session:
-            characters = session.scalars(statement).all()
+            session_characters = session.scalars(statement).all()
 
             return [
-                SessionCharacterList.model_validate(character)
-                for character in characters
+                SessionCharacterList.model_validate(session_character)
+                for session_character in session_characters
             ]
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs
     ) -> SessionCharacterRetrieve:
+        """Partially update a session character.
 
+        Args:
+            resource_id: Primary key of the ``SessionCharacter`` to update.
+            **kwargs: Fields accepted by :class:`SessionCharacterUpdate`.
+        """
         data = SessionCharacterUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
-            character = session.get(
+            session_character = session.get(
                 SessionCharacter,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others)
                 ],
             )
 
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             for field, value in update_data.items():
-                setattr(character, field, value)
+                setattr(session_character, field, value)
 
             session.flush()
 
             return SessionCharacterRetrieve.model_validate(
-                character
+                session_character
             )
 
     def update_memory_compaction(
         self,
-        id: int,
+        resource_id: int,
         memory_cutoff_index: int,
         pre_cutoff_memory_summary: str | None,
     ) -> SessionCharacterRetrieve:
@@ -147,6 +177,11 @@ class SessionCharacterService:
 
         Not editable via :meth:`update`. Changing ``memory_cutoff_index`` emits a
         warning log because misalignment with verbatim memories can degrade LLM output.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacter`` to update.
+            memory_cutoff_index: Non-negative compaction boundary turn index.
+            pre_cutoff_memory_summary: Consolidated memory summary before the cutoff, or ``None``.
         """
         data = SessionCharacterMemoryCompactionUpdate(
             memory_cutoff_index=memory_cutoff_index,
@@ -154,24 +189,24 @@ class SessionCharacterService:
         )
 
         with self.database.session() as session:
-            character = session.get(
+            session_character = session.get(
                 SessionCharacter,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others),
                 ],
             )
 
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
-            previous_cutoff = character.memory_cutoff_index
-            character.memory_cutoff_index = data.memory_cutoff_index
-            character.pre_cutoff_memory_summary = data.pre_cutoff_memory_summary
+            previous_cutoff = session_character.memory_cutoff_index
+            session_character.memory_cutoff_index = data.memory_cutoff_index
+            session_character.pre_cutoff_memory_summary = data.pre_cutoff_memory_summary
 
             session.flush()
 
@@ -180,34 +215,39 @@ class SessionCharacterService:
                     "SessionCharacter %s memory_cutoff_index changed (%s -> %s). "
                     "Arbitrarily modifying memory_cutoff_index may desynchronize "
                     "pre_cutoff_memory_summary from character memories and degrade LLM response quality.",
-                    id,
+                    resource_id,
                     previous_cutoff,
                     data.memory_cutoff_index,
                 )
 
             return SessionCharacterRetrieve.model_validate(
-                character
+                session_character
             )
 
-    def delete(self, id: int) -> None:
-        with self.database.session() as session:
-            character = session.get(SessionCharacter, id)
+    def delete(self, resource_id: int) -> None:
+        """Delete a session character if no dialogue references it as speaker.
 
-            if character is None:
+        Args:
+            resource_id: Primary key of the ``SessionCharacter`` to delete.
+        """
+        with self.database.session() as session:
+            session_character = session.get(SessionCharacter, resource_id)
+
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             # Reject before scheduling any deletion; preserve all story history.
             # The deferred FK remains the database-level integrity safeguard.
             referenced = session.scalar(
                 select(SessionDialogue.id)
-                .where(SessionDialogue.speaker_id == id)
+                .where(SessionDialogue.speaker_id == resource_id)
                 .limit(1)
             )
             if referenced is not None:
                 raise InvalidOperationError(
-                    f"Session character {id} cannot be deleted because a dialogue references it."
+                    f"Session character {resource_id} cannot be deleted because a dialogue references it."
                 )
-            session.delete(character)
+            session.delete(session_character)

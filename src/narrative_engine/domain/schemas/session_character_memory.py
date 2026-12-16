@@ -19,6 +19,11 @@ class SessionCharacterMemoryCreate(SessionCharacterMemoryBase):
     @field_validator("session_character_id", "session_turn_id")
     @classmethod
     def validate_resource_id(cls, value: int) -> int:
+        """Ensure referenced character and turn IDs are strictly positive integers.
+
+        Args:
+            value: Resource ID value to validate.
+        """
         if value <= 0:
             raise ValueError("Resource IDs must be positive integers.")
         return value
@@ -36,6 +41,11 @@ class SessionCharacterMemoryUpdate(BaseModel):
     @field_validator("memory")
     @classmethod
     def reject_none(cls, value: str | None) -> str:
+        """Reject explicit ``None`` values for ``memory``.
+
+        Args:
+            value: Memory text supplied to the update payload.
+        """
         if value is None:
             raise ValueError("memory cannot be null.")
         return value
