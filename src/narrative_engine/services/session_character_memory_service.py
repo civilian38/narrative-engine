@@ -19,7 +19,14 @@ from narrative_engine.exceptions import (
 
 
 class SessionCharacterMemoryService:
+    """CRUD service for :class:`SessionCharacterMemory` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     def create(
@@ -28,6 +35,13 @@ class SessionCharacterMemoryService:
         session_turn_id: int,
         memory: str,
     ) -> SessionCharacterMemoryRetrieve:
+        """Create a unique memory entry for a ``(session_character, session_turn)`` pair.
+
+        Args:
+            session_character_id: Owning ``SessionCharacter`` ID.
+            session_turn_id: Referenced ``SessionTurn`` ID in the same session.
+            memory: Character memory text (1-500 chars).
+        """
         data = SessionCharacterMemoryCreate(
             session_character_id=session_character_id,
             session_turn_id=session_turn_id,
@@ -35,21 +49,21 @@ class SessionCharacterMemoryService:
         )
 
         with self.database.session() as session:
-            character = session.get(SessionCharacter, data.session_character_id)
-            if character is None:
+            session_character = session.get(SessionCharacter, data.session_character_id)
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=data.session_character_id,
                 )
 
-            turn = session.get(SessionTurn, data.session_turn_id)
-            if turn is None:
+            session_turn = session.get(SessionTurn, data.session_turn_id)
+            if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
                     resource_id=data.session_turn_id,
                 )
 
-            if character.session_narrative_id != turn.session_narrative_id:
+            if session_character.session_narrative_id != session_turn.session_narrative_id:
                 raise InvalidOperationError(
                     "SessionCharacter and SessionTurn must belong to the same "
                     "SessionNarrative"
@@ -72,52 +86,67 @@ class SessionCharacterMemoryService:
             session.flush()
             return SessionCharacterMemoryRetrieve.model_validate(memory_record)
 
-    def get(self, id: int) -> SessionCharacterMemoryRetrieve:
+    def get(self, resource_id: int) -> SessionCharacterMemoryRetrieve:
+        """Fetch a character memory by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterMemory``.
+        """
         with self.database.session() as session:
-            memory = session.get(SessionCharacterMemory, id)
-            if memory is None:
+            memory_record = session.get(SessionCharacterMemory, resource_id)
+            if memory_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterMemory",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
-            return SessionCharacterMemoryRetrieve.model_validate(memory)
+            return SessionCharacterMemoryRetrieve.model_validate(memory_record)
 
-    def list_for_character(
+    def list_for_session_character(
         self,
         session_character_id: int,
     ) -> list[SessionCharacterMemoryList]:
+        """List memories for a session character ordered by turn index.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+        """
         with self.database.session() as session:
-            character = session.get(SessionCharacter, session_character_id)
-            if character is None:
+            session_character = session.get(SessionCharacter, session_character_id)
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=session_character_id,
                 )
 
-            memories = session.scalars(
+            memory_records = session.scalars(
                 select(SessionCharacterMemory)
                 .join(SessionTurn, SessionCharacterMemory.session_turn_id == SessionTurn.id)
                 .where(SessionCharacterMemory.session_character_id == session_character_id)
                 .order_by(SessionTurn.turn_index, SessionTurn.id)
             ).all()
             return [
-                SessionCharacterMemoryList.model_validate(memory)
-                for memory in memories
+                SessionCharacterMemoryList.model_validate(memory_record)
+                for memory_record in memory_records
             ]
 
-    def list_for_turn(
+    def list_for_session_turn(
         self,
         session_turn_id: int,
     ) -> list[SessionCharacterMemoryList]:
+        """List character memories recorded for a specific session turn.
+
+        Args:
+            session_turn_id: Primary key of the ``SessionTurn``.
+        """
         with self.database.session() as session:
-            turn = session.get(SessionTurn, session_turn_id)
-            if turn is None:
+            session_turn = session.get(SessionTurn, session_turn_id)
+            if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
                     resource_id=session_turn_id,
                 )
 
-            memories = session.scalars(
+            memory_records = session.scalars(
                 select(SessionCharacterMemory)
                 .where(SessionCharacterMemory.session_turn_id == session_turn_id)
                 .order_by(
@@ -126,36 +155,47 @@ class SessionCharacterMemoryService:
                 )
             ).all()
             return [
-                SessionCharacterMemoryList.model_validate(memory)
-                for memory in memories
+                SessionCharacterMemoryList.model_validate(memory_record)
+                for memory_record in memory_records
             ]
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs,
     ) -> SessionCharacterMemoryRetrieve:
+        """Partially update a character memory.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterMemory`` to update.
+            **kwargs: Fields accepted by :class:`SessionCharacterMemoryUpdate`.
+        """
         data = SessionCharacterMemoryUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
-            memory = session.get(SessionCharacterMemory, id)
-            if memory is None:
+            memory_record = session.get(SessionCharacterMemory, resource_id)
+            if memory_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterMemory",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
             for field, value in update_data.items():
-                setattr(memory, field, value)
+                setattr(memory_record, field, value)
             session.flush()
-            return SessionCharacterMemoryRetrieve.model_validate(memory)
+            return SessionCharacterMemoryRetrieve.model_validate(memory_record)
 
-    def delete(self, id: int) -> None:
+    def delete(self, resource_id: int) -> None:
+        """Delete a character memory by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterMemory`` to delete.
+        """
         with self.database.session() as session:
-            memory = session.get(SessionCharacterMemory, id)
-            if memory is None:
+            memory_record = session.get(SessionCharacterMemory, resource_id)
+            if memory_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterMemory",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
-            session.delete(memory)
+            session.delete(memory_record)

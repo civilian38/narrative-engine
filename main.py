@@ -644,7 +644,7 @@ def enable_demo_summary_trigger(
 ) -> None:
     """Lower summary trigger/target ratios so the short demo session triggers compaction."""
     llm_service = engine.local_model_service.llm_service
-    original_find_story_cutoff = llm_service.find_target_story_summary_cutoff_index
+    original_find_story_cutoff = llm_service.find_target_story_cutoff_index
     original_find_memory_cutoff = llm_service.find_target_character_memory_cutoff_index
 
     def wrapped_find_story_cutoff(
@@ -681,7 +681,7 @@ def enable_demo_summary_trigger(
             **kwargs,
         )
 
-    llm_service.find_target_story_summary_cutoff_index = wrapped_find_story_cutoff
+    llm_service.find_target_story_cutoff_index = wrapped_find_story_cutoff
     llm_service.find_target_character_memory_cutoff_index = wrapped_find_memory_cutoff
 
 

@@ -10,7 +10,14 @@ from narrative_engine.exceptions import ResourceNotFoundError
 
 
 class TemplateCharacterService:
+    """CRUD service for :class:`TemplateCharacter` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     def create(
@@ -20,6 +27,14 @@ class TemplateCharacterService:
         background_description: str,
         initial_status: str
     ) -> TemplateCharacterRetrieve:
+        """Create and persist a character template under a narrative template.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            name: Character name (1-100 chars).
+            background_description: Character backstory and traits.
+            initial_status: Starting character state (<=500 chars).
+        """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
             name=name,
@@ -27,37 +42,46 @@ class TemplateCharacterService:
             initial_status=initial_status
         )
 
-        template = TemplateCharacter(**data.model_dump())
+        template_character = TemplateCharacter(**data.model_dump())
 
         with self.database.session() as session:
-            session.add(template)
+            session.add(template_character)
             session.flush()
 
             result = TemplateCharacterRetrieve.model_validate(
-                template
+                template_character
             )
 
         return result
 
-    def get(self, id: int) -> TemplateCharacterRetrieve:
-        with self.database.session() as session:
-            template = session.get(TemplateCharacter, id)
+    def get(self, resource_id: int) -> TemplateCharacterRetrieve:
+        """Fetch a character template by ID.
 
-            if template is None:
+        Args:
+            resource_id: Primary key of the ``TemplateCharacter``.
+        """
+        with self.database.session() as session:
+            template_character = session.get(TemplateCharacter, resource_id)
+
+            if template_character is None:
                 raise ResourceNotFoundError(
                     resource="TemplateCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             return TemplateCharacterRetrieve.model_validate(
-                template
+                template_character
             )
 
     def list(
         self,
         search_term: str | None = None
     ) -> list[TemplateCharacterList]:
+        """List character templates ordered by ID.
 
+        Args:
+            search_term: Optional substring filter matched against ``name``.
+        """
         statement = select(TemplateCharacter)
 
         if search_term and search_term.strip():
@@ -70,48 +94,58 @@ class TemplateCharacterService:
         statement = statement.order_by(TemplateCharacter.id)
 
         with self.database.session() as session:
-            templates = session.scalars(statement).all()
+            template_characters = session.scalars(statement).all()
 
             return [
-                TemplateCharacterList.model_validate(template)
-                for template in templates
+                TemplateCharacterList.model_validate(template_character)
+                for template_character in template_characters
             ]
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs
     ) -> TemplateCharacterRetrieve:
+        """Partially update a character template.
 
+        Args:
+            resource_id: Primary key of the ``TemplateCharacter`` to update.
+            **kwargs: Fields accepted by :class:`TemplateCharacterUpdate`.
+        """
         data = TemplateCharacterUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
-            template = session.get(TemplateCharacter, id)
+            template_character = session.get(TemplateCharacter, resource_id)
 
-            if template is None:
+            if template_character is None:
                 raise ResourceNotFoundError(
                     resource="TemplateCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
             for field, value in update_data.items():
-                setattr(template, field, value)
+                setattr(template_character, field, value)
 
             session.flush()
 
             return TemplateCharacterRetrieve.model_validate(
-                template
+                template_character
             )
 
-    def delete(self, id: int) -> None:
-        with self.database.session() as session:
-            template = session.get(TemplateCharacter, id)
+    def delete(self, resource_id: int) -> None:
+        """Delete a character template by ID.
 
-            if template is None:
+        Args:
+            resource_id: Primary key of the ``TemplateCharacter`` to delete.
+        """
+        with self.database.session() as session:
+            template_character = session.get(TemplateCharacter, resource_id)
+
+            if template_character is None:
                 raise ResourceNotFoundError(
                     resource="TemplateCharacter",
-                    resource_id=id
+                    resource_id=resource_id
                 )
 
-            session.delete(template)
+            session.delete(template_character)

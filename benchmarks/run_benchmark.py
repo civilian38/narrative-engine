@@ -632,7 +632,7 @@ class SummaryRatioController:
 
     def __init__(self, engine: NarrativeEngine) -> None:
         self._llm_service = engine.local_model_service.llm_service
-        self._orig_story = self._llm_service.find_target_story_summary_cutoff_index
+        self._orig_story = self._llm_service.find_target_story_cutoff_index
         self._orig_memory = self._llm_service.find_target_character_memory_cutoff_index
         self._story_trigger = SUMMARY_TRIGGER_CONTEXT_RATIO
         self._story_target = SUMMARY_TARGET_CONTEXT_RATIO
@@ -680,7 +680,7 @@ class SummaryRatioController:
                 **kwargs,
             )
 
-        self._llm_service.find_target_story_summary_cutoff_index = wrapped_story  # type: ignore[method-assign]
+        self._llm_service.find_target_story_cutoff_index = wrapped_story  # type: ignore[method-assign]
         self._llm_service.find_target_character_memory_cutoff_index = wrapped_memory  # type: ignore[method-assign]
         self._attached = True
 
@@ -706,7 +706,7 @@ class SummaryRatioController:
     def detach(self) -> None:
         if not self._attached:
             return
-        self._llm_service.find_target_story_summary_cutoff_index = self._orig_story  # type: ignore[method-assign]
+        self._llm_service.find_target_story_cutoff_index = self._orig_story  # type: ignore[method-assign]
         self._llm_service.find_target_character_memory_cutoff_index = self._orig_memory  # type: ignore[method-assign]
         self._attached = False
 

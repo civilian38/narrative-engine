@@ -18,8 +18,8 @@ from narrative_engine.services import local_model_service
 from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
     SUMMARY_PRIORITY,
-    SummaryCharacterMemoryTask,
-    SummaryStoryTask,
+    CharacterMemorySummaryTask,
+    StorySummaryTask,
     SummaryTask,
 )
 from tests._fake_llm import (
@@ -729,11 +729,11 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
                 SummaryTask(
                     priority=SUMMARY_PRIORITY,
                     memory_tasks=[
-                        SummaryCharacterMemoryTask(
+                        CharacterMemorySummaryTask(
                             prompt="Summarize Charlie's memory.",
                             validation_context=service.llm_service.build_validation_context(),
                             new_cutoff_index=1,
-                            character_id=charlie.id,
+                            session_character_id=charlie.id,
                         )
                     ],
                 )
@@ -1774,18 +1774,18 @@ def test_summary_batch_runs_concurrently_and_respects_max_concurrency_limit(
             await service.task_queue.put(
                 SummaryTask(
                     priority=SUMMARY_PRIORITY,
-                    story_task=SummaryStoryTask(
+                    story_task=StorySummaryTask(
                         prompt=f"Summarize story_id={story.id}",
                         validation_context=validation_context,
                         new_cutoff_index=3,
                         session_narrative_id=story.id,
                     ),
                     memory_tasks=[
-                        SummaryCharacterMemoryTask(
+                        CharacterMemorySummaryTask(
                             prompt=f"Summarize character_id={c.id}",
                             validation_context=validation_context,
                             new_cutoff_index=2,
-                            character_id=c.id,
+                            session_character_id=c.id,
                         )
                         for c in characters
                     ],
@@ -1860,25 +1860,25 @@ def test_summary_batch_partial_failure_persists_successful_summaries_and_respect
             await service.task_queue.put(
                 SummaryTask(
                     priority=SUMMARY_PRIORITY,
-                    story_task=SummaryStoryTask(
+                    story_task=StorySummaryTask(
                         prompt="Summarize story.",
                         validation_context=validation_context,
                         new_cutoff_index=4,
                         session_narrative_id=story.id,
                     ),
                     memory_tasks=[
-                        SummaryCharacterMemoryTask(
+                        CharacterMemorySummaryTask(
                             prompt=f"Summarize character_id={alice.id}",
                             validation_context=validation_context,
                             new_cutoff_index=2,
-                            character_id=alice.id,
+                            session_character_id=alice.id,
                             max_retries=1,
                         ),
-                        SummaryCharacterMemoryTask(
+                        CharacterMemorySummaryTask(
                             prompt=f"Summarize character_id={bob.id}",
                             validation_context=validation_context,
                             new_cutoff_index=2,
-                            character_id=bob.id,
+                            session_character_id=bob.id,
                         ),
                     ],
                 )

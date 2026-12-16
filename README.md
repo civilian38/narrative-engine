@@ -8,9 +8,10 @@ Developers define reusable world and character templates, instantiate playable s
 
 - **Template / Session Separation**: Author reusable worldbuilding blueprints (`TemplateNarrative`, `TemplateCharacter`) and snapshot them into independent playable sessions (`SessionNarrative`, `SessionCharacter`).
 - **Real-Time Streamed Story Generation**: `stream_story_creation()` parses and validates JSON narration and dialogue items incrementally as the local LLM generates them, letting host applications render lines immediately.
-- **Perspective-Isolated Character Updates**: After generating a turn, each involved character updates their own status, subjective memory of the turn, and directed opinions toward other characters using only information visible from their perspective.
-- **Atomic Persistence & Automatic Retries**: Schema and character-ID validation errors trigger automatic retries with feedback. The new story turn, dialogues, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
-- **Managed Local GGUF Models**: Automatically verifies, downloads, caches, and safely switches a single GGUF model from Hugging Face Hub.
+- **Perspective-Isolated Character Updates**: After generating a turn, each involved character updates their own status, subjective memory of the turn, and directed opinions toward other characters concurrently (up to `max_concurrency`) using only information visible from their perspective.
+- **Automatic Context Compaction**: After each turn commits, the worker checks projected `n_ctx` usage and automatically enqueues background story and character-memory summarization tasks when context approaches the trigger threshold (`85%` → `60%`), preserving recent verbatim turns and memories.
+- **Atomic Persistence & Automatic Retries**: Schema, character-ID, and character-name validation errors trigger automatic retries with feedback. The new story turn, dialogues, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
+- **Managed Local GGUF Models & `llama-server`**: Automatically verifies, downloads, caches, and safely switches a single GGUF model from Hugging Face Hub, and auto-downloads the matching `llama-server` binary (with NVIDIA CUDA version detection and `cudart` bundling, falling back to Vulkan/CPU/macOS ARM64).
 - **Localized & Customizable Prompt Packs**: Built-in English (`"en"`, default) and Korean (`"ko"`) prompt packs via `PromptPack` and `PromptBuilder`, with support for injecting custom `PromptPack` instances for additional languages or narrative styles.
 - **Ad-Hoc Structured Generation**: Expose `generate_structured_output()` to run schema-constrained local LLM calls against any Pydantic `BaseModel` without persisting to the database.
 
@@ -37,6 +38,7 @@ SessionNarrative (title, world_description, situation, user_note, story_cutoff_i
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or prompt construction will fail (`InvalidOperationError`, delivered as an `error_fail` stream event).
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
+- **Strict Character Name-to-ID Validation**: Both story dialogue (`speaker_name` / `speaker_id`) and character opinion updates (`target_character_name` / `target_character_id`) are verified against the session's database character mapping during Pydantic validation and again before persistence, preventing hallucinated characters from reusing existing IDs.
 - **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
   - World `situation` / `initial_situation`: up to **1,000** chars (`"en"` / DB hard bound), **600** chars (`"ko"` LLM output).
   - Character `status` / `initial_status`: up to **500** chars (`"en"` / DB hard bound), **300** chars (`"ko"` LLM output).
@@ -55,7 +57,9 @@ Calling `stream_story_creation(session_narrative_id, user_input)` schedules a st
 3. **`done`** (`SessionTurnRetrieve`) — Terminal success event. Story generation and all involved character updates succeeded, and the entire turn + state update committed atomically to SQLite.
 4. **`error_fail`** (`content=None`) — Terminal failure event. Either prompt construction, story generation, a character update, or persistence failed; nothing was committed to the database.
 
-Always consume the async iterator until `done` or `error_fail`, and use `async with NarrativeEngine(...) as engine:` (or call `await engine.close()`) on the same event loop to drain pending tasks and shut down the worker cleanly.
+After a turn commits (just before emitting `done`), the worker checks projected next-turn `n_ctx` usage for the session story and involved characters. If projected usage exceeds `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%`), it enqueues a background `SummaryTask` (with higher priority than new user turns, lower than retries) to compact older turns/memories down toward `SUMMARY_TARGET_CONTEXT_RATIO` (`60%`) while keeping at least `STORY_MIN_VERBATIM_TURNS` (`2`) turns and `CHARACTER_MIN_VERBATIM_MEMORIES` (`3`) memories verbatim. Background summary failures are logged and never roll back an already committed story turn.
+
+Always consume the async iterator until `done` or `error_fail`, and use `async with NarrativeEngine(...) as engine:` (or call `await engine.close()`) on the same event loop to drain pending tasks (including queued background summaries) and shut down the worker cleanly.
 
 ## Prompt Languages & Custom Prompt Packs
 
@@ -95,7 +99,7 @@ custom_engine = NarrativeEngine(
 
 - **Python**: `>= 3.13`
 - **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended)
-- **Inference runtime**: `llama-server` from `llama.cpp` (automatically downloaded and managed via `llama_server_manager.py`, accessed over OpenAI-compatible HTTP API with `openai` / `httpx`; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU when supported)
+- **Inference runtime**: `llama-server` from `llama.cpp` (automatically downloaded and managed via `llama_server_manager.py`, accessed over OpenAI-compatible HTTP API with `openai` / `httpx`; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU and auto-selects matching CUDA + `cudart` binaries when an NVIDIA GPU is detected)
 
 Clone the repository and install dependencies with `uv`:
 
@@ -240,10 +244,15 @@ engine = NarrativeEngine(
     n_ctx=32768,
     max_tokens=4096,
     max_concurrency=4,
+    # Enable flash attention + q8_0 KV-cache quantization (default: True).
+    apply_kv_q8_quantization=True,
+    # Toggle llama-server --reasoning mode (default: False).
+    enable_thinking=False,
 )
 ```
 
-- **Parallel Batch Inference & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update and post-turn summary requests per batch and configures `llama-server` with `-np max_concurrency` and `-c (n_ctx * max_concurrency)` (default `131,072` total context tokens across 4 slots). Lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs to reduce KV-cache VRAM usage.
+- **Parallel Batch Inference & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update and post-turn summary requests per batch and configures `llama-server` with `-np max_concurrency` and `-c (n_ctx * max_concurrency)` (default `131,072` total context tokens across 4 slots). `apply_kv_q8_quantization=True` (default) passes `-fa on -ctk q8_0 -ctv q8_0` to reduce KV-cache VRAM usage; lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs.
+- **Reasoning Mode**: `enable_thinking` (default `False`) passes `--reasoning on` or `--reasoning off` to `llama-server`.
 
 - **Selecting a GGUF file**: If the repository contains exactly one `.gguf` file, `model_filename` can be omitted. If it contains multiple GGUF files, specify `model_filename` explicitly to avoid ambiguity.
 - **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before creating `NarrativeEngine`.
@@ -283,13 +292,16 @@ Schema input violations on create/update methods raise `pydantic.ValidationError
 
 ```text
 narrative_engine/
-├── main.py                                  # End-to-end local-LLM diagnostic example
+├── main.py                                  # End-to-end local-LLM & compaction diagnostic example
 ├── pyproject.toml                           # Package metadata and dependencies
+├── benchmarks/
+│   ├── run_benchmark.py                     # Multi-pack performance & DB-reflection benchmark runner
+│   └── scenarios/                           # 10 multi-character, multi-turn benchmark scenario packs
 ├── src/narrative_engine/
 │   ├── engine.py                            # NarrativeEngine public facade
 │   ├── config.py                            # Default model paths, language, token & length limits
 │   ├── model_download.py                    # Hugging Face GGUF resolution & caching
-│   ├── llama_server_manager.py              # llama-server binary discovery & download
+│   ├── llama_server_manager.py              # llama-server binary discovery, CUDA matching & download
 │   ├── exceptions.py                        # Domain and service exception hierarchy
 │   ├── alembic.ini                          # Alembic migration configuration
 │   ├── domain/
@@ -298,25 +310,42 @@ narrative_engine/
 │   │   └── schemas/                         # Pydantic CRUD & LLM I/O schemas
 │   ├── prompts/
 │   │   ├── base.py                          # Immutable PromptPack schema
-│   │   ├── builder.py                       # Localized prompt assembly (PromptBuilder)
+│   │   ├── inputs.py                        # Pure, ORM-decoupled prompt input DTOs
+│   │   ├── builder.py                       # Localized prompt assembly & context budgeting (PromptBuilder)
 │   │   ├── registry.py                      # Language code resolution & PromptPack lookup
 │   │   └── locales/                         # Built-in locale packs (en.py, ko.py)
 │   ├── services/
-│   │   ├── local_model_service.py           # Stream parser, worker queue, llama-server HTTP calls
-│   │   ├── llm_service.py                   # Prompt delegation & atomic DB persistence
+│   │   ├── local_model_service.py           # Stream parser, priority worker queue, llama-server HTTP calls
+│   │   ├── llm_service.py                   # Prompt snapshots, cutoff search & atomic DB persistence
 │   │   └── *_service.py                     # Domain CRUD services
 │   └── migrations/                          # Alembic schema migration scripts
-└── tests/                                   # Unit tests (CRUD, constraints, error handling, LLM)
+└── tests/                                   # Unit tests (CRUD, constraints, error handling, prompts, LLM)
 ```
 
-## Running the Example & Tests
+## Running the Example, Benchmarks & Tests
 
 ### Run the Diagnostic Example
 
-`main.py` creates an in-memory database, seeds a sample story, characters, prior turns, and pre-cutoff summaries, streams one turn through a local GGUF model, and prints timing metrics, resulting database records, and next-turn prompt token/cutoff diagnostics:
+`main.py` creates an in-memory database, seeds a sample story, characters, prior turns, and pre-cutoff summaries, streams one turn through a local GGUF model, triggers and observes background story/memory compaction, and prints timing metrics, resulting database records, and next-turn prompt token/cutoff diagnostics:
 
 ```bash
 uv run python main.py
+```
+
+To preview assembled character-memory summary prompts (normal and `n_ctx`-overflow fallback) without loading a GGUF model:
+
+```bash
+uv run python main.py --test-memory-summary
+```
+
+### Run the Benchmark Suite
+
+`benchmarks/run_benchmark.py` runs 10 multi-character, multi-turn scenario packs and records prompts, latencies (TTFT, foreground, background compaction), responses, and DB diffs:
+
+```bash
+uv run python -m benchmarks.run_benchmark
+uv run python benchmarks/run_benchmark.py --packs 01_mist_harbor_noir 02_orbital_station_crisis
+uv run python benchmarks/run_benchmark.py --dry-run
 ```
 
 ### Run the Test Suite
@@ -326,11 +355,3 @@ The test suite mocks `llama-server` and model downloads, so it runs quickly with
 ```bash
 uv run python -m pytest tests/ -v
 ```
-
-## Planned Features
-
-The database schema, compaction update APIs (`update_session_narrative_story_compaction`, `update_session_character_memory_compaction`), cutoff-aware prompt rendering, per-language summary limits, and `PromptBuilder` token-budgeting / cutoff-search helpers are already implemented. The following automated compaction workflows are planned for upcoming releases (constants are defined in `src/narrative_engine/config.py`):
-
-- **Automated Story & Memory Summarization**: Invoke the local LLM automatically to generate and update `pre_cutoff_story_summary` and `pre_cutoff_memory_summary` when compaction advances cutoffs, preserving at least `STORY_MIN_VERBATIM_TURNS` turns and `CHARACTER_MIN_VERBATIM_MEMORIES` memories.
-- **Post-Turn Proactive Compaction & Pre-Generation Fallback**: Check projected `n_ctx` usage automatically after a turn commits (`done`), triggering compaction at `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%`) down to `SUMMARY_TARGET_CONTEXT_RATIO` (`60%`)—compacting story history first and per-character memories second—with a pre-generation fallback when a large input or manual edit exceeds budget.
-- **Multi-Block & Section-Level Budgeting**: Support hierarchical merging of accumulated summary blocks when story or memory summaries exceed `STORY_SUMMARY_MAX_BUDGET_RATIO` (`25%`) / `MEMORY_SUMMARY_MAX_BUDGET_RATIO` (`15%`), plus an independent character-memory section trigger (`MEMORY_SECTION_TRIGGER_RATIO` `30%` → `MEMORY_SECTION_TARGET_RATIO` `20%`).

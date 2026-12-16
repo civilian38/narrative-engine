@@ -42,8 +42,8 @@ from narrative_engine.services import local_model_service
 from narrative_engine.services.llm_service import LLMService
 from narrative_engine.services.local_model_service import (
     StoryCreationTask,
-    SummaryCharacterMemoryTask,
-    SummaryStoryTask,
+    CharacterMemorySummaryTask,
+    StorySummaryTask,
     SummaryTask,
     USER_INPUT_PRIORITY,
 )
@@ -380,8 +380,8 @@ def test_llm_io_schema_length_validators_and_english_descriptions():
 
 
 def test_llm_io_schema_enforces_per_language_prompt_pack_limits():
-    ko_context = LLMService.allowed_id_config_generator([1, 2], prompt_pack=KO_PROMPT_PACK)
-    en_context = LLMService.allowed_id_config_generator([1, 2], prompt_pack=EN_PROMPT_PACK)
+    ko_context = LLMService.create_validation_context([1, 2], prompt_pack=KO_PROMPT_PACK)
+    en_context = LLMService.create_validation_context([1, 2], prompt_pack=EN_PROMPT_PACK)
 
     # Korean exact boundaries pass.
     valid_ko_story = StoryCreationResponse.model_validate(
@@ -445,8 +445,8 @@ def test_llm_io_schema_enforces_per_language_prompt_pack_limits():
     assert CharacterUpdateResponse.model_validate(over_ko_update_payload, context=en_context)
 
     # Summary validation contexts work without allowed_ids and enforce per-language caps.
-    ko_summary_context = LLMService.allowed_id_config_generator(prompt_pack=KO_PROMPT_PACK)
-    en_summary_context = LLMService.allowed_id_config_generator(prompt_pack=EN_PROMPT_PACK)
+    ko_summary_context = LLMService.create_validation_context(prompt_pack=KO_PROMPT_PACK)
+    en_summary_context = LLMService.create_validation_context(prompt_pack=EN_PROMPT_PACK)
     assert ko_summary_context is not None and "allowed_ids" not in ko_summary_context
     assert en_summary_context is not None and "allowed_ids" not in en_summary_context
 
@@ -548,7 +548,7 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
 
     monkeypatch.setattr(
         service.llm_service,
-        "find_target_story_summary_cutoff_index",
+        "find_target_story_cutoff_index",
         lambda *args, **kwargs: 3,
     )
     monkeypatch.setattr(
@@ -599,9 +599,9 @@ def test_local_model_service_attaches_validation_context_to_summary_tasks(engine
 
     assert len(summary_tasks) == 1
     batch_task = summary_tasks[0]
-    assert isinstance(batch_task.story_task, SummaryStoryTask)
+    assert isinstance(batch_task.story_task, StorySummaryTask)
     assert len(batch_task.memory_tasks) == 1
-    assert isinstance(batch_task.memory_tasks[0], SummaryCharacterMemoryTask)
+    assert isinstance(batch_task.memory_tasks[0], CharacterMemorySummaryTask)
     # target_turn_index is inclusive (cutoff_index - 1), while new_cutoff_index is exclusive.
     assert captured_story_target_turn_indices == [2]
     assert captured_memory_target_turn_indices == [1]
@@ -668,7 +668,7 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
     llm_service = LLMService(engine.database)
     # Large n_ctx ensures compaction is not triggered; existing cutoffs must be preserved (not 0).
     assert (
-        llm_service.find_target_story_summary_cutoff_index(
+        llm_service.find_target_story_cutoff_index(
             story.id,
             n_ctx=100_000,
             token_counter=len,
@@ -711,7 +711,7 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
     captured_target_turn_indices: list[int] = []
     monkeypatch.setattr(
         service.llm_service,
-        "find_target_story_summary_cutoff_index",
+        "find_target_story_cutoff_index",
         lambda *args, **kwargs: 5,
     )
     monkeypatch.setattr(
@@ -747,7 +747,7 @@ def test_summary_cutoff_preserves_existing_index_when_untriggered_and_runs_witho
     queued_tasks = asyncio.run(run())
     summary_tasks = [t for t in queued_tasks if isinstance(t, SummaryTask)]
     assert len(summary_tasks) == 1
-    assert isinstance(summary_tasks[0].story_task, SummaryStoryTask)
+    assert isinstance(summary_tasks[0].story_task, StorySummaryTask)
     assert summary_tasks[0].memory_tasks == []
     assert captured_target_turn_indices == [4]
     assert summary_tasks[0].story_task.new_cutoff_index == 5

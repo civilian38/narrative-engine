@@ -39,9 +39,14 @@ SUMMARY_PRIORITY = 2
 USER_INPUT_PRIORITY = 3
 
 def find_free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
+    """Bind an ephemeral TCP socket and return an available local port number.
+
+    Args:
+        host: Host interface address to probe for a free port.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return sock.getsockname()[1]
 
 class StreamJsonParser:
     """Incrementally parse streamed story JSON, yielding validated content items.
@@ -53,7 +58,12 @@ class StreamJsonParser:
         self,
         validation_context: Any | None = None,
     ):
-        """Initialize the parser with an optional Pydantic validation context."""
+        """Initialize the parser with an optional Pydantic validation context.
+
+        Args:
+            validation_context: Context dictionary forwarded to Pydantic validators
+                (e.g., ``allowed_ids``, ``allowed_character_names``, and length limits).
+        """
         self.stack: list[str] = []
         self.raw_response: list[str] = []
         self.in_string = False
@@ -68,53 +78,56 @@ class StreamJsonParser:
     ) -> Iterator[StoryContentItem]:
         """Consume a streamed text chunk and yield any completed story content items.
 
+        Args:
+            chunk: Next text fragment streamed from the LLM response.
+
         Raises:
             InvalidModelResponseError: On malformed JSON or an invalid content item.
         """
         self.raw_response.append(chunk)
 
-        for c in chunk:
+        for char in chunk:
 
             # Ignore JSON structural characters inside strings.
             if self.in_string:
-                self.stack[-1] += c
+                self.stack[-1] += char
 
                 if self.escaped:
                     self.escaped = False
-                elif c == "\\":
+                elif char == "\\":
                     self.escaped = True
-                elif c == '"':
+                elif char == '"':
                     self.in_string = False
 
                 continue
 
             # Handle the beginning of a string.
-            if c == '"':
+            if char == '"':
                 if self.stack:
-                    self.stack[-1] += c
+                    self.stack[-1] += char
                     self.in_string = True
                 continue
 
             # Handle the beginning of an object or array.
-            if c in {"{", "["}:
-                self.stack.append(c)
+            if char in {"{", "["}:
+                self.stack.append(char)
                 continue
 
             # Handle the end of an object or array.
-            if c in {"}", "]"}:
+            if char in {"}", "]"}:
                 if not self.stack:
                     raise InvalidModelResponseError(
                         "Unexpected JSON closing delimiter."
                     )
 
-                expected = "{" if c == "}" else "["
+                expected = "{" if char == "}" else "["
 
                 if self.stack[-1][0] != expected:
                     raise InvalidModelResponseError(
                         "Mismatched JSON delimiters."
                     )
 
-                self.stack[-1] += c
+                self.stack[-1] += char
                 popped = self.stack.pop()
 
                 # Append the completed structure to its parent object or array.
@@ -122,13 +135,13 @@ class StreamJsonParser:
                     self.stack[-1] += popped
 
                 # Validate only nested objects, excluding the root object.
-                if c == "}" and self.stack:
+                if char == "}" and self.stack:
                     try:
                         data = json.loads(popped)
-                    except json.JSONDecodeError as e:
+                    except json.JSONDecodeError as exc:
                         raise InvalidModelResponseError(
-                            f"The model returned malformed JSON: {e.msg} at character {e.pos}."
-                        ) from e
+                            f"The model returned malformed JSON: {exc.msg} at character {exc.pos}."
+                        ) from exc
 
                     if isinstance(data, dict):
                         kind = data.get("kind")
@@ -139,20 +152,20 @@ class StreamJsonParser:
                                     data,
                                     context=self.validation_context,
                                 )
-                            except ValidationError as e:
+                            except ValidationError as exc:
                                 error_summary = "; ".join(
-                                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                                    for err in e.errors()
+                                    f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                                    for err in exc.errors()
                                 )
                                 raise InvalidModelResponseError(
                                     f"The model returned invalid story content: {error_summary}"
-                                ) from e
+                                ) from exc
 
                 continue
 
             # Append ordinary characters to the current structure.
             if self.stack:
-                self.stack[-1] += c
+                self.stack[-1] += char
 
     def finish(self) -> StoryCreationResponse:
         """Validate and return the buffered story response.
@@ -183,6 +196,8 @@ _TASK_SEQUENCE = count()
 
 @dataclass
 class QueueTask:
+    """Base priority-queue task ordered by ``(priority, sequence)``."""
+
     priority: int
     sequence: int = field(
         default_factory=_TASK_SEQUENCE.__next__,
@@ -192,14 +207,26 @@ class QueueTask:
     )
 
     def __lt__(self, other: "QueueTask") -> bool:
+        """Compare queue ordering by ``(priority, sequence)``.
+
+        Args:
+            other: Another :class:`QueueTask` to compare against.
+        """
         return (self.priority, self.sequence) < (other.priority, other.sequence)
 
     async def fail(self, exc: Exception) -> None:
+        """Handle an unhandled worker exception for this task.
+
+        Args:
+            exc: Exception raised while processing the task.
+        """
         pass
 
 
 @dataclass
 class LLMTask(QueueTask):
+    """Base queue task carrying a structured-output prompt and retry state."""
+
     user_input: str
     response_model: type[BaseModel]
     error_history: str
@@ -210,11 +237,18 @@ class LLMTask(QueueTask):
 
 @dataclass(kw_only=True)
 class StoryCreationTask(LLMTask):
+    """Queue task for streaming a story turn and applying character updates."""
+
     session_narrative_id: int
     prompt: str | None
     stream_queue: asyncio.Queue[StreamQueueItem]
 
     async def fail(self, exc: Exception) -> None:
+        """Emit a terminal ``error_fail`` event to the consumer stream queue.
+
+        Args:
+            exc: Exception raised while processing the story task.
+        """
         await self.stream_queue.put(
             StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
         )
@@ -222,18 +256,27 @@ class StoryCreationTask(LLMTask):
 
 @dataclass(kw_only=True)
 class GeneralTask(LLMTask):
+    """Queue task for ad-hoc structured LLM generation resolved via a future."""
+
     future: asyncio.Future[Any]
     max_tokens: int | None = None
     temperature: float | None = None
     repeat_penalty: float | None = None
 
     async def fail(self, exc: Exception) -> None:
+        """Propagate ``exc`` to the awaiting future if it is not yet resolved.
+
+        Args:
+            exc: Exception raised while processing the general task.
+        """
         if not self.future.done():
             self.future.set_exception(exc)
 
 
 @dataclass(kw_only=True)
-class SummaryStoryTask:
+class StorySummaryTask:
+    """Subtask describing one story history compaction request."""
+
     prompt: str
     new_cutoff_index: int
     session_narrative_id: int
@@ -243,10 +286,12 @@ class SummaryStoryTask:
 
 
 @dataclass(kw_only=True)
-class SummaryCharacterMemoryTask:
+class CharacterMemorySummaryTask:
+    """Subtask describing one character memory compaction request."""
+
     prompt: str
     new_cutoff_index: int
-    character_id: int
+    session_character_id: int
     response_model: type[CharacterMemorySummaryResponse] = CharacterMemorySummaryResponse
     validation_context: Any | None = None
     max_retries: int = 3
@@ -254,8 +299,10 @@ class SummaryCharacterMemoryTask:
 
 @dataclass(kw_only=True)
 class SummaryTask(QueueTask):
-    story_task: SummaryStoryTask | None = None
-    memory_tasks: list[SummaryCharacterMemoryTask] = field(default_factory=list)
+    """Background priority-queue batch grouping story and memory summary subtasks."""
+
+    story_task: StorySummaryTask | None = None
+    memory_tasks: list[CharacterMemorySummaryTask] = field(default_factory=list)
 
 
 class LocalModelService:
@@ -282,9 +329,22 @@ class LocalModelService:
         language: str | None = None,
         prompt_pack: PromptPack | None = None,
     ):
-        """Configure the local llama-server client and initialize the prompt service and task queue.
+        """Configure the local ``llama-server`` client, prompt service, and task queue.
 
-        ``prompt_pack`` takes precedence over ``language`` when provided.
+        Args:
+            database: Active :class:`Database` instance.
+            model_path: Local filesystem path to the resolved ``.gguf`` model.
+            n_gpu_layers: Number of model layers offloaded to GPU (``-1`` for all).
+            n_ctx: Per-slot context window size in tokens.
+            apply_kv_q8_quantization: Whether to enable flash attention and ``q8_0`` KV quantization.
+            enable_thinking: Whether to pass ``--reasoning on`` to ``llama-server``.
+            max_tokens: Default maximum tokens generated per LLM call.
+            max_concurrency: Positive integer capping concurrent requests and server slots.
+            verbose: Whether to forward ``llama-server`` stderr lines to the logger.
+            temperature: Default sampling temperature.
+            repeat_penalty: Default repetition penalty.
+            language: Optional built-in prompt language code.
+            prompt_pack: Optional custom :class:`PromptPack` taking precedence over ``language``.
         """
         if (
             isinstance(max_concurrency, bool)
@@ -327,6 +387,7 @@ class LocalModelService:
         self._stderr_task: asyncio.Task | None = None
 
     async def _drain_server_stderr(self) -> None:
+        """Continuously read ``llama-server`` stderr into the rolling buffer."""
         proc = self._server_proc
         if proc is None or proc.stderr is None:
             return
@@ -345,6 +406,11 @@ class LocalModelService:
             logger.debug("Error while reading llama-server stderr.", exc_info=True)
 
     async def _wait_for_server_ready(self, timeout: float = 60.0):
+        """Poll the ``llama-server`` ``/health`` endpoint until ready or timed out.
+
+        Args:
+            timeout: Maximum number of seconds to wait for server startup.
+        """
         async with httpx.AsyncClient() as client:
             deadline = asyncio.get_running_loop().time() + timeout
             while asyncio.get_running_loop().time() < deadline:
@@ -370,6 +436,11 @@ class LocalModelService:
         raise ExternalServiceError("llama-server failed to start within timeout.")
 
     def count_tokens(self, text: str) -> int:
+        """Count tokens for ``text`` via the running ``llama-server`` ``/tokenize`` endpoint.
+
+        Args:
+            text: Input text to tokenize.
+        """
         resp = self._sync_http.post(
             "/tokenize",
             json={"content": text, "add_special": True},
@@ -378,12 +449,11 @@ class LocalModelService:
         return len(resp.json()["tokens"])
 
     def make_token_counter(self) -> Callable[[str], int]:
+        """Return a token-counting callback backed by :meth:`count_tokens`."""
         return self.count_tokens
 
-    def _make_token_counter(self) -> Callable[[str], int]:
-        return self.make_token_counter()
-
     async def _start_server(self) -> None:
+        """Ensure ``llama-server`` is installed, spawn it, and wait until healthy."""
         if self._server_proc is not None and self._server_proc.returncode is None:
             return
 
@@ -423,6 +493,7 @@ class LocalModelService:
             raise
 
     async def _stop_server(self) -> None:
+        """Terminate the ``llama-server`` subprocess and cancel stderr draining."""
         if self._server_proc and self._server_proc.returncode is None:
             self._server_proc.terminate()
             try:
@@ -438,18 +509,22 @@ class LocalModelService:
             self._stderr_task = None
 
     def is_worker_running(self) -> bool:
+        """Return whether the background queue worker task is currently running."""
         return self._worker_task is not None and not self._worker_task.done()
 
     async def join_task_queue(self) -> None:
+        """Wait until all currently queued LLM and summary tasks have finished."""
         await self.task_queue.join()
 
     async def start(self):
+        """Start ``llama-server`` and spawn the background worker loop."""
         await self._start_server()
 
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self.worker())
 
     async def stop(self):
+        """Cancel the background worker, close HTTP clients, and stop ``llama-server``."""
         if self._worker_task is not None:
             self._worker_task.cancel()
             try:
@@ -471,6 +546,17 @@ class LocalModelService:
         max_retries: int = 3,
         validation_context: Any | None = None,
     ) -> T:
+        """Execute a schema-constrained LLM completion with automatic validation retries.
+
+        Args:
+            user_input: Prompt text sent as the user message.
+            response_model: Pydantic ``BaseModel`` subclass defining the JSON schema.
+            max_tokens: Optional output token limit override.
+            temperature: Optional sampling temperature override.
+            repeat_penalty: Optional repetition penalty override.
+            max_retries: Maximum validation retry attempts after the initial call.
+            validation_context: Optional context dictionary passed to Pydantic validation.
+        """
         error_history = ""
         for retry_count in range(max_retries + 1):
             response = await self.client.chat.completions.create(
@@ -498,15 +584,15 @@ class LocalModelService:
                     response_text,
                     context=validation_context,
                 )
-            except ValidationError as e:
+            except ValidationError as exc:
                 error_summary = "; ".join(
-                    f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                    for err in e.errors()
+                    f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                    for err in exc.errors()
                 )
                 if retry_count >= max_retries:
                     raise ExceedMaxRetriesError(
                         "Structured Generation validation retry limit exceeded."
-                    ) from e
+                    ) from exc
 
                 error_history += (
                     "\n"
@@ -516,12 +602,21 @@ class LocalModelService:
 
     async def _generate_character_update(
         self,
-        character_id: int,
+        session_character_id: int,
         prompt: str,
         validation_context: dict[str, object] | None,
         semaphore: asyncio.Semaphore,
         max_retries: int = 3,
     ) -> tuple[int, CharacterUpdateResponse]:
+        """Run one character-update LLM request guarded by ``semaphore``.
+
+        Args:
+            session_character_id: Target ``SessionCharacter`` ID.
+            prompt: Assembled character-update prompt string.
+            validation_context: Pydantic validation context for allowed targets and limits.
+            semaphore: Concurrency limiter shared across the turn's character batch.
+            max_retries: Maximum validation retry attempts.
+        """
         async with semaphore:
             update_result = await self.generate_structured_output(
                 prompt,
@@ -530,16 +625,22 @@ class LocalModelService:
                 validation_context=validation_context,
             )
 
-        return character_id, update_result
+        return session_character_id, update_result
 
     async def _generate_summary_result(
         self,
-        task: SummaryStoryTask | SummaryCharacterMemoryTask,
+        task: StorySummaryTask | CharacterMemorySummaryTask,
         semaphore: asyncio.Semaphore,
     ) -> tuple[
-        SummaryStoryTask | SummaryCharacterMemoryTask,
+        StorySummaryTask | CharacterMemorySummaryTask,
         StorySummaryResponse | CharacterMemorySummaryResponse,
     ]:
+        """Run one compaction summary subtask guarded by ``semaphore``.
+
+        Args:
+            task: Story or character-memory summary subtask to execute.
+            semaphore: Concurrency limiter shared across the summary batch.
+        """
         async with semaphore:
             summary_result = await self.generate_structured_output(
                 task.prompt,
@@ -554,14 +655,20 @@ class LocalModelService:
         self,
         session_narrative_id: int,
         sample_user_input: str,
-    ) -> SummaryStoryTask | None:
-        token_counter = self._make_token_counter()
+    ) -> StorySummaryTask | None:
+        """Build a :class:`StorySummaryTask` if projected story tokens exceed the compaction trigger.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            sample_user_input: Representative user input text used for token projection.
+        """
+        token_counter = self.make_token_counter()
         current_story_cutoff = await asyncio.to_thread(
-            self.llm_service.get_session_narrative_cutoff_index,
+            self.llm_service.get_story_cutoff_index,
             session_narrative_id,
         )
         story_cutoff_index = await asyncio.to_thread(
-            self.llm_service.find_target_story_summary_cutoff_index,
+            self.llm_service.find_target_story_cutoff_index,
             session_narrative_id,
             self.n_ctx,
             token_counter,
@@ -577,7 +684,7 @@ class LocalModelService:
                 self.n_ctx,
             )
 
-            return SummaryStoryTask(
+            return StorySummaryTask(
                 prompt=prompt,
                 validation_context=self.llm_service.build_validation_context(),
                 new_cutoff_index=story_cutoff_index,
@@ -588,38 +695,44 @@ class LocalModelService:
     async def _build_character_memory_summary_tasks_if_needed(
         self,
         session_narrative_id: int,
-        character_ids: list[int],
-    ) -> list[SummaryCharacterMemoryTask]:
-        token_counter = self._make_token_counter()
-        character_cutoff_index_dict = await asyncio.to_thread(
-            self.llm_service.get_character_id_to_cutoff_index_dictionary,
+        session_character_ids: list[int],
+    ) -> list[CharacterMemorySummaryTask]:
+        """Build :class:`CharacterMemorySummaryTask` items for characters exceeding the compaction trigger.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            session_character_ids: IDs of involved ``SessionCharacter`` rows to evaluate.
+        """
+        token_counter = self.make_token_counter()
+        character_cutoff_indices = await asyncio.to_thread(
+            self.llm_service.get_character_memory_cutoff_indices,
             session_narrative_id,
         )
 
-        tasks: list[SummaryCharacterMemoryTask] = []
-        for character_id in character_ids:
+        tasks: list[CharacterMemorySummaryTask] = []
+        for session_character_id in session_character_ids:
             memory_cutoff_index = await asyncio.to_thread(
                 self.llm_service.find_target_character_memory_cutoff_index,
-                character_id,
+                session_character_id,
                 self.n_ctx,
                 token_counter,
             )
 
-            if memory_cutoff_index > character_cutoff_index_dict[character_id]:
+            if memory_cutoff_index > character_cutoff_indices[session_character_id]:
                 prompt = await asyncio.to_thread(
                     self.llm_service.create_character_memory_summary_prompt,
-                    character_id,
+                    session_character_id,
                     memory_cutoff_index - 1,
                     token_counter,
                     self.n_ctx,
                 )
 
                 tasks.append(
-                    SummaryCharacterMemoryTask(
+                    CharacterMemorySummaryTask(
                         prompt=prompt,
                         validation_context=self.llm_service.build_validation_context(),
                         new_cutoff_index=memory_cutoff_index,
-                        character_id=character_id,
+                        session_character_id=session_character_id,
                     )
                 )
 
@@ -629,8 +742,15 @@ class LocalModelService:
         self,
         session_narrative_id: int,
         sample_user_input: str,
-        character_ids: list[int] | None = None,
+        session_character_ids: list[int] | None = None,
     ) -> None:
+        """Check story and character context budgets and enqueue a :class:`SummaryTask` if needed.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            sample_user_input: Representative user input text used for story token projection.
+            session_character_ids: Optional list of involved ``SessionCharacter`` IDs to check.
+        """
         story_task = await self._build_story_summary_task_if_needed(
             session_narrative_id,
             sample_user_input,
@@ -638,9 +758,9 @@ class LocalModelService:
         memory_tasks = (
             await self._build_character_memory_summary_tasks_if_needed(
                 session_narrative_id,
-                character_ids,
+                session_character_ids,
             )
-            if character_ids
+            if session_character_ids
             else []
         )
 
@@ -658,6 +778,12 @@ class LocalModelService:
         session_narrative_id: int,
         user_input: str
     ) -> asyncio.Queue[StreamQueueItem]:
+        """Enqueue a story-creation task and return its consumer stream queue.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            user_input: User action or direction text driving the turn.
+        """
         stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
 
         await self.task_queue.put(
@@ -685,6 +811,17 @@ class LocalModelService:
             max_retries: int = 3,
             validation_context: Any | None = None,
     ) -> T:
+        """Enqueue an ad-hoc structured generation task and await its validated result.
+
+        Args:
+            user_input: Prompt text sent to the local LLM.
+            response_model: Pydantic ``BaseModel`` subclass defining the output schema.
+            max_tokens: Optional output token limit override.
+            temperature: Optional sampling temperature override.
+            repeat_penalty: Optional repetition penalty override.
+            max_retries: Maximum validation retry attempts.
+            validation_context: Optional context dictionary passed to Pydantic validation.
+        """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
 
@@ -706,6 +843,7 @@ class LocalModelService:
         return await future
 
     async def worker(self):
+        """Continuously dequeue and execute tasks from :attr:`task_queue`."""
         while True:
             task = await self.task_queue.get()
 
@@ -715,14 +853,19 @@ class LocalModelService:
             except asyncio.CancelledError:
                 raise
 
-            except Exception as e:
-                logger.exception(f"LLM task processing failed: {e}")
-                await task.fail(e)
+            except Exception as exc:
+                logger.exception(f"LLM task processing failed: {exc}")
+                await task.fail(exc)
 
             finally:
                 self.task_queue.task_done()
 
     async def process_task(self, task: QueueTask):
+        """Dispatch and execute one queued story, general, or summary task.
+
+        Args:
+            task: Dequeued :class:`QueueTask` instance to process.
+        """
         if isinstance(task, StoryCreationTask):
             session_narrative_id = task.session_narrative_id
             if task.prompt is None:
@@ -779,16 +922,16 @@ class LocalModelService:
                         if inspect.isawaitable(closed):
                             await closed
 
-                story_validated_data = parser.finish()
+                story_result = parser.finish()
 
-            except (ValidationError, InvalidModelResponseError) as e:
-                if isinstance(e, ValidationError):
+            except (ValidationError, InvalidModelResponseError) as exc:
+                if isinstance(exc, ValidationError):
                     error_summary = "; ".join(
-                        f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}"
-                        for err in e.errors()
+                        f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                        for err in exc.errors()
                     )
                 else:
-                    error_summary = str(e)
+                    error_summary = str(exc)
                 feedback = (
                     self.llm_service.prompt_builder.build_validation_retry_feedback(
                         error_summary
@@ -828,70 +971,70 @@ class LocalModelService:
                     logger.error("LLM validation retry limit exceeded")
                 return
 
-            character_ids = list(story_validated_data.involved_character_ids)
+            session_character_ids = list(story_result.involved_character_ids)
 
-            if character_ids:
+            if session_character_ids:
                 character_update_inputs: list[tuple[int, str, dict[str, object] | None]] = []
-                for cid in character_ids:
+                for session_character_id in session_character_ids:
                     prompt, validation_context = await asyncio.to_thread(
                         self.llm_service.create_character_update_prompt_and_validation_context,
-                        cid,
-                        story_validated_data,
+                        session_character_id,
+                        story_result,
                     )
-                    character_update_inputs.append((cid, prompt, validation_context))
+                    character_update_inputs.append((session_character_id, prompt, validation_context))
 
                 semaphore = asyncio.Semaphore(self.max_concurrency)
                 character_update_tasks = [
                     asyncio.create_task(
                         self._generate_character_update(
-                            cid,
+                            session_character_id,
                             prompt,
                             validation_context,
                             semaphore,
                             task.max_retries,
                         )
                     )
-                    for cid, prompt, validation_context in character_update_inputs
+                    for session_character_id, prompt, validation_context in character_update_inputs
                 ]
                 try:
                     character_updates = list(await asyncio.gather(*character_update_tasks))
-                except BaseException as e:
+                except BaseException as exc:
                     for update_task in character_update_tasks:
                         if not update_task.done():
                             update_task.cancel()
                     await asyncio.gather(*character_update_tasks, return_exceptions=True)
 
-                    if isinstance(e, ExceedMaxRetriesError):
+                    if isinstance(exc, ExceedMaxRetriesError):
                         await task.stream_queue.put(
                             StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
                         )
-                        logger.error(f"Character update validation failed: {e}")
+                        logger.error(f"Character update validation failed: {exc}")
                         return
                     raise
 
-                story_pushed_data = await asyncio.to_thread(
+                persisted_turn = await asyncio.to_thread(
                     self.llm_service.push_story_and_character_updates,
                     session_narrative_id,
                     task.user_input,
-                    story_validated_data,
+                    story_result,
                     character_updates,
                 )
             else:
-                story_pushed_data = await asyncio.to_thread(
+                persisted_turn = await asyncio.to_thread(
                     self.llm_service.push_story_creation_result,
                     session_narrative_id=session_narrative_id,
                     user_input=task.user_input,
-                    creation_result=story_validated_data,
+                    story_result=story_result,
                 )
 
             await self._schedule_summaries_if_needed(
                 session_narrative_id,
                 task.user_input,
-                character_ids,
+                session_character_ids,
             )
 
             await task.stream_queue.put(
-                StreamQueueItem(type=StreamQueueItemType.done, content=story_pushed_data)
+                StreamQueueItem(type=StreamQueueItemType.done, content=persisted_turn)
             )
 
         elif isinstance(task, GeneralTask):
@@ -912,7 +1055,7 @@ class LocalModelService:
                 task.future.set_result(requested_data)
 
         elif isinstance(task, SummaryTask):
-            subtasks: list[SummaryStoryTask | SummaryCharacterMemoryTask] = []
+            subtasks: list[StorySummaryTask | CharacterMemorySummaryTask] = []
             if task.story_task is not None:
                 subtasks.append(task.story_task)
             subtasks.extend(task.memory_tasks)
@@ -943,10 +1086,10 @@ class LocalModelService:
                 if isinstance(outcome, BaseException):
                     if not isinstance(outcome, Exception):
                         raise outcome
-                    if isinstance(subtask, SummaryStoryTask):
+                    if isinstance(subtask, StorySummaryTask):
                         target_desc = f"story narrative_id={subtask.session_narrative_id}"
-                    elif isinstance(subtask, SummaryCharacterMemoryTask):
-                        target_desc = f"character memory character_id={subtask.character_id}"
+                    elif isinstance(subtask, CharacterMemorySummaryTask):
+                        target_desc = f"character memory session_character_id={subtask.session_character_id}"
                     else:
                         target_desc = f"summary subtask {type(subtask).__name__}"
                     if isinstance(outcome, ExceedMaxRetriesError):
@@ -965,7 +1108,7 @@ class LocalModelService:
                     continue
 
                 completed_subtask, summary_result = outcome
-                if isinstance(completed_subtask, SummaryStoryTask):
+                if isinstance(completed_subtask, StorySummaryTask):
                     if not isinstance(summary_result, StorySummaryResponse):
                         raise InvalidOperationError(
                             "Story Summary Task not returning StorySummaryResponse"
@@ -983,7 +1126,7 @@ class LocalModelService:
                             completed_subtask.session_narrative_id,
                         )
 
-                elif isinstance(completed_subtask, SummaryCharacterMemoryTask):
+                elif isinstance(completed_subtask, CharacterMemorySummaryTask):
                     if not isinstance(summary_result, CharacterMemorySummaryResponse):
                         raise InvalidOperationError(
                             "Character Memory Summary Task not returning CharacterMemorySummaryResponse"
@@ -991,14 +1134,14 @@ class LocalModelService:
                     try:
                         await asyncio.to_thread(
                             self.llm_service.push_character_memory_summary_result,
-                            completed_subtask.character_id,
+                            completed_subtask.session_character_id,
                             completed_subtask.new_cutoff_index,
                             summary_result,
                         )
                     except Exception:
                         logger.exception(
-                            "Failed to persist character memory summary for character_id=%s.",
-                            completed_subtask.character_id,
+                            "Failed to persist character memory summary for session_character_id=%s.",
+                            completed_subtask.session_character_id,
                         )
                 else:
                     raise InvalidOperationError(
@@ -1011,6 +1154,11 @@ class LocalModelService:
 
     @staticmethod
     async def pull_stream_output(stream_queue: asyncio.Queue[StreamQueueItem]) -> AsyncIterator[StreamQueueItem]:
+        """Yield events from ``stream_queue`` until a terminal ``done`` or ``error_fail`` event arrives.
+
+        Args:
+            stream_queue: Async queue populated by :meth:`process_task`.
+        """
         while True:
             item = await stream_queue.get()
             stream_queue.task_done()
@@ -1025,6 +1173,12 @@ class LocalModelService:
             session_narrative_id: int,
             user_input: str,
     ) -> AsyncIterator[StreamQueueItem]:
+        """Schedule story creation and yield streamed events until terminal completion.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            user_input: User action or direction text driving the turn.
+        """
         stream_queue = await self.schedule_story_creation(
             session_narrative_id,
             user_input,

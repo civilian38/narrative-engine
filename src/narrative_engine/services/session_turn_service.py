@@ -16,7 +16,14 @@ from narrative_engine.domain.schemas.session_turn import (
 from narrative_engine.exceptions import ResourceNotFoundError
 
 class SessionTurnService:
+    """CRUD service for :class:`SessionTurn` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     def create(
@@ -26,7 +33,14 @@ class SessionTurnService:
         session_dialogues: list[SessionDialogue],
         event_summary: str = "",
     ) -> SessionTurnRetrieve:
+        """Append a new story turn with the next sequential ``turn_index``.
 
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            user_input: User action or prompt text for this turn.
+            session_dialogues: Attached ``SessionDialogue`` ORM instances.
+            event_summary: Objective factual summary of the turn (<=400 chars).
+        """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
             if session_narrative is None:
@@ -69,11 +83,16 @@ class SessionTurnService:
 
         return result
 
-    def get(self, id: int) -> SessionTurnRetrieve:
+    def get(self, resource_id: int) -> SessionTurnRetrieve:
+        """Fetch a story turn by ID with its ordered dialogues.
+
+        Args:
+            resource_id: Primary key of the ``SessionTurn``.
+        """
         with self.database.session() as session:
             session_turn = session.get(
                 SessionTurn,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionTurn.session_dialogues)
                 ],
@@ -82,7 +101,7 @@ class SessionTurnService:
             if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             return SessionTurnRetrieve.model_validate(
@@ -94,7 +113,12 @@ class SessionTurnService:
             search_term: str | None = None,
             session_narrative_id: int | None = None,
     ) -> list[SessionTurnList]:
+        """List story turns ordered by ``(session_narrative_id, turn_index)``.
 
+        Args:
+            search_term: Optional substring filter matched against ``user_input``.
+            session_narrative_id: Optional ``SessionNarrative`` ID filter.
+        """
         statement = select(SessionTurn)
 
         if session_narrative_id is not None:
@@ -124,17 +148,22 @@ class SessionTurnService:
 
     def update(
             self,
-            id: int,
+            resource_id: int,
             **kwargs,
     ) -> SessionTurnRetrieve:
+        """Partially update a story turn.
 
+        Args:
+            resource_id: Primary key of the ``SessionTurn`` to update.
+            **kwargs: Fields accepted by :class:`SessionTurnUpdate`.
+        """
         data = SessionTurnUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
             session_turn = session.get(
                 SessionTurn,
-                id,
+                resource_id,
                 options=[
                     selectinload(SessionTurn.session_dialogues)
                 ],
@@ -143,7 +172,7 @@ class SessionTurnService:
             if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             for field, value in update_data.items():
@@ -155,14 +184,19 @@ class SessionTurnService:
                 session_turn
             )
 
-    def delete(self, id: int) -> None:
+    def delete(self, resource_id: int) -> None:
+        """Delete a story turn by ID, cascading to dialogues and memories.
+
+        Args:
+            resource_id: Primary key of the ``SessionTurn`` to delete.
+        """
         with self.database.session() as session:
-            session_turn = session.get(SessionTurn, id)
+            session_turn = session.get(SessionTurn, resource_id)
 
             if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             session.delete(session_turn)

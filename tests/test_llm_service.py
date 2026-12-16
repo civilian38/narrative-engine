@@ -247,7 +247,7 @@ def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
 def test_story_and_opinion_schema_validate_character_name_against_db_mapping():
     from pydantic import ValidationError
 
-    context = LLMService.allowed_id_config_generator(
+    context = LLMService.create_validation_context(
         [1, 2],
         allowed_character_names={1: "미라", 2: "도윤"},
     )

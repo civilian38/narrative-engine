@@ -191,7 +191,7 @@ class PromptBuilder:
         opinion_to_ids: list[int] | None = None,
         opinion_from_ids: list[int] | None = None,
         enable_history: bool = False,
-        max_memory_length: int = -1,
+        max_memory_count: int = -1,
     ) -> str:
         """Render one character's profile, status, opinions, and optional memories.
 
@@ -206,7 +206,7 @@ class PromptBuilder:
                 raises ``InvalidOperationError`` if any requested ID is missing.
             enable_history: Whether to include the character's memory section
                 (``pre_cutoff_memory_summary`` and post-cutoff turn memories).
-            max_memory_length: Maximum number of most-recent post-cutoff memories to
+            max_memory_count: Maximum number of most-recent post-cutoff memories to
                 include. ``0`` suppresses the entire memory section, positive values
                 keep only the last ``N`` entries, and negative values (default ``-1``)
                 include all post-cutoff memories.
@@ -218,7 +218,7 @@ class PromptBuilder:
             f"{pack.character_background_label}: {character.background_description}",
         ]
 
-        if enable_history and max_memory_length != 0:
+        if enable_history and max_memory_count != 0:
             cutoff_index = character.memory_cutoff_index
             pre_cutoff_summary = ""
             ordered_memories = sorted(
@@ -235,8 +235,8 @@ class PromptBuilder:
             else:
                 memories = ordered_memories
 
-            if max_memory_length > 0:
-                memories = memories[-max_memory_length:]
+            if max_memory_count > 0:
+                memories = memories[-max_memory_count:]
 
             if pre_cutoff_summary or memories:
                 result.append(pack.memories_header)
@@ -805,19 +805,19 @@ class PromptBuilder:
         else:
             best_prompt = None
 
-        lo = 1
-        hi = len(formatted_turns)
-        while lo <= hi:
-            mid = (lo + hi) // 2
+        low = 1
+        high = len(formatted_turns)
+        while low <= high:
+            mid = (low + high) // 2
             candidate = _render(
                 include_existing_summary=use_existing_summary,
                 selected_turn_texts=formatted_turns[-mid:],
             )
             if token_counter(candidate) <= max_prompt_tokens:
                 best_prompt = candidate
-                lo = mid + 1
+                low = mid + 1
             else:
-                hi = mid - 1
+                high = mid - 1
 
         if best_prompt is None:
             raise InvalidOperationError(
@@ -1014,19 +1014,19 @@ class PromptBuilder:
         else:
             best_prompt = None
 
-        lo = 1
-        hi = len(formatted_pairs)
-        while lo <= hi:
-            mid = (lo + hi) // 2
+        low = 1
+        high = len(formatted_pairs)
+        while low <= high:
+            mid = (low + high) // 2
             candidate = _render(
                 include_existing_summary=use_existing_summary,
                 selected_pair_texts=formatted_pairs[-mid:],
             )
             if token_counter(candidate) <= max_prompt_tokens:
                 best_prompt = candidate
-                lo = mid + 1
+                low = mid + 1
             else:
-                hi = mid - 1
+                high = mid - 1
 
         if best_prompt is None:
             raise InvalidOperationError(

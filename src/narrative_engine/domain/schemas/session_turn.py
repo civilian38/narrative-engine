@@ -34,6 +34,12 @@ class SessionTurnUpdate(BaseModel):
     @field_validator("user_input", "event_summary")
     @classmethod
     def reject_none(cls, value, info):
+        """Reject explicit ``None`` values for non-nullable turn update fields.
+
+        Args:
+            value: Field value supplied to the partial update payload.
+            info: Pydantic validation info providing ``field_name``.
+        """
         if value is None:
             raise ValueError(f"{info.field_name} cannot be null.")
         return value

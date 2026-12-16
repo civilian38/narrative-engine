@@ -19,7 +19,14 @@ from narrative_engine.exceptions import (
 
 
 class SessionCharacterOpinionService:
+    """CRUD service for :class:`SessionCharacterOpinion` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     @staticmethod
@@ -29,13 +36,20 @@ class SessionCharacterOpinionService:
         from_character_id: int,
         to_character_id: int,
     ) -> None:
+        """Ensure both characters are distinct, exist, and belong to ``session_narrative_id``.
 
+        Args:
+            session: Active SQLAlchemy session.
+            session_narrative_id: Expected parent ``SessionNarrative`` ID.
+            from_character_id: Source ``SessionCharacter`` ID.
+            to_character_id: Target ``SessionCharacter`` ID.
+        """
         if from_character_id == to_character_id:
             raise InvalidOperationError(
                 "A character cannot have an opinion about themselves"
             )
 
-        characters = session.scalars(
+        session_characters = session.scalars(
             select(SessionCharacter).where(
                 SessionCharacter.id.in_([
                     from_character_id,
@@ -45,24 +59,24 @@ class SessionCharacterOpinionService:
         ).all()
 
         characters_by_id = {
-            character.id: character
-            for character in characters
+            session_character.id: session_character
+            for session_character in session_characters
         }
 
-        for character_id in (
+        for session_character_id in (
             from_character_id,
             to_character_id,
         ):
-            character = characters_by_id.get(character_id)
+            session_character = characters_by_id.get(session_character_id)
 
-            if character is None:
+            if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
-                    resource_id=character_id,
+                    resource_id=session_character_id,
                 )
 
             if (
-                character.session_narrative_id
+                session_character.session_narrative_id
                 != session_narrative_id
             ):
                 raise InvalidOperationError(
@@ -77,7 +91,14 @@ class SessionCharacterOpinionService:
         to_character_id: int,
         opinion: str,
     ) -> SessionCharacterOpinionRetrieve:
+        """Create a directed opinion between two characters in the same session.
 
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            from_character_id: ID of the character holding the opinion.
+            to_character_id: ID of the target character.
+            opinion: Opinion text (1-300 chars).
+        """
         data = SessionCharacterOpinionCreate(
             session_narrative_id=session_narrative_id,
             from_character_id=from_character_id,
@@ -133,23 +154,27 @@ class SessionCharacterOpinionService:
 
         return result
 
-    def get(self, id: int) -> SessionCharacterOpinionRetrieve:
+    def get(self, resource_id: int) -> SessionCharacterOpinionRetrieve:
+        """Fetch a character opinion by ID.
 
+        Args:
+            resource_id: Primary key of the ``SessionCharacterOpinion``.
+        """
         with self.database.session() as session:
 
-            opinion = session.get(
+            opinion_record = session.get(
                 SessionCharacterOpinion,
-                id,
+                resource_id,
             )
 
-            if opinion is None:
+            if opinion_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterOpinion",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             return SessionCharacterOpinionRetrieve.model_validate(
-                opinion
+                opinion_record
             )
 
     def list(
@@ -157,7 +182,12 @@ class SessionCharacterOpinionService:
         session_narrative_id: int,
         character_id: int | None = None,
     ) -> list[SessionCharacterOpinionList]:
+        """List opinions in a session ordered by ID.
 
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            character_id: Optional ``SessionCharacter`` ID filter matching either direction.
+        """
         with self.database.session() as session:
 
             # Validate the session.
@@ -182,19 +212,19 @@ class SessionCharacterOpinionService:
             # Optional character-specific filtering.
             if character_id is not None:
 
-                character = session.get(
+                session_character = session.get(
                     SessionCharacter,
                     character_id,
                 )
 
-                if character is None:
+                if session_character is None:
                     raise ResourceNotFoundError(
                         resource="SessionCharacter",
                         resource_id=character_id,
                     )
 
                 if (
-                    character.session_narrative_id
+                    session_character.session_narrative_id
                     != session_narrative_id
                 ):
                     raise InvalidOperationError(
@@ -215,19 +245,24 @@ class SessionCharacterOpinionService:
                 SessionCharacterOpinion.id
             )
 
-            opinions = session.scalars(statement).all()
+            opinion_records = session.scalars(statement).all()
 
             return [
-                SessionCharacterOpinionList.model_validate(opinion)
-                for opinion in opinions
+                SessionCharacterOpinionList.model_validate(opinion_record)
+                for opinion_record in opinion_records
             ]
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs,
     ) -> SessionCharacterOpinionRetrieve:
+        """Partially update a character opinion.
 
+        Args:
+            resource_id: Primary key of the ``SessionCharacterOpinion`` to update.
+            **kwargs: Fields accepted by :class:`SessionCharacterOpinionUpdate`.
+        """
         data = SessionCharacterOpinionUpdate(**kwargs)
 
         update_data = data.model_dump(
@@ -236,39 +271,43 @@ class SessionCharacterOpinionService:
 
         with self.database.session() as session:
 
-            opinion = session.get(
+            opinion_record = session.get(
                 SessionCharacterOpinion,
-                id,
+                resource_id,
             )
 
-            if opinion is None:
+            if opinion_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterOpinion",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             for field, value in update_data.items():
-                setattr(opinion, field, value)
+                setattr(opinion_record, field, value)
 
             session.flush()
 
             return SessionCharacterOpinionRetrieve.model_validate(
-                opinion
+                opinion_record
             )
 
-    def delete(self, id: int) -> None:
+    def delete(self, resource_id: int) -> None:
+        """Delete a character opinion by ID.
 
+        Args:
+            resource_id: Primary key of the ``SessionCharacterOpinion`` to delete.
+        """
         with self.database.session() as session:
 
-            opinion = session.get(
+            opinion_record = session.get(
                 SessionCharacterOpinion,
-                id,
+                resource_id,
             )
 
-            if opinion is None:
+            if opinion_record is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacterOpinion",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
-            session.delete(opinion)
+            session.delete(opinion_record)

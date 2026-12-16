@@ -20,6 +20,11 @@ class SessionCharacterOpinionCreate(SessionCharacterOpinionBase):
     @field_validator("from_character_id", "to_character_id")
     @classmethod
     def validate_character_id(cls, value):
+        """Ensure character IDs are strictly positive integers.
+
+        Args:
+            value: Character ID value to validate.
+        """
         if value <= 0:
             raise ValueError("Character IDs must be positive integers.")
         return value
@@ -37,6 +42,11 @@ class SessionCharacterOpinionUpdate(BaseModel):
     @field_validator("opinion")
     @classmethod
     def reject_none(cls, value):
+        """Reject explicit ``None`` values for ``opinion``.
+
+        Args:
+            value: Opinion text supplied to the update payload.
+        """
         if value is None:
             raise ValueError("The opinion cannot be null.")
         return value

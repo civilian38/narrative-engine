@@ -18,15 +18,15 @@ def _detect_nvidia_cuda_version() -> tuple[int, int] | None:
     if shutil.which("nvidia-smi") is None:
         return None
     try:
-        res = subprocess.run(
+        result = subprocess.run(
             ["nvidia-smi"],
             capture_output=True,
             text=True,
             timeout=3,
         )
-        if res.returncode != 0:
+        if result.returncode != 0:
             return None
-        match = re.search(r"CUDA(?:\s+\w+)?\s+Version:\s*(\d+)\.(\d+)", res.stdout)
+        match = re.search(r"CUDA(?:\s+\w+)?\s+Version:\s*(\d+)\.(\d+)", result.stdout)
         if match:
             return int(match.group(1)), int(match.group(2))
         # GPU is present even if the header format differed.
@@ -36,54 +36,72 @@ def _detect_nvidia_cuda_version() -> tuple[int, int] | None:
 
 
 def _has_nvidia_gpu() -> bool:
+    """Return whether an NVIDIA GPU is detected via ``nvidia-smi``."""
     return _detect_nvidia_cuda_version() is not None
 
 
-def _parse_cuda_version_from_asset_name(name: str) -> tuple[int, int] | None:
-    match = re.search(r"cuda-(\d+)\.(\d+)", name.lower())
+def _parse_cuda_version_from_asset_name(asset_name: str) -> tuple[int, int] | None:
+    """Extract ``(major, minor)`` CUDA version from a release asset filename.
+
+    Args:
+        asset_name: Release asset filename to parse.
+    """
+    match = re.search(r"cuda-(\d+)\.(\d+)", asset_name.lower())
     if not match:
         return None
     return int(match.group(1)), int(match.group(2))
 
 
 def _select_asset_keywords() -> list[str]:
-    sys_name = platform.system().lower()
+    """Build ordered release-asset filename keywords for the current OS, CPU, and GPU."""
+    system_name = platform.system().lower()
     machine = platform.machine().lower()
     is_arm = machine in ("arm64", "aarch64")
     arch = "arm64" if is_arm else "x64"
 
-    if sys_name == "darwin":
+    if system_name == "darwin":
         return [f"macos-{arch}"]
 
-    if sys_name == "windows":
+    if system_name == "windows":
         if _has_nvidia_gpu():
-            return [f"win-cuda-", f"win-vulkan-{arch}", f"win-cpu-{arch}"]
+            return ["win-cuda-", f"win-vulkan-{arch}", f"win-cpu-{arch}"]
         return [f"win-vulkan-{arch}", f"win-cpu-{arch}"]
 
     # Linux / WSL
     if _has_nvidia_gpu():
-        return [f"ubuntu-cuda-", f"ubuntu-vulkan-{arch}", f"ubuntu-{arch}"]
+        return ["ubuntu-cuda-", f"ubuntu-vulkan-{arch}", f"ubuntu-{arch}"]
     return [f"ubuntu-{arch}"]
 
 
 def _find_binary(bin_dir: Path) -> Path | None:
-    exe_name = "llama-server.exe" if platform.system().lower() == "windows" else "llama-server"
+    """Search recursively for the ``llama-server`` executable under ``bin_dir``.
+
+    Args:
+        bin_dir: Directory to search for the executable.
+    """
+    executable_name = "llama-server.exe" if platform.system().lower() == "windows" else "llama-server"
     if not bin_dir.exists():
         return None
-    for path in bin_dir.rglob(exe_name):
+    for path in bin_dir.rglob(executable_name):
         if path.is_file():
             return path
     return None
 
 
-def _binary_has_cuda_backend(server_bin: Path) -> bool:
-    parent = server_bin.parent
+def _binary_has_cuda_backend(server_binary: Path) -> bool:
+    """Return whether the CUDA backend library exists alongside ``server_binary``.
+
+    Args:
+        server_binary: Path to an existing ``llama-server`` executable.
+    """
+    parent = server_binary.parent
     return any(parent.glob("*ggml-cuda*"))
 
 
 def _needs_cuda_binary() -> bool:
-    sys_name = platform.system().lower()
-    return sys_name in ("linux", "windows") and _has_nvidia_gpu()
+    """Return whether this platform should prefer a CUDA-enabled ``llama-server`` binary."""
+    system_name = platform.system().lower()
+    return system_name in ("linux", "windows") and _has_nvidia_gpu()
 
 
 def _select_release_assets(
@@ -93,7 +111,15 @@ def _select_release_assets(
     arch: str,
     driver_cuda_version: tuple[int, int] | None,
 ) -> tuple[dict | None, dict | None]:
-    """Select ``(server_asset, cudart_asset)`` from GitHub release metadata."""
+    """Select ``(server_asset, cudart_asset)`` from GitHub release metadata.
+
+    Args:
+        releases: List of GitHub release JSON payloads ordered from newest to oldest.
+        keywords: Preferred platform/backend substrings in priority order.
+        arch: Target CPU architecture label (e.g., ``"x64"`` or ``"arm64"``).
+        driver_cuda_version: Installed NVIDIA driver ``(major, minor)`` CUDA version,
+            or ``None`` when unavailable.
+    """
     for release in releases:
         assets = release.get("assets", [])
         server_candidates = [
@@ -103,14 +129,14 @@ def _select_release_assets(
             and asset["name"].lower().endswith(ARCHIVE_EXTS)
         ]
 
-        for kw in keywords:
-            if "cuda-" in kw:
+        for keyword in keywords:
+            if "cuda-" in keyword:
                 compatible_cuda: list[tuple[tuple[int, int], dict]] = []
                 for asset in server_candidates:
-                    name = asset["name"].lower()
-                    if kw not in name or f"-{arch}." not in name:
+                    asset_name = asset["name"].lower()
+                    if keyword not in asset_name or f"-{arch}." not in asset_name:
                         continue
-                    asset_cuda = _parse_cuda_version_from_asset_name(name)
+                    asset_cuda = _parse_cuda_version_from_asset_name(asset_name)
                     if asset_cuda is None:
                         continue
                     if driver_cuda_version is None or asset_cuda <= driver_cuda_version:
@@ -125,37 +151,54 @@ def _select_release_assets(
                 continue
 
             for asset in server_candidates:
-                name = asset["name"].lower()
-                if kw in name:
+                asset_name = asset["name"].lower()
+                if keyword in asset_name:
                     return asset, None
 
     return None, None
 
 
 def _find_matching_cudart_asset(assets: list[dict], server_asset_name: str) -> dict | None:
+    """Find the ``cudart-*`` runtime archive matching a selected CUDA server asset.
+
+    Args:
+        assets: Release asset metadata dicts from a single GitHub release.
+        server_asset_name: Filename of the selected ``llama-*`` CUDA server archive.
+    """
     lower_server = server_asset_name.lower()
     bin_idx = lower_server.find("-bin-")
     if bin_idx == -1:
         return None
     bin_suffix = lower_server[bin_idx:]
     for asset in assets:
-        name = asset["name"].lower()
-        if name.startswith("cudart-") and name.endswith(bin_suffix):
+        asset_name = asset["name"].lower()
+        if asset_name.startswith("cudart-") and asset_name.endswith(bin_suffix):
             return asset
     return None
 
 
-def _extract_archive(archive_path: Path, dest_dir: Path) -> None:
+def _extract_archive(archive_path: Path, target_dir: Path) -> None:
+    """Extract a ``.zip`` or ``.tar.gz`` archive into ``target_dir``.
+
+    Args:
+        archive_path: Path to the downloaded archive file.
+        target_dir: Destination directory for extracted contents.
+    """
     if archive_path.name.endswith(".zip"):
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(dest_dir)
+        with zipfile.ZipFile(archive_path, "r") as zip_file:
+            zip_file.extractall(target_dir)
     else:
-        with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extractall(dest_dir)
+        with tarfile.open(archive_path, "r:gz") as tar_file:
+            tar_file.extractall(target_dir)
 
 
 def _extract_cudart_into_binary_dir(archive_path: Path, target_dir: Path) -> None:
-    """Extract CUDA runtime libraries directly alongside ``llama-server``."""
+    """Extract CUDA runtime libraries directly alongside ``llama-server``.
+
+    Args:
+        archive_path: Path to the downloaded ``cudart-*`` archive file.
+        target_dir: Directory containing the extracted ``llama-server`` executable.
+    """
     temp_dir = target_dir / "_cudart_extract_tmp"
     shutil.rmtree(temp_dir, ignore_errors=True)
     temp_dir.mkdir(parents=True, exist_ok=True)
@@ -175,17 +218,31 @@ def _extract_cudart_into_binary_dir(archive_path: Path, target_dir: Path) -> Non
 
 
 async def _download_asset(client: httpx.AsyncClient, asset: dict, dest_path: Path) -> None:
-    async with client.stream("GET", asset["browser_download_url"]) as dl:
-        dl.raise_for_status()
-        with open(dest_path, "wb") as f:
-            async for chunk in dl.aiter_bytes(chunk_size=1024 * 64):
-                f.write(chunk)
+    """Stream-download a GitHub release asset to ``dest_path``.
+
+    Args:
+        client: Active async HTTP client used for streaming download.
+        asset: GitHub asset metadata dict containing ``browser_download_url``.
+        dest_path: Local file path where the downloaded archive is written.
+    """
+    async with client.stream("GET", asset["browser_download_url"]) as response_stream:
+        response_stream.raise_for_status()
+        with open(dest_path, "wb") as output_file:
+            async for chunk in response_stream.aiter_bytes(chunk_size=1024 * 64):
+                output_file.write(chunk)
 
 
 async def ensure_llama_server(
     bin_dir: Path = DEFAULT_BIN_DIR,
     release_tag: str | None = None,
 ) -> Path:
+    """Return a usable ``llama-server`` executable path, downloading it if needed.
+
+    Args:
+        bin_dir: Cache directory where ``llama-server`` binaries are stored.
+        release_tag: Optional specific ``llama.cpp`` GitHub release tag; uses the
+            latest compatible release when ``None``.
+    """
     existing = _find_binary(bin_dir)
     if existing:
         if not _needs_cuda_binary() or _binary_has_cuda_backend(existing):
@@ -199,18 +256,18 @@ async def ensure_llama_server(
     arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
-        # 1. 릴리스 목록 조회
+        # 1. Fetch release metadata.
         if release_tag:
             url = f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{release_tag}"
-            resp = await client.get(url, headers={"Accept": "application/vnd.github+json"})
-            resp.raise_for_status()
-            releases = [resp.json()]
+            response = await client.get(url, headers={"Accept": "application/vnd.github+json"})
+            response.raise_for_status()
+            releases = [response.json()]
         else:
-            resp = await client.get(GITHUB_API_RELEASES, headers={"Accept": "application/vnd.github+json"})
-            resp.raise_for_status()
-            releases = resp.json()
+            response = await client.get(GITHUB_API_RELEASES, headers={"Accept": "application/vnd.github+json"})
+            response.raise_for_status()
+            releases = response.json()
 
-        # 2. 환경에 맞는 압축 파일 선택 (CUDA 환경에서는 호환 CUDA + cudart 런타임 함께 선택)
+        # 2. Select platform-compatible archive (with matching cudart runtime on CUDA).
         keywords = _select_asset_keywords()
         target_asset, cudart_asset = _select_release_assets(
             releases,
@@ -233,15 +290,15 @@ async def ensure_llama_server(
     _extract_archive(archive_path, bin_dir)
     archive_path.unlink(missing_ok=True)
 
-    server_bin = _find_binary(bin_dir)
-    if not server_bin:
+    server_binary = _find_binary(bin_dir)
+    if not server_binary:
         raise RuntimeError("Downloaded archive did not contain llama-server binary.")
 
     if cudart_archive_path is not None:
-        _extract_cudart_into_binary_dir(cudart_archive_path, server_bin.parent)
+        _extract_cudart_into_binary_dir(cudart_archive_path, server_binary.parent)
         cudart_archive_path.unlink(missing_ok=True)
 
     if platform.system().lower() != "windows":
-        server_bin.chmod(server_bin.stat().st_mode | stat.S_IEXEC)
+        server_binary.chmod(server_binary.stat().st_mode | stat.S_IEXEC)
 
-    return server_bin
+    return server_binary

@@ -27,9 +27,7 @@ RECENT_FULL_TURNS_COUNT = 2
 MAX_STORY_SUMMARY_BLOCK_LENGTH = 1200
 MAX_MEMORY_SUMMARY_BLOCK_LENGTH = 900
 
-# Trigger / target context ratios relative to N_CTX for hysteresis compaction
-# (SUMMARY_TARGET_CONTEXT_RATIO is used by PromptBuilder cutoff search;
-# automatic post-turn triggering at SUMMARY_TRIGGER_CONTEXT_RATIO is planned).
+# Trigger / target context ratios relative to N_CTX for hysteresis compaction.
 SUMMARY_TRIGGER_CONTEXT_RATIO = 0.85
 SUMMARY_TARGET_CONTEXT_RATIO = 0.60
 

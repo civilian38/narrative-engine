@@ -28,6 +28,11 @@ class NarrationOutput(BaseModel):
 def get_dialogue_output_model(
     allowed_ids: list[int],
 ) -> type[BaseModel]:
+    """Build a dynamic ``DialogueOutput`` model constrained to ``allowed_ids``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted speaker character IDs.
+    """
     if not allowed_ids:
         raise InvalidOperationError(
             "At least one allowed speaker ID is required to build the dialogue response model."
@@ -64,6 +69,11 @@ def get_dialogue_output_model(
 
 
 def get_dialogue_output_item(allowed_ids: list[int]):
+    """Build a union type of ``NarrationOutput`` and a dynamic ``DialogueOutput``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted speaker character IDs.
+    """
     dialogue_output = get_dialogue_output_model(allowed_ids)
     return NarrationOutput | dialogue_output
 
@@ -71,6 +81,11 @@ def get_dialogue_output_item(allowed_ids: list[int]):
 def get_story_creation_response_model(
     allowed_ids: list[int],
 ) -> type[BaseModel]:
+    """Build a dynamic story creation response model constrained to ``allowed_ids``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted speaker character IDs.
+    """
     dialogue_output_item = get_dialogue_output_item(allowed_ids)
 
     return create_model(
@@ -95,6 +110,11 @@ def get_story_creation_response_model(
 def get_opinion_alter_model(
     allowed_ids: list[int],
 ) -> type[BaseModel]:
+    """Build a dynamic ``OpinionAlter`` model constrained to ``allowed_ids``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted target character IDs.
+    """
     if not allowed_ids:
         raise InvalidOperationError(
             "At least one allowed target character ID is required to build the opinion response model."
@@ -142,6 +162,11 @@ def get_opinion_alter_model(
 def get_opinion_alter_list_model(
     allowed_ids: list[int],
 ) -> type[BaseModel]:
+    """Build a dynamic ``OpinionAlterList`` wrapper constrained to ``allowed_ids``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted target character IDs.
+    """
     opinion_alter_item = get_opinion_alter_model(allowed_ids)
 
     return create_model(
@@ -155,10 +180,15 @@ def get_opinion_alter_list_model(
 
 
 def get_character_change_response_model(
-    session_character_ids: list[int],
+    allowed_ids: list[int],
 ) -> type[BaseModel]:
+    """Build a dynamic character-change response model constrained to ``allowed_ids``.
+
+    Args:
+        allowed_ids: Non-empty list of unique permitted target character IDs.
+    """
     opinion_alter_list = get_opinion_alter_list_model(
-        session_character_ids
+        allowed_ids
     )
 
     return create_model(

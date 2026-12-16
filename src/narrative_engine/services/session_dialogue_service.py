@@ -22,7 +22,14 @@ from narrative_engine.exceptions import (
 
 
 class SessionDialogueService:
+    """CRUD service for :class:`SessionDialogue` records."""
+
     def __init__(self, database: Database):
+        """Initialize the service with a database manager.
+
+        Args:
+            database: Active :class:`Database` instance.
+        """
         self.database = database
 
     @staticmethod
@@ -31,6 +38,13 @@ class SessionDialogueService:
         session_turn: SessionTurn,
         speaker_id: int | None,
     ) -> SessionCharacter | None:
+        """Validate that ``speaker_id`` exists and belongs to the same session as ``session_turn``.
+
+        Args:
+            session: Active SQLAlchemy session.
+            session_turn: Parent ``SessionTurn`` ORM instance.
+            speaker_id: Optional speaking ``SessionCharacter`` ID; returns ``None`` when ``None``.
+        """
         if speaker_id is None:
             return None
 
@@ -61,7 +75,15 @@ class SessionDialogueService:
         kind: DialogueType,
         speaker_id: int | None = None,
     ) -> SessionDialogueRetrieve:
+        """Create a narration or dialogue entry within a turn.
 
+        Args:
+            session_turn_id: Parent ``SessionTurn`` ID.
+            content: Narration or spoken dialogue text.
+            position: Non-negative unique position within the turn.
+            kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
+            speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
+        """
         data = SessionDialogueCreate(
             session_turn_id=session_turn_id,
             content=content,
@@ -85,29 +107,34 @@ class SessionDialogueService:
                 data.speaker_id,
             )
 
-            dialogue = SessionDialogue(**data.model_dump())
+            session_dialogue = SessionDialogue(**data.model_dump())
 
-            session.add(dialogue)
+            session.add(session_dialogue)
             session.flush()
 
             result = SessionDialogueRetrieve.model_validate(
-                dialogue
+                session_dialogue
             )
 
         return result
 
-    def get(self, id: int) -> SessionDialogueRetrieve:
-        with self.database.session() as session:
-            dialogue = session.get(SessionDialogue, id)
+    def get(self, resource_id: int) -> SessionDialogueRetrieve:
+        """Fetch a dialogue entry by ID.
 
-            if dialogue is None:
+        Args:
+            resource_id: Primary key of the ``SessionDialogue``.
+        """
+        with self.database.session() as session:
+            session_dialogue = session.get(SessionDialogue, resource_id)
+
+            if session_dialogue is None:
                 raise ResourceNotFoundError(
                     resource="SessionDialogue",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             return SessionDialogueRetrieve.model_validate(
-                dialogue
+                session_dialogue
             )
 
     def list_for_session_turn(
@@ -115,7 +142,12 @@ class SessionDialogueService:
         session_turn_id: int,
         search_term: str | None = None,
     ) -> list[SessionDialogueList]:
+        """List dialogue entries for a turn ordered by ``(position, id)``.
 
+        Args:
+            session_turn_id: Parent ``SessionTurn`` ID.
+            search_term: Optional substring filter matched against ``content``.
+        """
         statement = select(SessionDialogue).where(
             SessionDialogue.session_turn_id == session_turn_id
         )
@@ -133,11 +165,11 @@ class SessionDialogueService:
         )
 
         with self.database.session() as session:
-            dialogues = session.scalars(statement).all()
+            session_dialogues = session.scalars(statement).all()
 
             return [
-                SessionDialogueList.model_validate(dialogue)
-                for dialogue in dialogues
+                SessionDialogueList.model_validate(session_dialogue)
+                for session_dialogue in session_dialogues
             ]
 
     def list_for_session_narrative(
@@ -145,7 +177,12 @@ class SessionDialogueService:
         session_narrative_id: int,
         search_term: str | None = None,
     ) -> list[SessionDialogueList]:
+        """List all dialogue entries across a session ordered by ``(turn_index, position, id)``.
 
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            search_term: Optional substring filter matched against ``content``.
+        """
         statement = (
             select(SessionDialogue)
             .join(
@@ -172,58 +209,63 @@ class SessionDialogueService:
         )
 
         with self.database.session() as session:
-            dialogues = session.scalars(statement).all()
+            session_dialogues = session.scalars(statement).all()
 
             return [
-                SessionDialogueList.model_validate(dialogue)
-                for dialogue in dialogues
+                SessionDialogueList.model_validate(session_dialogue)
+                for session_dialogue in session_dialogues
             ]
 
     def update(
         self,
-        id: int,
+        resource_id: int,
         **kwargs,
     ) -> SessionDialogueRetrieve:
+        """Partially update a dialogue entry and validate the merged state.
 
+        Args:
+            resource_id: Primary key of the ``SessionDialogue`` to update.
+            **kwargs: Fields accepted by :class:`SessionDialogueUpdate`.
+        """
         data = SessionDialogueUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
         with self.database.session() as session:
-            dialogue = session.get(SessionDialogue, id)
+            session_dialogue = session.get(SessionDialogue, resource_id)
 
-            if dialogue is None:
+            if session_dialogue is None:
                 raise ResourceNotFoundError(
                     resource="SessionDialogue",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
             # Validate the complete resulting state, not just
             # the fields supplied in this partial update.
             validated = SessionDialogueCreate(
-                session_turn_id=dialogue.session_turn_id,
+                session_turn_id=session_dialogue.session_turn_id,
                 content=update_data.get(
-                    "content", dialogue.content
+                    "content", session_dialogue.content
                 ),
                 position=update_data.get(
-                    "position", dialogue.position
+                    "position", session_dialogue.position
                 ),
                 kind=update_data.get(
-                    "kind", dialogue.kind
+                    "kind", session_dialogue.kind
                 ),
                 speaker_id=update_data.get(
-                    "speaker_id", dialogue.speaker_id
+                    "speaker_id", session_dialogue.speaker_id
                 ),
             )
 
             session_turn = session.get(
                 SessionTurn,
-                dialogue.session_turn_id,
+                session_dialogue.session_turn_id,
             )
 
             if session_turn is None:
                 raise ResourceNotFoundError(
                     resource="SessionTurn",
-                    resource_id=dialogue.session_turn_id,
+                    resource_id=session_dialogue.session_turn_id,
                 )
 
             self.validate_speaker(
@@ -233,22 +275,27 @@ class SessionDialogueService:
             )
 
             for field, value in update_data.items():
-                setattr(dialogue, field, value)
+                setattr(session_dialogue, field, value)
 
             session.flush()
 
             return SessionDialogueRetrieve.model_validate(
-                dialogue
+                session_dialogue
             )
 
-    def delete(self, id: int) -> None:
-        with self.database.session() as session:
-            dialogue = session.get(SessionDialogue, id)
+    def delete(self, resource_id: int) -> None:
+        """Delete a dialogue entry by ID.
 
-            if dialogue is None:
+        Args:
+            resource_id: Primary key of the ``SessionDialogue`` to delete.
+        """
+        with self.database.session() as session:
+            session_dialogue = session.get(SessionDialogue, resource_id)
+
+            if session_dialogue is None:
                 raise ResourceNotFoundError(
                     resource="SessionDialogue",
-                    resource_id=id,
+                    resource_id=resource_id,
                 )
 
-            session.delete(dialogue)
+            session.delete(session_dialogue)

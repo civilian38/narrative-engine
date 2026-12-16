@@ -25,7 +25,11 @@ from narrative_engine.exceptions import InvalidOperationError
 
 
 def _extract_allowed_ids(info: ValidationInfo) -> set[int]:
-    """Extract allowed_ids from the validation context."""
+    """Extract allowed character IDs from the Pydantic validation context.
+
+    Args:
+        info: Pydantic validation info containing the runtime ``context`` dict.
+    """
     if not info.context:
         raise InvalidOperationError("The validation context must include 'allowed_ids'.")
     if "allowed_ids" in info.context:
@@ -36,7 +40,11 @@ def _extract_allowed_ids(info: ValidationInfo) -> set[int]:
 
 
 def _extract_allowed_character_names(info: ValidationInfo) -> dict[int, str] | None:
-    """Extract an optional {character_id: character_name} map from validation context."""
+    """Extract an optional ``{character_id: character_name}`` map from validation context.
+
+    Args:
+        info: Pydantic validation info containing the runtime ``context`` dict.
+    """
     if not info.context:
         return None
     mapping = info.context.get("allowed_character_names")
@@ -49,10 +57,16 @@ def _format_allowed_character_pairs(
     allowed_character_names: dict[int, str],
     allowed_ids: set[int],
 ) -> str:
+    """Format allowed ``name(id:N)`` character pairs for validation error messages.
+
+    Args:
+        allowed_character_names: Mapping of character IDs to expected DB names.
+        allowed_ids: Set of character IDs permitted in the current context.
+    """
     return ", ".join(
-        f"{name}(id:{cid})"
-        for cid, name in sorted(allowed_character_names.items())
-        if cid in allowed_ids
+        f"{name}(id:{character_id})"
+        for character_id, name in sorted(allowed_character_names.items())
+        if character_id in allowed_ids
     )
 
 
@@ -65,7 +79,16 @@ def _validate_character_name_matches_id(
     name_field: str,
     extra_hint: str = "",
 ) -> None:
-    """Validate that a returned character name matches the DB name for its ID."""
+    """Validate that a returned character name matches the DB name for its ID.
+
+    Args:
+        character_id: Character ID returned by the model.
+        character_name: Character name paired with ``character_id``.
+        info: Pydantic validation info carrying ``allowed_character_names``.
+        id_field: Field name for ``character_id`` shown in error messages.
+        name_field: Field name for ``character_name`` shown in error messages.
+        extra_hint: Optional corrective instruction appended on mismatch.
+    """
     allowed_character_names = _extract_allowed_character_names(info)
     if allowed_character_names is None:
         return
@@ -93,19 +116,30 @@ def _validate_character_name_matches_id(
         raise ValueError(message)
 
 
-def _validate_single_allowed_id(v: int, info: ValidationInfo) -> int:
-    """Validate that a single ID is included in the allowed IDs list."""
+def _validate_single_allowed_id(value: int, info: ValidationInfo) -> int:
+    """Validate that a single ID is present in the context's ``allowed_ids``.
+
+    Args:
+        value: Character ID value to validate.
+        info: Pydantic validation info containing ``allowed_ids``.
+    """
     allowed_ids = _extract_allowed_ids(info)
-    if v not in allowed_ids:
+    if value not in allowed_ids:
         field_name = info.field_name or "id"
         raise ValueError(
-            f"Invalid {field_name} {v}. Allowed IDs: {sorted(allowed_ids)}."
+            f"Invalid {field_name} {value}. Allowed IDs: {sorted(allowed_ids)}."
         )
-    return v
+    return value
 
 
 def _resolve_max_length(info: ValidationInfo, key: str, default: int) -> int:
-    """Resolve an optional per-language max length from validation context."""
+    """Resolve an optional per-language max length from validation context.
+
+    Args:
+        info: Pydantic validation info carrying optional locale length overrides.
+        key: Context dictionary key to look up.
+        default: Fallback maximum character length when ``key`` is absent.
+    """
     if info.context and key in info.context:
         return int(info.context[key])
     return default
@@ -136,6 +170,11 @@ class DialogueOutput(BaseModel):
 
     @model_validator(mode="after")
     def validate_speaker_name_matches_id(self, info: ValidationInfo) -> "DialogueOutput":
+        """Verify that ``speaker_name`` matches the DB name mapped to ``speaker_id``.
+
+        Args:
+            info: Pydantic validation info containing ``allowed_character_names``.
+        """
         _validate_character_name_matches_id(
             self.speaker_id,
             self.speaker_name,
@@ -174,41 +213,58 @@ class StoryCreationResponse(BaseModel):
 
     @field_validator("event_summary")
     @classmethod
-    def validate_event_summary_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_event_summary_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``event_summary`` is non-empty and within the active length limit.
+
+        Args:
+            value: Raw ``event_summary`` text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_turn_event_summary_length",
             MAX_TURN_EVENT_SUMMARY_LENGTH,
         )
-        if len(v) == 0:
+        if len(value) == 0:
             raise ValueError("event_summary must not be empty.")
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"event_summary must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value
 
     @field_validator("new_world_situation")
     @classmethod
-    def validate_world_situation_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_world_situation_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_world_situation`` fits within the active length limit.
+
+        Args:
+            value: Raw ``new_world_situation`` text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_world_situation_length",
             MAX_WORLD_SITUATION_LENGTH,
         )
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"new_world_situation must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value
 
     @field_validator("involved_character_ids")
     @classmethod
-    def deduplicate_ids(cls, ls_v: list[int]) -> list[int]:
+    def deduplicate_ids(cls, value: list[int]) -> list[int]:
+        """Remove duplicate IDs while preserving first-seen order.
+
+        Args:
+            value: List of validated ``AllowedId`` integers.
+        """
         # Remove duplicates while preserving order after validating each AllowedId element
-        return list(dict.fromkeys(ls_v))
+        return list(dict.fromkeys(value))
 
 
 # ==========================================
@@ -229,6 +285,11 @@ class OpinionAlter(BaseModel):
         self,
         info: ValidationInfo,
     ) -> "OpinionAlter":
+        """Verify that ``target_character_name`` matches the DB name mapped to ``target_character_id``.
+
+        Args:
+            info: Pydantic validation info containing ``allowed_character_names``.
+        """
         _validate_character_name_matches_id(
             self.target_character_id,
             self.target_character_name,
@@ -240,20 +301,26 @@ class OpinionAlter(BaseModel):
 
     @field_validator("new_opinion")
     @classmethod
-    def validate_opinion_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_opinion_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_opinion`` is non-empty and within the active length limit.
+
+        Args:
+            value: Raw ``new_opinion`` text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         # Validate length at the application level regardless of API JSON Schema maxLength support
         max_length = _resolve_max_length(
             info,
             "max_opinion_length",
             MAX_OPINION_LENGTH,
         )
-        if len(v) == 0:
+        if len(value) == 0:
             raise ValueError("new_opinion must not be empty.")
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
-                f"new_opinion must be at most {max_length} characters; received {len(v)}."
+                f"new_opinion must be at most {max_length} characters; received {len(value)}."
             )
-        return v
+        return value
 
 
 class OpinionAlterList(BaseModel):
@@ -283,35 +350,47 @@ class CharacterUpdateResponse(BaseModel):
 
     @field_validator("new_memory")
     @classmethod
-    def validate_memory_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_memory_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_memory`` is non-empty and within the active length limit.
+
+        Args:
+            value: Raw ``new_memory`` text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_memory_length",
             MAX_MEMORY_LENGTH,
         )
-        if len(v) == 0:
+        if len(value) == 0:
             raise ValueError("new_memory must not be empty.")
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"new_memory must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value
 
     @field_validator("new_status")
     @classmethod
-    def validate_status_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_status_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_status`` fits within the active length limit.
+
+        Args:
+            value: Raw ``new_status`` text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_character_status_length",
             MAX_CHARACTER_STATUS_LENGTH,
         )
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"new_status must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value
 
 # ==========================================
 # 3. model services
@@ -357,20 +436,26 @@ class StorySummaryResponse(BaseModel):
 
     @field_validator("new_summary")
     @classmethod
-    def validate_story_summary_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_story_summary_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_summary`` is non-blank and within the story summary limit.
+
+        Args:
+            value: Raw story summary text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_story_summary_length",
             MAX_STORY_SUMMARY_BLOCK_LENGTH,
         )
-        if not v.strip():
+        if not value.strip():
             raise ValueError("new_summary must not be empty.")
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"new_summary must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value
 
 
 class CharacterMemorySummaryResponse(BaseModel):
@@ -386,17 +471,23 @@ class CharacterMemorySummaryResponse(BaseModel):
 
     @field_validator("new_summary")
     @classmethod
-    def validate_memory_summary_length(cls, v: str, info: ValidationInfo) -> str:
+    def validate_memory_summary_length(cls, value: str, info: ValidationInfo) -> str:
+        """Ensure ``new_summary`` is non-blank and within the memory summary limit.
+
+        Args:
+            value: Raw character memory summary text to validate.
+            info: Pydantic validation info with optional per-language limits.
+        """
         max_length = _resolve_max_length(
             info,
             "max_memory_summary_length",
             MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
         )
-        if not v.strip():
+        if not value.strip():
             raise ValueError("new_summary must not be empty.")
-        if len(v) > max_length:
+        if len(value) > max_length:
             raise ValueError(
                 f"new_summary must be at most {max_length} characters; "
-                f"received {len(v)}."
+                f"received {len(value)}."
             )
-        return v
+        return value

@@ -32,7 +32,11 @@ _PROMPT_PACK_LENGTH_HARD_BOUNDS: tuple[tuple[str, int], ...] = (
 
 
 def validate_prompt_pack(prompt_pack: PromptPack) -> PromptPack:
-    """Validate that a :class:`PromptPack` respects global DB length hard bounds."""
+    """Validate that a :class:`PromptPack` respects global DB length hard bounds.
+
+    Args:
+        prompt_pack: Prompt pack instance to validate.
+    """
     for field_name, hard_max in _PROMPT_PACK_LENGTH_HARD_BOUNDS:
         value = getattr(prompt_pack, field_name)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -52,14 +56,21 @@ def list_supported_languages() -> tuple[str, ...]:
 
 
 def normalize_language_code(language: str) -> str:
-    """Normalize a user-provided language tag to lowercase hyphen-separated form."""
+    """Normalize a user-provided language tag to lowercase hyphen-separated form.
+
+    Args:
+        language: Raw language code or locale tag (e.g., ``"en_US"``, ``"ko-KR"``).
+    """
     if not isinstance(language, str) or not language.strip():
         raise ConfigurationError("Language code must be a non-empty string.")
     return language.strip().lower().replace("_", "-")
 
 
 def get_prompt_pack(language: str) -> PromptPack:
-    """Return a built-in :class:`PromptPack` for an exact or regional language tag (e.g. ``"en"``, ``"ko-KR"``).
+    """Return a built-in :class:`PromptPack` for an exact or regional language tag.
+
+    Args:
+        language: Exact or regional language tag (e.g., ``"en"``, ``"ko-KR"``).
 
     Raises:
         ConfigurationError: If ``language`` is empty or unsupported.
@@ -84,7 +95,11 @@ def resolve_prompt_pack(
     language: str | None = None,
     prompt_pack: PromptPack | None = None,
 ) -> PromptPack:
-    """Resolve and validate the active :class:`PromptPack` (``prompt_pack`` overrides ``language``; defaults to ``DEFAULT_LANGUAGE``).
+    """Resolve and validate the active :class:`PromptPack`.
+
+    Args:
+        language: Built-in language tag; defaults to ``DEFAULT_LANGUAGE`` when omitted.
+        prompt_pack: Custom :class:`PromptPack` that takes precedence over ``language``.
 
     Raises:
         ConfigurationError: If ``prompt_pack`` is invalid or violates length bounds, or if ``language`` is unsupported.
