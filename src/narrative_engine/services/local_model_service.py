@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 from itertools import count
 import logging
+from pathlib import Path
 from typing import Any, Callable, Iterator, AsyncIterator
 from pydantic import TypeAdapter, BaseModel, ValidationError
 import socket
@@ -14,6 +15,7 @@ from openai import AsyncOpenAI
 
 from narrative_engine.config import MAX_TOKENS, MAX_CONCURRENCY
 from narrative_engine.exceptions import (
+    ConfigurationError,
     InvalidModelResponseError,
     InvalidOperationError, ExceedMaxRetriesError, ExternalServiceError,
 )
@@ -316,7 +318,7 @@ class LocalModelService:
     def __init__(
         self,
         database: Database,
-        model_path: str,
+        model_path: str | Path | None,
         n_gpu_layers: int,
         n_ctx: int,
         apply_kv_q8_quantization: bool = True,
@@ -328,6 +330,8 @@ class LocalModelService:
         repeat_penalty: float = 1.1,
         language: str | None = None,
         prompt_pack: PromptPack | None = None,
+        bin_dir: str | Path | None = None,
+        llama_server_path: str | Path | None = None,
     ):
         """Configure the local ``llama-server`` client, prompt service, and task queue.
 
@@ -378,13 +382,26 @@ class LocalModelService:
         self.temperature = temperature
         self.repeat_penalty = repeat_penalty
         self.max_concurrency = max_concurrency
-        self._model_path = model_path
+        self._model_path = str(Path(model_path).expanduser()) if model_path is not None else None
         self._n_gpu_layers = n_gpu_layers
         self._verbose = verbose
+        self._bin_dir = Path(bin_dir).expanduser() if bin_dir is not None else None
+        self._llama_server_path = (
+            Path(llama_server_path).expanduser() if llama_server_path is not None else None
+        )
 
         self._server_proc: asyncio.subprocess.Process | None = None
         self._stderr_lines: deque[str] = deque(maxlen=200)
         self._stderr_task: asyncio.Task | None = None
+
+    @property
+    def model_path(self) -> str | None:
+        """Local filesystem path to the configured ``.gguf`` model, or ``None`` if not yet resolved."""
+        return self._model_path
+
+    @model_path.setter
+    def model_path(self, value: str | Path | None) -> None:
+        self._model_path = str(Path(value).expanduser()) if value is not None else None
 
     async def _drain_server_stderr(self) -> None:
         """Continuously read ``llama-server`` stderr into the rolling buffer."""
@@ -457,7 +474,20 @@ class LocalModelService:
         if self._server_proc is not None and self._server_proc.returncode is None:
             return
 
-        server_bin_path = await ensure_llama_server(release_tag=None)
+        if not self._model_path:
+            raise ConfigurationError(
+                "Model path is not configured. Await engine.initialize() or pass model_path."
+            )
+
+        if self._llama_server_path is not None:
+            server_bin_path = self._llama_server_path
+        elif self._bin_dir is not None:
+            server_bin_path = await ensure_llama_server(
+                bin_dir=self._bin_dir,
+                release_tag=None,
+            )
+        else:
+            server_bin_path = await ensure_llama_server(release_tag=None)
 
         env = os.environ.copy()
         lib_dir = str(server_bin_path.parent)

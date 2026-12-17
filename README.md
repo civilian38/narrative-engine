@@ -101,7 +101,13 @@ custom_engine = NarrativeEngine(
 - **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended)
 - **Inference runtime**: `llama-server` from `llama.cpp` (automatically downloaded and managed via `llama_server_manager.py`, accessed over OpenAI-compatible HTTP API with `openai` / `httpx`; `NarrativeEngine` configures `n_gpu_layers=-1` to offload layers to the GPU and auto-selects matching CUDA + `cudart` binaries when an NVIDIA GPU is detected)
 
-Clone the repository and install dependencies with `uv`:
+Install as a library dependency in another project with `uv`:
+
+```bash
+uv add git+https://github.com/civilian38/narrative-engine.git
+```
+
+Or clone the repository for local development:
 
 ```bash
 git clone https://github.com/civilian38/narrative-engine.git
@@ -116,8 +122,7 @@ uv sync
 ```python
 import asyncio
 
-from narrative_engine.domain.schemas.llm_io import StreamQueueItemType
-from narrative_engine.engine import NarrativeEngine
+from narrative_engine import NarrativeEngine, StreamQueueItemType
 
 
 async def run() -> None:
@@ -229,10 +234,10 @@ asyncio.run(main())
 
 ## Model Management (Hugging Face GGUF)
 
-`NarrativeEngine` downloads a GGUF model from Hugging Face on first use and stores the selected file directly under `src/LLMs/` (with active model metadata tracked in `src/.narrative_engine_model.json`). Subsequent initializations reuse that cached file. `src/LLMs/` is intended to hold only one GGUF file at a time.
+`NarrativeEngine` resolves and downloads the requested GGUF model from Hugging Face during `await engine.initialize()` and caches it under `~/.narrative_engine/models/<repo>/<revision>/` (configurable via `model_dir=...` or the `NARRATIVE_ENGINE_MODEL_DIR` / `NARRATIVE_ENGINE_CACHE_DIR` environment variables). Multiple projects sharing the default cache directory can safely keep different models side by side without overwriting each other. You can also pass `model_path="/path/to/local.gguf"` directly to use a pre-downloaded GGUF without contacting Hugging Face.
 
 ```python
-from narrative_engine.engine import NarrativeEngine
+from narrative_engine import NarrativeEngine
 
 engine = NarrativeEngine(
     repo_id="organization/model",
@@ -240,7 +245,12 @@ engine = NarrativeEngine(
     model_filename="model.Q4_K_M.gguf",
     # Pin a commit hash for reproducible deployments.
     model_revision="<commit-hash>",
-    # Optional runtime overrides (defaults: n_ctx=32768, max_tokens=4096, max_concurrency=4).
+    # Optional cache/binary overrides (or pass model_path=... instead of repo_id):
+    # model_dir="~/.cache/my_app/models",
+    # bin_dir="~/.cache/my_app/bin",
+    # llama_server_path="/usr/local/bin/llama-server",
+    # Optional runtime overrides (defaults: n_gpu_layers=-1, n_ctx=32768, max_tokens=4096, max_concurrency=4).
+    n_gpu_layers=-1,
     n_ctx=32768,
     max_tokens=4096,
     max_concurrency=4,
@@ -255,8 +265,8 @@ engine = NarrativeEngine(
 - **Reasoning Mode**: `enable_thinking` (default `False`) passes `--reasoning on` or `--reasoning off` to `llama-server`.
 
 - **Selecting a GGUF file**: If the repository contains exactly one `.gguf` file, `model_filename` can be omitted. If it contains multiple GGUF files, specify `model_filename` explicitly to avoid ambiguity.
-- **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before creating `NarrativeEngine`.
-- **Safe Model Switching**: When switching to a different model, the engine first performs a dry-run availability check on Hugging Face Hub. If that check fails, the existing local model is kept intact. Only after the remote file is confirmed accessible does it delete the previous GGUF and download the new one.
+- **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before calling `await engine.initialize()`.
+- **Optional Pruning**: By default, previously cached models in `model_dir` are preserved so multiple projects do not interfere with one another. Pass `prune_other_models=True` to remove other cached `.gguf` files after confirming the new remote model is available.
 - **Logging**: Model availability, deletion, and download events are emitted through the `narrative_engine.model_download` logger. Configure Python `logging` in your host application to route these records to the console or a log file.
 
 ## API Overview

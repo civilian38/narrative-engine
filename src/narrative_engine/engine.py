@@ -1,5 +1,7 @@
 """High-level public interface (:class:`NarrativeEngine`) for narrative templates, sessions, and local LLM story generation."""
 
+import asyncio
+from pathlib import Path
 from types import TracebackType
 from pydantic import BaseModel
 from typing import Any, AsyncIterator, Self
@@ -53,7 +55,12 @@ from narrative_engine.services.session_turn_service import (
     SessionTurnService
 )
 from narrative_engine.config import DEFAULT_LANGUAGE, MAX_TOKENS, N_CTX, MAX_CONCURRENCY
-from narrative_engine.model_download import resolve_model_path
+from narrative_engine.exceptions import ConfigurationError
+from narrative_engine.model_download import (
+    resolve_model_path,
+    validate_model_filename,
+    validate_repo_id,
+)
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
 
 
@@ -66,29 +73,50 @@ class NarrativeEngine:
 
     def __init__(
         self,
-        db_path: str = "narrative.db",
+        db_path: str | Path = "narrative.db",
         *,
-        repo_id: str,
+        repo_id: str | None = None,
         model_filename: str | None = None,
         model_revision: str = "main",
+        model_path: str | Path | None = None,
+        model_dir: str | Path | None = None,
+        prune_other_models: bool = False,
+        bin_dir: str | Path | None = None,
+        llama_server_path: str | Path | None = None,
+        n_gpu_layers: int = -1,
         n_ctx: int | None = None,
         max_concurrency: int | None = None,
         max_tokens: int | None = None,
         apply_kv_q8_quantization: bool = True,
         enable_thinking: bool = False,
+        verbose: bool = False,
         language: str = DEFAULT_LANGUAGE,
         prompt_pack: PromptPack | None = None,
     ) -> None:
-        """Initialize services, validate prompt configuration, and resolve the local GGUF model.
+        """Initialize services and validate configuration without performing network I/O.
 
-        Does not run migrations or start ``llama-server`` / the background worker; call :meth:`initialize`.
+        Does not download models, run migrations, or start ``llama-server`` / the
+        background worker; call :meth:`initialize`.
 
         Args:
             db_path: Path to the SQLite database file, or ``":memory:"``.
             repo_id: Hugging Face repository ID in ``"organization/model"`` format.
+                Required unless ``model_path`` is provided.
             model_filename: Relative ``.gguf`` path inside ``repo_id``; may be omitted
                 only if the repository contains a single ``.gguf`` file.
             model_revision: Hugging Face branch, tag, or commit hash.
+            model_path: Direct path to an already-available local ``.gguf`` file.
+                Mutually exclusive with ``repo_id``.
+            model_dir: Optional directory for caching downloaded GGUF models.
+                Defaults to ``~/.narrative_engine/models`` (or ``NARRATIVE_ENGINE_MODEL_DIR``).
+            prune_other_models: If ``True``, delete other cached ``.gguf`` files in
+                ``model_dir`` when resolving a new model from Hugging Face.
+            bin_dir: Optional directory for caching the ``llama-server`` binary.
+                Defaults to ``~/.narrative_engine/bin`` (or ``NARRATIVE_ENGINE_BIN_DIR``).
+            llama_server_path: Optional explicit path to an existing ``llama-server``
+                executable, bypassing automatic binary download.
+            n_gpu_layers: Number of model layers offloaded to GPU (``-1`` for all,
+                ``0`` for CPU-only).
             n_ctx: Per-slot context window size in tokens (defaults to ``N_CTX``).
             max_concurrency: Positive integer capping concurrent character-update and
                 compaction requests as well as parallel ``llama-server`` slots
@@ -97,19 +125,41 @@ class NarrativeEngine:
             apply_kv_q8_quantization: Whether to enable flash attention and ``q8_0``
                 KV-cache quantization in ``llama-server``.
             enable_thinking: Whether to enable ``llama-server`` reasoning mode.
+            verbose: Whether to forward ``llama-server`` stderr lines to the logger.
             language: Built-in prompt language code (default ``"en"``).
             prompt_pack: Optional custom :class:`PromptPack` overriding ``language``.
 
         Raises:
-            ConfigurationError: If ``language`` is unsupported or ``prompt_pack`` is invalid.
-            ValueError: If ``repo_id``/``model_filename`` is invalid, GGUF selection is ambiguous,
-                or ``max_concurrency`` is not a positive integer.
+            ConfigurationError: If ``language`` is unsupported, ``prompt_pack`` is invalid,
+                or model source arguments (``repo_id`` vs ``model_path``) are missing/ambiguous.
+            ValueError: If ``repo_id``/``model_filename`` is invalid or ``max_concurrency``
+                is not a positive integer.
         """
         self.prompt_pack = resolve_prompt_pack(
             language=language,
             prompt_pack=prompt_pack,
         )
         self.language = self.prompt_pack.language
+
+        if repo_id is None and model_path is None:
+            raise ConfigurationError(
+                "Either repo_id or model_path must be provided."
+            )
+        if repo_id is not None and model_path is not None:
+            raise ConfigurationError(
+                "Specify either repo_id or model_path, not both."
+            )
+        if repo_id is not None:
+            validate_repo_id(repo_id)
+            if model_filename is not None:
+                validate_model_filename(model_filename)
+
+        self._repo_id = repo_id
+        self._model_filename = model_filename
+        self._model_revision = model_revision
+        self._model_dir = Path(model_dir).expanduser() if model_dir is not None else None
+        self._prune_other_models = prune_other_models
+
         self.database = Database(db_path)
         self.template_narrative_service = TemplateNarrativeService(self.database)
         self.template_character_service = TemplateCharacterService(self.database)
@@ -119,27 +169,37 @@ class NarrativeEngine:
         self.session_character_memory_service = SessionCharacterMemoryService(self.database)
         self.session_turn_service = SessionTurnService(self.database)
         self.session_dialogue_service = SessionDialogueService(self.database)
-        model_path = resolve_model_path(
-            repo_id=repo_id,
-            model_filename=model_filename,
-            revision=model_revision,
-        )
         self.local_model_service = LocalModelService(
             self.database,
             model_path=model_path,
-            n_gpu_layers=-1,
+            n_gpu_layers=n_gpu_layers,
             n_ctx=N_CTX if n_ctx is None else n_ctx,
             apply_kv_q8_quantization=apply_kv_q8_quantization,
             enable_thinking=enable_thinking,
             max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             max_concurrency=MAX_CONCURRENCY if max_concurrency is None else max_concurrency,
-            verbose=False,
+            verbose=verbose,
             prompt_pack=self.prompt_pack,
+            bin_dir=bin_dir,
+            llama_server_path=llama_server_path,
         )
 
     async def initialize(self) -> None:
-        """Apply pending Alembic database migrations and start llama-server and the LLM worker."""
+        """Apply pending Alembic migrations, resolve the GGUF model if needed, and start llama-server."""
         self.database.migrate()
+        if self.local_model_service.model_path is None:
+            assert self._repo_id is not None
+            resolve_kwargs: dict[str, Any] = {
+                "repo_id": self._repo_id,
+                "model_filename": self._model_filename,
+                "revision": self._model_revision,
+            }
+            if self._model_dir is not None:
+                resolve_kwargs["model_dir"] = self._model_dir
+            if self._prune_other_models:
+                resolve_kwargs["prune_other_models"] = True
+            resolved_path = await asyncio.to_thread(resolve_model_path, **resolve_kwargs)
+            self.local_model_service.model_path = resolved_path
         await self.local_model_service.start()
 
     async def close(self) -> None:

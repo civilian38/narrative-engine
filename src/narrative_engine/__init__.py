@@ -1,3 +1,103 @@
-def main() -> None:
-    """Entry point for the ``narrative-engine`` console script."""
-    print("Hello from narrative-engine!")
+"""Public API for the Narrative Engine library."""
+
+from narrative_engine.domain.models import DialogueType
+from narrative_engine.domain.schemas.llm_io import (
+    DialogueOutput,
+    NarrationOutput,
+    StoryContentItem,
+    StreamQueueItem,
+    StreamQueueItemType,
+)
+from narrative_engine.domain.schemas.session_character import (
+    SessionCharacterList,
+    SessionCharacterRetrieve,
+)
+from narrative_engine.domain.schemas.session_character_memory import (
+    SessionCharacterMemoryList,
+    SessionCharacterMemoryRetrieve,
+)
+from narrative_engine.domain.schemas.session_character_opinion import (
+    SessionCharacterOpinionList,
+    SessionCharacterOpinionRetrieve,
+)
+from narrative_engine.domain.schemas.session_dialogue import (
+    SessionDialogueList,
+    SessionDialogueRetrieve,
+)
+from narrative_engine.domain.schemas.session_narrative import (
+    SessionNarrativeList,
+    SessionNarrativeRetrieve,
+)
+from narrative_engine.domain.schemas.session_turn import (
+    SessionTurnList,
+    SessionTurnRetrieve,
+)
+from narrative_engine.domain.schemas.template_character import (
+    TemplateCharacterList,
+    TemplateCharacterRetrieve,
+)
+from narrative_engine.domain.schemas.template_narrative import (
+    TemplateNarrativeList,
+    TemplateNarrativeRetrieve,
+)
+from narrative_engine.engine import NarrativeEngine
+from narrative_engine.exceptions import (
+    ConfigurationError,
+    ExceedMaxRetriesError,
+    ExternalServiceError,
+    InvalidModelResponseError,
+    InvalidOperationError,
+    NarrativeEngineError,
+    PersistenceError,
+    ResourceNotFoundError,
+)
+from narrative_engine.prompts import (
+    EN_PROMPT_PACK,
+    KO_PROMPT_PACK,
+    PromptBuilder,
+    PromptPack,
+    get_prompt_pack,
+    list_supported_languages,
+    resolve_prompt_pack,
+)
+
+__all__ = [
+    "ConfigurationError",
+    "DialogueOutput",
+    "DialogueType",
+    "EN_PROMPT_PACK",
+    "ExceedMaxRetriesError",
+    "ExternalServiceError",
+    "InvalidModelResponseError",
+    "InvalidOperationError",
+    "KO_PROMPT_PACK",
+    "NarrationOutput",
+    "NarrativeEngine",
+    "NarrativeEngineError",
+    "PersistenceError",
+    "PromptBuilder",
+    "PromptPack",
+    "ResourceNotFoundError",
+    "SessionCharacterList",
+    "SessionCharacterMemoryList",
+    "SessionCharacterMemoryRetrieve",
+    "SessionCharacterOpinionList",
+    "SessionCharacterOpinionRetrieve",
+    "SessionCharacterRetrieve",
+    "SessionDialogueList",
+    "SessionDialogueRetrieve",
+    "SessionNarrativeList",
+    "SessionNarrativeRetrieve",
+    "SessionTurnList",
+    "SessionTurnRetrieve",
+    "StoryContentItem",
+    "StreamQueueItem",
+    "StreamQueueItemType",
+    "TemplateCharacterList",
+    "TemplateCharacterRetrieve",
+    "TemplateNarrativeList",
+    "TemplateNarrativeRetrieve",
+    "get_prompt_pack",
+    "list_supported_languages",
+    "resolve_prompt_pack",
+]

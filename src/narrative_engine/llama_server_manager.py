@@ -8,7 +8,8 @@ import zipfile
 from pathlib import Path
 import httpx
 
-DEFAULT_BIN_DIR = Path.home() / ".narrative_engine" / "bin"
+from narrative_engine.config import DEFAULT_BIN_DIR, get_default_bin_dir
+
 GITHUB_API_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz")
 
@@ -233,24 +234,30 @@ async def _download_asset(client: httpx.AsyncClient, asset: dict, dest_path: Pat
 
 
 async def ensure_llama_server(
-    bin_dir: Path = DEFAULT_BIN_DIR,
+    bin_dir: Path | str | None = None,
     release_tag: str | None = None,
 ) -> Path:
     """Return a usable ``llama-server`` executable path, downloading it if needed.
 
     Args:
         bin_dir: Cache directory where ``llama-server`` binaries are stored.
+            Defaults to :func:`narrative_engine.config.get_default_bin_dir`.
         release_tag: Optional specific ``llama.cpp`` GitHub release tag; uses the
             latest compatible release when ``None``.
     """
-    existing = _find_binary(bin_dir)
+    resolved_bin_dir = (
+        Path(bin_dir).expanduser()
+        if bin_dir is not None
+        else get_default_bin_dir()
+    )
+    existing = _find_binary(resolved_bin_dir)
     if existing:
         if not _needs_cuda_binary() or _binary_has_cuda_backend(existing):
             return existing
         # Replace previously cached non-CUDA binary (e.g. Vulkan/CPU) when an NVIDIA GPU is present.
-        shutil.rmtree(bin_dir, ignore_errors=True)
+        shutil.rmtree(resolved_bin_dir, ignore_errors=True)
 
-    bin_dir.mkdir(parents=True, exist_ok=True)
+    resolved_bin_dir.mkdir(parents=True, exist_ok=True)
     driver_cuda_version = _detect_nvidia_cuda_version()
     machine = platform.machine().lower()
     arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
@@ -279,18 +286,18 @@ async def ensure_llama_server(
         if not target_asset:
             raise RuntimeError(f"No compatible llama-server binary found for {keywords}")
 
-        archive_path = bin_dir / target_asset["name"]
+        archive_path = resolved_bin_dir / target_asset["name"]
         await _download_asset(client, target_asset, archive_path)
 
         cudart_archive_path: Path | None = None
         if cudart_asset is not None:
-            cudart_archive_path = bin_dir / cudart_asset["name"]
+            cudart_archive_path = resolved_bin_dir / cudart_asset["name"]
             await _download_asset(client, cudart_asset, cudart_archive_path)
 
-    _extract_archive(archive_path, bin_dir)
+    _extract_archive(archive_path, resolved_bin_dir)
     archive_path.unlink(missing_ok=True)
 
-    server_binary = _find_binary(bin_dir)
+    server_binary = _find_binary(resolved_bin_dir)
     if not server_binary:
         raise RuntimeError("Downloaded archive did not contain llama-server binary.")
 
