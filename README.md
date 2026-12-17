@@ -7,10 +7,11 @@ Developers define reusable world and character templates, instantiate playable s
 ## Key Features
 
 - **Template / Session Separation**: Author reusable worldbuilding blueprints (`TemplateNarrative`, `TemplateCharacter`) and snapshot them into independent playable sessions (`SessionNarrative`, `SessionCharacter`).
-- **Real-Time Streamed Story Generation**: `stream_story_creation()` parses and validates JSON narration and dialogue items incrementally as the local LLM generates them, letting host applications render lines immediately.
+- **Real-Time Streamed Story Generation**: `stream_story_creation()` parses and validates the scene backdrop marker and JSON narration/dialogue items incrementally as the local LLM generates them, letting host applications update visuals and render lines immediately.
+- **Scene Backdrop & Character Emotion Markers**: Configure optional visual marker lists (`available_backdrops` on narratives and `available_emotions` per character, up to 30 chars each) on templates or sessions. The engine validates selected markers verbatim against the allowed lists during streaming, emits `backdrop` before story lines, and persists both latest state (`SessionNarrative.current_backdrop`, `SessionCharacter.current_emotion`) and replayable history (`SessionTurn.backdrop`, `SessionDialogue.emotion`).
 - **Perspective-Isolated Character Updates**: After generating a turn, each involved character updates their own status, subjective memory of the turn, and directed opinions toward other characters concurrently (up to `max_concurrency`) using only information visible from their perspective.
 - **Automatic Context Compaction**: After each turn commits, the worker checks projected `n_ctx` usage and automatically enqueues background story and character-memory summarization tasks when context approaches the trigger threshold (`85%` → `60%`), preserving recent verbatim turns and memories.
-- **Atomic Persistence & Automatic Retries**: Schema, character-ID, and character-name validation errors trigger automatic retries with feedback. The new story turn, dialogues, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
+- **Atomic Persistence & Automatic Retries**: Schema, character-ID, character-name, and backdrop/emotion marker validation errors trigger automatic retries with feedback. The new story turn, dialogues, backdrop/emotion state, updated world situation, and all character changes are committed in a single SQLite transaction—or discarded completely on failure.
 - **Managed Local GGUF Models & `llama-server`**: Automatically verifies, downloads, caches, and safely switches a single GGUF model from Hugging Face Hub, and auto-downloads the matching `llama-server` binary (with NVIDIA CUDA version detection and `cudart` bundling, falling back to Vulkan/CPU/macOS ARM64).
 - **Localized & Customizable Prompt Packs**: Built-in English (`"en"`, default) and Korean (`"ko"`) prompt packs via `PromptPack` and `PromptBuilder`, with support for injecting custom `PromptPack` instances for additional languages or narrative styles.
 - **Ad-Hoc Structured Generation**: Expose `generate_structured_output()` to run schema-constrained local LLM calls against any Pydantic `BaseModel` without persisting to the database.
@@ -20,17 +21,17 @@ Developers define reusable world and character templates, instantiate playable s
 Narrative Engine separates static authoring data (**Templates**) from mutable runtime state (**Sessions**):
 
 ```text
-TemplateNarrative (world_description, initial_situation)
- └── TemplateCharacter (background_description, initial_status)
+TemplateNarrative (world_description, initial_situation, available_backdrops)
+ └── TemplateCharacter (background_description, initial_status, available_emotions)
        │
-       │  create_session_narrative() snapshots world & clones characters
+       │  create_session_narrative() snapshots world & clones characters (including marker lists)
        ▼
-SessionNarrative (title, world_description, situation, user_note, story_cutoff_index, pre_cutoff_story_summary)
- ├── SessionCharacter (name, background_description, status, memory_cutoff_index, pre_cutoff_memory_summary)
+SessionNarrative (title, world_description, situation, user_note, available_backdrops, current_backdrop, story_cutoff_index, pre_cutoff_story_summary)
+ ├── SessionCharacter (name, background_description, status, available_emotions, current_emotion, memory_cutoff_index, pre_cutoff_memory_summary)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
- └── SessionTurn (turn_index, user_input, event_summary)
-      └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id)
+ └── SessionTurn (turn_index, user_input, event_summary, backdrop)
+      └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id, emotion)
 ```
 
 ### Important Domain Rules
@@ -39,7 +40,9 @@ SessionNarrative (title, world_description, situation, user_note, story_cutoff_i
 - **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
 - **Strict Character Name-to-ID Validation**: Both story dialogue (`speaker_name` / `speaker_id`) and character opinion updates (`target_character_name` / `target_character_id`) are verified against the session's database character mapping during Pydantic validation and again before persistence, preventing hallucinated characters from reusing existing IDs.
+- **Visual Marker Validation (`backdrop` & `emotion`)**: `available_backdrops` and `available_emotions` store short visual asset tags (each `<= 30` chars, default `[]`). When an allowed list is empty, the LLM must return `null` (and no `backdrop` stream event is emitted). When non-empty, the LLM must choose an exact marker verbatim from the session's `available_backdrops` or the speaker's `available_emotions`; invalid or missing markers fail validation immediately (triggering automatic retry) and are re-verified before DB persistence. `Narration` entries cannot carry an `emotion` (enforced by Pydantic and SQLite `CHECK` constraints). When a character speaks multiple times in one turn, each line keeps its own `SessionDialogue.emotion` while `SessionCharacter.current_emotion` stores the final emotion from that turn.
 - **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
+  - Scene backdrop / character emotion markers (`available_backdrops` items, `current_backdrop`, `SessionTurn.backdrop`, `available_emotions` items, `current_emotion`, `SessionDialogue.emotion`): up to **30** chars (`MAX_BACKDROP_LENGTH` / `MAX_EMOTION_LENGTH`).
   - World `situation` / `initial_situation`: up to **1,000** chars (`"en"` / DB hard bound), **600** chars (`"ko"` LLM output).
   - Character `status` / `initial_status`: up to **500** chars (`"en"` / DB hard bound), **300** chars (`"ko"` LLM output).
   - Character `memory`: **1–500** chars (`"en"` / DB hard bound), **1–250** chars (`"ko"` LLM output).
@@ -52,10 +55,11 @@ SessionNarrative (title, world_description, situation, user_note, story_cutoff_i
 
 Calling `stream_story_creation(session_narrative_id, user_input)` schedules a story turn on the background LLM worker (started by `await engine.initialize()`) and yields `StreamQueueItem` events with the following `StreamQueueItemType` values:
 
-1. **`content`** (`StoryContentItem`: `NarrationOutput` or `DialogueOutput`) — Emitted incrementally as each complete narration or dialogue item is parsed and validated from the model stream. These items are **provisional** until a `done` event arrives.
-2. **`error_retry`** (`content=None`) — Emitted if the story response failed schema/ID validation and the engine automatically queued a retry with error feedback. Keep consuming the iterator.
-3. **`done`** (`SessionTurnRetrieve`) — Terminal success event. Story generation and all involved character updates succeeded, and the entire turn + state update committed atomically to SQLite.
-4. **`error_fail`** (`content=None`) — Terminal failure event. Either prompt construction, story generation, a character update, or persistence failed; nothing was committed to the database.
+1. **`backdrop`** (`BackdropOutput`) — Emitted first (before `content` items) once the top-level `backdrop` marker is parsed and validated against the session's `available_backdrops`. Omitted when no `available_backdrops` are configured (`backdrop=None`). Provisional until `done` arrives.
+2. **`content`** (`StoryContentItem`: `NarrationOutput` or `DialogueOutput`, with per-line `emotion` on `DialogueOutput`) — Emitted incrementally as each complete narration or dialogue item is parsed and validated from the model stream. These items are **provisional** until a `done` event arrives.
+3. **`error_retry`** (`content=None`) — Emitted if the story response failed schema, ID, or backdrop/emotion marker validation and the engine automatically queued a retry with error feedback. Keep consuming the iterator.
+4. **`done`** (`SessionTurnRetrieve`) — Terminal success event. Story generation and all involved character updates succeeded, and the entire turn (including `backdrop`, per-dialogue `emotion`, `current_backdrop`, `current_emotion`) + state updates committed atomically to SQLite.
+5. **`error_fail`** (`content=None`) — Terminal failure event. Either prompt construction, story generation, a character update, or persistence failed; nothing was committed to the database.
 
 After a turn commits (just before emitting `done`), the worker checks projected next-turn `n_ctx` usage for the session story and involved characters. If projected usage exceeds `SUMMARY_TRIGGER_CONTEXT_RATIO` (`85%`), it enqueues a background `SummaryTask` (with higher priority than new user turns, lower than retries) to compact older turns/memories down toward `SUMMARY_TARGET_CONTEXT_RATIO` (`60%`) while keeping at least `STORY_MIN_VERBATIM_TURNS` (`2`) turns and `CHARACTER_MIN_VERBATIM_MEMORIES` (`3`) memories verbatim. Background summary failures are logged and never roll back an already committed story turn.
 
@@ -136,27 +140,33 @@ async def run() -> None:
         # Apply Alembic migrations and start the background LLM worker.
         await engine.initialize()
 
-        # 1. Author reusable templates.
+        # 1. Author reusable templates (optional visual markers: <=30 chars each).
         template = engine.create_template_narrative(
             name="Mist Harbor",
             world_description="A northern port city where magic is fading.",
             initial_situation="The lighthouse has been dark for three days.",
+            available_backdrops=["harbor_pier", "lighthouse_door", "lighthouse_interior"],
         )
         engine.create_template_character(
             template_narrative_id=template.id,
             name="Mira",
             background_description="A local cartographer tracing lost sea routes.",
             initial_status="Holding an old brass key found beneath the lighthouse.",
+            available_emotions=["neutral", "worried", "surprised", "determined"],
         )
         engine.create_template_character(
             template_narrative_id=template.id,
             name="Doyoon",
             background_description="A royal guard investigating harbor smugglers.",
             initial_status="Watching an unmarked ship moored at the pier.",
+            available_emotions=["calm", "alert", "stern"],
         )
 
-        # 2. Create a playable session snapshot from the template.
-        story = engine.create_session_narrative(template.id)
+        # 2. Create a playable session snapshot from the template (clones marker lists too).
+        story = engine.create_session_narrative(
+            template.id,
+            current_backdrop="harbor_pier",
+        )
         mira, doyoon = engine.list_session_characters(session_narrative_id=story.id)
 
         # 3. Define initial directed opinions between characters in the session.
@@ -178,13 +188,15 @@ async def run() -> None:
             session_narrative_id=story.id,
             user_input="Mira tries the brass key on the sealed lighthouse door as footsteps approach.",
         ):
-            if event.type == StreamQueueItemType.content:
+            if event.type == StreamQueueItemType.backdrop:
+                print("Backdrop:", event.content.backdrop)
+            elif event.type == StreamQueueItemType.content:
                 print(event.content.model_dump())
             elif event.type == StreamQueueItemType.error_retry:
                 print("Validation failed; retrying generation...")
             elif event.type == StreamQueueItemType.done:
                 turn = event.content
-                print(f"Committed turn #{turn.turn_index} (id={turn.id})")
+                print(f"Committed turn #{turn.turn_index} (id={turn.id}, backdrop={turn.backdrop})")
             elif event.type == StreamQueueItemType.error_fail:
                 print("Generation failed; no changes were persisted.")
 
@@ -192,7 +204,9 @@ async def run() -> None:
         updated_story = engine.get_session_narrative(story.id)
         updated_mira = engine.get_session_character(mira.id)
         mira_memories = engine.list_session_character_memories_for_character(mira.id)
+        print("Current backdrop:", updated_story.current_backdrop)
         print("New situation:", updated_story.situation)
+        print("Mira emotion:", updated_mira.current_emotion)
         print("Mira status:", updated_mira.status)
         print("Mira memories:", [m.memory for m in mira_memories])
 
