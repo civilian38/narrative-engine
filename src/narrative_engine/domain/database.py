@@ -12,7 +12,7 @@ from narrative_engine.config import DEBUG_MODE
 class Database:
     """Manage SQLite connections, foreign-key enforcement, sessions, and Alembic migrations."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str | Path):
         """Initialize the SQLAlchemy SQLite engine and session factory.
 
         Args:
@@ -20,16 +20,22 @@ class Database:
                 shared in-memory database.
         """
         engine_options = {}
-        if db_path == ":memory:":
+        if str(db_path) == ":memory:":
             # Keep one in-memory SQLite database shared by worker threads.
             # LocalModelService builds prompts with asyncio.to_thread().
+            db_target = ":memory:"
             engine_options = {
                 "connect_args": {"check_same_thread": False},
                 "poolclass": StaticPool,
             }
+        else:
+            resolved_path = Path(db_path).expanduser()
+            if resolved_path.parent and str(resolved_path.parent) not in {"", "."}:
+                resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            db_target = str(resolved_path)
 
         self.engine = create_engine(
-            f"sqlite:///{db_path}",
+            f"sqlite:///{db_target}",
             echo=DEBUG_MODE,
             **engine_options,
         )
@@ -81,6 +87,8 @@ class Database:
             "script_location",
             str(package_dir / "migrations")
         )
+        # Preserve host application logging configuration during programmatic migrations.
+        config.attributes["configure_logger"] = False
 
         # SQLite batch table recreations require foreign key enforcement to be
         # toggled outside a transaction so existing rows are not cascaded away.

@@ -1,8 +1,41 @@
+import os
 from pathlib import Path
 
 DEBUG_MODE = False
-MODEL_DIR = Path(__file__).resolve().parents[1] / "LLMs"
-MODEL_STATE_PATH = MODEL_DIR.parent / ".narrative_engine_model.json"
+DEFAULT_CACHE_DIR = Path.home() / ".narrative_engine"
+MODEL_DIR = DEFAULT_CACHE_DIR / "models"
+MODEL_STATE_PATH = DEFAULT_CACHE_DIR / ".narrative_engine_model.json"
+DEFAULT_BIN_DIR = DEFAULT_CACHE_DIR / "bin"
+
+
+def get_default_cache_dir() -> Path:
+    """Return the default cache root, honoring ``NARRATIVE_ENGINE_CACHE_DIR``."""
+    env_dir = os.environ.get("NARRATIVE_ENGINE_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return DEFAULT_CACHE_DIR
+
+
+def get_default_model_dir() -> Path:
+    """Return the default GGUF model cache directory, honoring env overrides."""
+    env_dir = os.environ.get("NARRATIVE_ENGINE_MODEL_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    env_cache = os.environ.get("NARRATIVE_ENGINE_CACHE_DIR")
+    if env_cache:
+        return Path(env_cache).expanduser() / "models"
+    return MODEL_DIR
+
+
+def get_default_bin_dir() -> Path:
+    """Return the default ``llama-server`` cache directory, honoring env overrides."""
+    env_dir = os.environ.get("NARRATIVE_ENGINE_BIN_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    env_cache = os.environ.get("NARRATIVE_ENGINE_CACHE_DIR")
+    if env_cache:
+        return Path(env_cache).expanduser() / "bin"
+    return DEFAULT_BIN_DIR
 N_CTX = 32768
 MAX_TOKENS = 4096
 MAX_CONCURRENCY = 4
