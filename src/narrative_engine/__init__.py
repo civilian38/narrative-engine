@@ -2,6 +2,7 @@
 
 from narrative_engine.domain.models import DialogueType
 from narrative_engine.domain.schemas.llm_io import (
+    BackdropOutput,
     DialogueOutput,
     NarrationOutput,
     StoryContentItem,
@@ -62,6 +63,7 @@ from narrative_engine.prompts import (
 )
 
 __all__ = [
+    "BackdropOutput",
     "ConfigurationError",
     "DialogueOutput",
     "DialogueType",

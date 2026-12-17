@@ -98,20 +98,21 @@ class PromptBuilder:
         ]
 
     def format_narrative(self, narrative: NarrativeContextInput) -> str:
-        """Render the world title, world setting, and current situation.
+        """Render the world title, world setting, current situation, and optional current backdrop.
 
         Args:
             narrative: Narrative context snapshot containing ``title``,
-                ``world_description``, and ``situation``.
+                ``world_description``, ``situation``, and optional ``current_backdrop``.
         """
         pack = self.prompt_pack
-        return "\n".join(
-            [
-                pack.world_header_template.format(title=narrative.title),
-                f"{pack.world_description_label}: {narrative.world_description}",
-                f"{pack.world_situation_label}: {narrative.situation}",
-            ]
-        )
+        lines = [
+            pack.world_header_template.format(title=narrative.title),
+            f"{pack.world_description_label}: {narrative.world_description}",
+            f"{pack.world_situation_label}: {narrative.situation}",
+        ]
+        if narrative.current_backdrop:
+            lines.append(f"{pack.world_backdrop_label}: {narrative.current_backdrop}")
+        return "\n".join(lines)
 
     def format_user_note(self, narrative: NarrativeContextInput) -> str | None:
         """Render the optional user-authored note when non-empty.
@@ -192,6 +193,7 @@ class PromptBuilder:
         opinion_from_ids: list[int] | None = None,
         enable_history: bool = False,
         max_memory_count: int = -1,
+        include_allowed_emotions: bool = False,
     ) -> str:
         """Render one character's profile, status, opinions, and optional memories.
 
@@ -255,6 +257,17 @@ class PromptBuilder:
                 result.extend(self.format_memory(memory) for memory in memories)
 
         result.append(f"{pack.character_status_label}: {character.status}")
+        if character.current_emotion:
+            result.append(f"{pack.character_emotion_label}: {character.current_emotion}")
+        if include_allowed_emotions:
+            allowed_emotions_text = (
+                "|".join(character.available_emotions)
+                if character.available_emotions
+                else pack.no_allowed_markers_label
+            )
+            result.append(
+                f"{pack.character_allowed_emotions_label}: {allowed_emotions_text}"
+            )
 
         if opinion_to_ids is not None:
             to_ids_set = set(opinion_to_ids)
@@ -502,6 +515,7 @@ class PromptBuilder:
                     if character_id != character.id
                 ],
                 enable_history=False,
+                include_allowed_emotions=True,
             )
             for character in characters
         )
@@ -513,6 +527,11 @@ class PromptBuilder:
         )
         allowed_id_pair = "|".join(
             self.format_character_name_id_pairs(characters)
+        )
+        allowed_backdrops_text = (
+            "|".join(narrative.available_backdrops)
+            if narrative.available_backdrops
+            else pack.no_allowed_markers_label
         )
 
         output_instructions = pack.story_output_instructions_template.format(
@@ -534,6 +553,7 @@ class PromptBuilder:
                 f"{pack.story_user_input_header}\n{user_input}",
                 output_instructions,
                 f"{pack.allowed_ids_label}: {allowed_id_pair}",
+                f"{pack.allowed_backdrops_label}: {allowed_backdrops_text}",
             ]
         )
         return character_ids, "\n\n".join(sections)

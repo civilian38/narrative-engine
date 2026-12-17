@@ -104,7 +104,25 @@ async def stream_story_turn(
         since_previous = now - previous_event_at
         previous_event_at = now
 
-        if event.type == StreamQueueItemType.content:
+        if event.type == StreamQueueItemType.backdrop:
+            if first_content_at is None:
+                first_content_at = now
+                print(
+                    "[시간] 입력 시작 → 첫 스트리밍 결과: "
+                    f"{first_content_at - started_at:.3f}초"
+                )
+            value = (
+                event.content.model_dump(mode="json")
+                if event.content is not None
+                else None
+            )
+            print(
+                f"\n[스트림 backdrop | 입력 후 {elapsed:.3f}초 | "
+                f"이전 이벤트 후 {since_previous:.3f}초]"
+            )
+            print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+        elif event.type == StreamQueueItemType.content:
             content_index += 1
             if first_content_at is None:
                 first_content_at = now
@@ -119,10 +137,12 @@ async def stream_story_turn(
             )
             kind = getattr(event.content, "kind", "알 수 없는 콘텐츠")
             if kind == "Dialogue":
+                emotion = getattr(event.content, "emotion", None)
+                emotion_suffix = f", emotion={emotion}" if emotion is not None else ""
                 description = (
                     f"대사 #{content_index} "
                     f"(발화자={getattr(event.content, 'speaker_name', '미상')}, "
-                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')})"
+                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')}{emotion_suffix})"
                 )
             elif kind == "Narration":
                 description = f"서술 #{content_index}"

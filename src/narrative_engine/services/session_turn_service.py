@@ -32,6 +32,7 @@ class SessionTurnService:
         user_input: str,
         session_dialogues: list[SessionDialogue],
         event_summary: str = "",
+        backdrop: str | None = None,
     ) -> SessionTurnRetrieve:
         """Append a new story turn with the next sequential ``turn_index``.
 
@@ -40,6 +41,7 @@ class SessionTurnService:
             user_input: User action or prompt text for this turn.
             session_dialogues: Attached ``SessionDialogue`` ORM instances.
             event_summary: Objective factual summary of the turn (<=400 chars).
+            backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
         """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
@@ -66,6 +68,7 @@ class SessionTurnService:
                 turn_index=next_turn_index,
                 user_input=user_input,
                 event_summary=event_summary,
+                backdrop=backdrop,
                 session_narrative_id=session_narrative_id,
             )
 

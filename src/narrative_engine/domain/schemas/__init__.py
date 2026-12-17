@@ -1,6 +1,7 @@
 """Pydantic CRUD and LLM I/O schemas for Narrative Engine."""
 
 from narrative_engine.domain.schemas.llm_io import (
+    BackdropOutput,
     CharacterMemorySummaryResponse,
     CharacterUpdateResponse,
     DialogueOutput,
@@ -48,6 +49,7 @@ from narrative_engine.domain.schemas.template_narrative import (
 )
 
 __all__ = [
+    "BackdropOutput",
     "CharacterMemorySummaryResponse",
     "CharacterUpdateResponse",
     "DialogueOutput",

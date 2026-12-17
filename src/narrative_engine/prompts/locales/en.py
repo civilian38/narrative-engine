@@ -48,11 +48,19 @@ EN_PROMPT_PACK = PromptPack(
     story_user_input_header="===User Input===",
     story_output_instructions_template=(
         "Write the output as a JSON object with these fields in order:\n"
+        "- `backdrop`: a short visual scene-backdrop marker tag (e.g., a background image identifier "
+        "used to render the scene—NOT prose or a descriptive sentence). Select one marker verbatim "
+        "from the Allowed Backdrop Markers list without inventing, translating, or modifying it. "
+        "If no Allowed Backdrop Markers are configured, return `null`.\n"
         "- `contents`: an ordered array of story items.\n"
-        '  - Dialogue format: {{"kind": "Dialogue", "speaker_name": name, "speaker_id": ID, "content": text}}\n'
+        '  - Dialogue format: {{"kind": "Dialogue", "speaker_name": name, "speaker_id": ID, "emotion": marker_or_null, "content": text}}\n'
         '  - Narration format: {{"kind": "Narration", "content": text}}\n'
         "  - Use the exact speaker name and ID from the allowed ID list for Dialogue. "
         "Write non-dialogue prose and speech from anyone not in the allowed ID list as Narration.\n"
+        "  - `emotion` is a short visual expression/emotion marker tag for the speaking character "
+        "(e.g., a portrait/sprite tag—NOT a descriptive sentence). Select one marker verbatim from "
+        "that speaker's Allowed Emotion Markers list without inventing, translating, or modifying it. "
+        "If that speaker has no Allowed Emotion Markers configured, return `null`.\n"
         "- `event_summary`: a non-empty string (at most {max_turn_event_summary_length} characters) "
         "concisely recording only the objective events of this turn in a dry, factual tone. "
         "Omit literary prose, emotional commentary, and speculation about inner thoughts; state only "
@@ -60,7 +68,8 @@ EN_PROMPT_PACK = PromptPack(
         "- `new_world_situation`: a string (at most {max_world_situation_length} characters) summarizing "
         "the updated state of the world after this turn to be referenced when generating the next story turn.\n"
         "- `involved_character_ids`: an array of unique allowed IDs for characters involved in this turn.\n"
-        "Write all story content, `event_summary`, and `new_world_situation` in English."
+        "Write all story content, `event_summary`, and `new_world_situation` in English "
+        "(keep `backdrop` and `emotion` markers verbatim from their allowed lists)."
     ),
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
@@ -187,4 +196,9 @@ EN_PROMPT_PACK = PromptPack(
     summary_placeholder_sample=(
         "Summary note: event details, character actions, clues, dialogue, location, outcome."
     ),
+    world_backdrop_label="Current Backdrop Marker",
+    allowed_backdrops_label="Allowed Backdrop Markers",
+    character_emotion_label="Current Emotion Marker",
+    character_allowed_emotions_label="Allowed Emotion Markers",
+    no_allowed_markers_label="(None - return null)",
 )

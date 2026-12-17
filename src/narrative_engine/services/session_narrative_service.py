@@ -34,6 +34,8 @@ class SessionNarrativeService:
             template_narrative_id: int,
             title: str | None = None,
             user_note: str | None = None,
+            available_backdrops: list[str] | None = None,
+            current_backdrop: str | None = None,
     ) -> SessionNarrativeRetrieve:
         """Create a playable session narrative snapshot from a template and clone its characters.
 
@@ -41,6 +43,9 @@ class SessionNarrativeService:
             template_narrative_id: Source ``TemplateNarrative`` ID.
             title: Optional session title (1-100 chars); defaults to template ``name``.
             user_note: Optional user-authored guidance injected into prompts.
+            available_backdrops: Optional override for allowed scene backdrop markers (each <=30 chars);
+                defaults to a copy of the template's ``available_backdrops``.
+            current_backdrop: Optional initial backdrop marker for the session (<=30 chars).
         """
         with self.database.session() as session:
             template_narrative = session.get(
@@ -59,12 +64,19 @@ class SessionNarrativeService:
                     resource_id=template_narrative_id,
                 )
 
+            resolved_backdrops = (
+                list(template_narrative.available_backdrops)
+                if available_backdrops is None
+                else list(available_backdrops)
+            )
             data = SessionNarrativeCreate(
                 template_narrative_id=template_narrative_id,
                 title=title if title is not None else template_narrative.name,
                 world_description=template_narrative.world_description,
                 situation=template_narrative.initial_situation,
                 user_note=user_note,
+                available_backdrops=resolved_backdrops,
+                current_backdrop=current_backdrop,
             )
 
             session_narrative = SessionNarrative(
@@ -74,6 +86,7 @@ class SessionNarrativeService:
                         name=template_character.name,
                         background_description=template_character.background_description,
                         status=template_character.initial_status,
+                        available_emotions=list(template_character.available_emotions),
                     )
                     for template_character in template_narrative.template_characters
                 ],

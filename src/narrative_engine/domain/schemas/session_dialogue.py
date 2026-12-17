@@ -6,11 +6,36 @@ from pydantic import (
     model_validator,
 )
 
+from narrative_engine.config import MAX_EMOTION_LENGTH
 from narrative_engine.domain.models import DialogueType
+
+
+def _normalize_optional_emotion(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > MAX_EMOTION_LENGTH:
+        raise ValueError(
+            f"Emotion marker must be at most {MAX_EMOTION_LENGTH} characters; "
+            f"received {len(stripped)}."
+        )
+    return stripped
+
+
 class SessionDialogueBase(BaseModel):
     content: str
     position: int = Field(ge=0)
     kind: DialogueType
+    emotion: str | None = Field(default=None, max_length=MAX_EMOTION_LENGTH)
+
+    @field_validator("emotion", mode="before")
+    @classmethod
+    def validate_emotion(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            return _normalize_optional_emotion(value)
+        return value
 
 
 class SessionDialogueCreate(SessionDialogueBase):
@@ -19,7 +44,7 @@ class SessionDialogueCreate(SessionDialogueBase):
 
     @model_validator(mode="after")
     def validate_speaker(self):
-        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves it ``None``."""
+        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves speaker and emotion ``None``."""
         if self.kind == DialogueType.Dialogue:
             if self.speaker_id is None:
                 raise ValueError("A dialogue must have a speaker.")
@@ -27,6 +52,8 @@ class SessionDialogueCreate(SessionDialogueBase):
         elif self.kind == DialogueType.Narration:
             if self.speaker_id is not None:
                 raise ValueError("Narration cannot have a speaker.")
+            if self.emotion is not None:
+                raise ValueError("Narration cannot have an emotion.")
 
         return self
 
@@ -41,6 +68,7 @@ class SessionDialogueUpdate(BaseModel):
     )
     kind: DialogueType | None = None
     speaker_id: int | None = None
+    emotion: str | None = Field(default=None, max_length=MAX_EMOTION_LENGTH)
 
     @field_validator(
         "content",
@@ -58,9 +86,20 @@ class SessionDialogueUpdate(BaseModel):
             raise ValueError("This field cannot be null.")
         return value
 
+    @field_validator("emotion", mode="before")
+    @classmethod
+    def validate_emotion(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            return _normalize_optional_emotion(value)
+        return value
+
     @model_validator(mode="after")
     def validate_speaker(self):
-        """Validate ``kind`` and ``speaker_id`` consistency when both fields are updated together."""
+        """Validate ``kind``, ``speaker_id``, and ``emotion`` consistency when updated together."""
+        if {"kind", "emotion"}.issubset(self.model_fields_set):
+            if self.kind == DialogueType.Narration and self.emotion is not None:
+                raise ValueError("Narration cannot have an emotion.")
+
         if not {
             "kind",
             "speaker_id",
@@ -95,3 +134,4 @@ class SessionDialogueList(BaseModel):
     position: int
     kind: DialogueType
     speaker_id: int | None
+    emotion: str | None = None

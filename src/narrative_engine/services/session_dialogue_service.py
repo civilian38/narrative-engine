@@ -74,6 +74,7 @@ class SessionDialogueService:
         position: int,
         kind: DialogueType,
         speaker_id: int | None = None,
+        emotion: str | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a narration or dialogue entry within a turn.
 
@@ -83,6 +84,7 @@ class SessionDialogueService:
             position: Non-negative unique position within the turn.
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
+            emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
         """
         data = SessionDialogueCreate(
             session_turn_id=session_turn_id,
@@ -90,6 +92,7 @@ class SessionDialogueService:
             position=position,
             kind=kind,
             speaker_id=speaker_id,
+            emotion=emotion,
         )
 
         with self.database.session() as session:
@@ -254,6 +257,9 @@ class SessionDialogueService:
                 ),
                 speaker_id=update_data.get(
                     "speaker_id", session_dialogue.speaker_id
+                ),
+                emotion=update_data.get(
+                    "emotion", session_dialogue.emotion
                 ),
             )
 

@@ -5,8 +5,25 @@ from pydantic import (
     field_validator,
 )
 
-from narrative_engine.config import MAX_TURN_EVENT_SUMMARY_LENGTH
+from narrative_engine.config import (
+    MAX_BACKDROP_LENGTH,
+    MAX_TURN_EVENT_SUMMARY_LENGTH,
+)
 from .session_dialogue import SessionDialogueList
+
+
+def _normalize_optional_backdrop(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > MAX_BACKDROP_LENGTH:
+        raise ValueError(
+            f"Backdrop marker must be at most {MAX_BACKDROP_LENGTH} characters; "
+            f"received {len(stripped)}."
+        )
+    return stripped
 
 
 class SessionTurnBase(BaseModel):
@@ -16,6 +33,14 @@ class SessionTurnBase(BaseModel):
         default="",
         max_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
     )
+    backdrop: str | None = Field(default=None, max_length=MAX_BACKDROP_LENGTH)
+
+    @field_validator("backdrop", mode="before")
+    @classmethod
+    def validate_backdrop(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            return _normalize_optional_backdrop(value)
+        return value
 
 
 class SessionTurnCreate(SessionTurnBase):
@@ -30,6 +55,7 @@ class SessionTurnUpdate(BaseModel):
         default=None,
         max_length=MAX_TURN_EVENT_SUMMARY_LENGTH,
     )
+    backdrop: str | None = Field(default=None, max_length=MAX_BACKDROP_LENGTH)
 
     @field_validator("user_input", "event_summary")
     @classmethod
@@ -42,6 +68,13 @@ class SessionTurnUpdate(BaseModel):
         """
         if value is None:
             raise ValueError(f"{info.field_name} cannot be null.")
+        return value
+
+    @field_validator("backdrop", mode="before")
+    @classmethod
+    def validate_backdrop(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            return _normalize_optional_backdrop(value)
         return value
 
 
@@ -63,3 +96,4 @@ class SessionTurnList(BaseModel):
     turn_index: int
     user_input: str
     event_summary: str
+    backdrop: str | None = None
