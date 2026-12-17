@@ -10,7 +10,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from narrative_engine.config import (
+    MAX_BACKDROP_LENGTH,
     MAX_CHARACTER_STATUS_LENGTH,
+    MAX_EMOTION_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
     MAX_OPINION_LENGTH,
@@ -222,8 +224,9 @@ def test_llm_io_schema_length_validators_and_english_descriptions():
         for prop in schema["properties"].values():
             assert prop.get("description", "").strip() != ""
 
-    # Verify JSON field ordering enforces streaming first (story) and memory-first causality (character update).
+    # Verify JSON field ordering enforces backdrop + streaming first (story) and memory-first causality (character update).
     assert list(StoryCreationResponse.model_fields) == [
+        "backdrop",
         "contents",
         "event_summary",
         "new_world_situation",
@@ -881,6 +884,66 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                 )
             )
 
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrative(
+                    title="BadBackdropLen",
+                    world_description="Desc",
+                    situation="Ok",
+                    current_backdrop="b" * (MAX_BACKDROP_LENGTH + 1),
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacter(
+                    name="BadEmotionLen",
+                    background_description="Desc",
+                    status="Ok",
+                    current_emotion="e" * (MAX_EMOTION_LENGTH + 1),
+                    session_narrative_id=story.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionTurn(
+                    turn_index=100,
+                    user_input="Bad backdrop",
+                    backdrop="b" * (MAX_BACKDROP_LENGTH + 1),
+                    session_narrative_id=story.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionDialogue(
+                    content="Bad emotion len",
+                    position=10,
+                    kind=DialogueType.Dialogue,
+                    speaker_id=alice.id,
+                    emotion="e" * (MAX_EMOTION_LENGTH + 1),
+                    session_turn_id=turn.id,
+                )
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionDialogue(
+                    content="Narration with emotion",
+                    position=11,
+                    kind=DialogueType.Narration,
+                    speaker_id=None,
+                    emotion="happy",
+                    session_turn_id=turn.id,
+                )
+            )
+
 
 def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_path):
     db_path = tmp_path / "migration_test.db"
@@ -898,23 +961,33 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             alembic_cfg.attributes["connection"] = connection
             command.upgrade(alembic_cfg, "0e5e7b6e9383")
 
-        # 2. Populate every table with related rows.
+        # 2. Populate every table with related rows using 0e5e7b6e9383 column layout.
         with database.session() as session:
-            template = TemplateNarrative(
-                name="Harbor",
-                world_description="Old port",
-                initial_situation="Foggy night",
-            )
-            session.add(template)
-            session.flush()
+            template_id = session.execute(
+                text(
+                    "INSERT INTO template_narrative "
+                    "(name, world_description, initial_situation) "
+                    "VALUES (:name, :world_description, :initial_situation)"
+                ),
+                {
+                    "name": "Harbor",
+                    "world_description": "Old port",
+                    "initial_situation": "Foggy night",
+                },
+            ).lastrowid
 
-            session.add(
-                TemplateCharacter(
-                    name="Mira",
-                    background_description="Cartographer",
-                    initial_status="Alert",
-                    template_narrative_id=template.id,
-                )
+            session.execute(
+                text(
+                    "INSERT INTO template_character "
+                    "(name, background_description, initial_status, template_narrative_id) "
+                    "VALUES (:name, :background_description, :initial_status, :template_narrative_id)"
+                ),
+                {
+                    "name": "Mira",
+                    "background_description": "Cartographer",
+                    "initial_status": "Alert",
+                    "template_narrative_id": template_id,
+                },
             )
             story_id = session.execute(
                 text(
@@ -926,7 +999,7 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                     "title": "Harbor Run",
                     "world_description": "Old port",
                     "situation": "Foggy night",
-                    "template_narrative_id": template.id,
+                    "template_narrative_id": template_id,
                 },
             ).lastrowid
 
@@ -978,14 +1051,19 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                 },
             ).lastrowid
 
-            session.add(
-                SessionDialogue(
-                    content="Hello",
-                    position=0,
-                    kind=DialogueType.Dialogue,
-                    speaker_id=alice_id,
-                    session_turn_id=turn_id,
-                )
+            session.execute(
+                text(
+                    "INSERT INTO session_dialogue "
+                    "(content, position, kind, speaker_id, session_turn_id) "
+                    "VALUES (:content, :position, :kind, :speaker_id, :session_turn_id)"
+                ),
+                {
+                    "content": "Hello",
+                    "position": 0,
+                    "kind": DialogueType.Dialogue.value,
+                    "speaker_id": alice_id,
+                    "session_turn_id": turn_id,
+                },
             )
             session.add(
                 SessionCharacterMemory(
@@ -1015,9 +1093,19 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             opinion = session.query(SessionCharacterOpinion).one()
             opinion.opinion = "a" * MAX_OPINION_LENGTH
 
+            # Confirm backdrop and emotion marker columns were added with proper defaults.
+            migrated_template = session.query(TemplateNarrative).one()
+            assert migrated_template.available_backdrops == []
+            migrated_template_char = session.query(TemplateCharacter).one()
+            assert migrated_template_char.available_emotions == []
+
             # Confirm user_note and story compaction columns were added with proper defaults.
             migrated_story = session.query(SessionNarrative).one()
             assert migrated_story.user_note is None
+            assert migrated_story.available_backdrops == []
+            assert migrated_story.current_backdrop is None
+            migrated_story.available_backdrops = ["harbor_night"]
+            migrated_story.current_backdrop = "harbor_night"
             migrated_story.user_note = "Keep the tone tense and atmospheric."
             assert migrated_story.story_cutoff_index == 0
             assert migrated_story.pre_cutoff_story_summary is None
@@ -1029,15 +1117,25 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             for migrated_character in migrated_characters:
                 assert migrated_character.memory_cutoff_index == 0
                 assert migrated_character.pre_cutoff_memory_summary is None
+                assert migrated_character.available_emotions == []
+                assert migrated_character.current_emotion is None
+            migrated_characters[0].available_emotions = ["calm", "alert"]
+            migrated_characters[0].current_emotion = "alert"
             migrated_characters[0].memory_cutoff_index = 1
             migrated_characters[0].pre_cutoff_memory_summary = (
                 "m" * MAX_MEMORY_SUMMARY_BLOCK_LENGTH
             )
 
-            # Confirm event_summary column was added with empty-string default and 400-char limit.
+            # Confirm event_summary and backdrop columns were added with proper defaults.
             migrated_turn = session.query(SessionTurn).one()
             assert migrated_turn.event_summary == ""
+            assert migrated_turn.backdrop is None
+            migrated_turn.backdrop = "harbor_night"
             migrated_turn.event_summary = "e" * MAX_TURN_EVENT_SUMMARY_LENGTH
+
+            migrated_dialogue = session.query(SessionDialogue).one()
+            assert migrated_dialogue.emotion is None
+            migrated_dialogue.emotion = "calm"
 
             # Confirm 500-char memory is now accepted.
             migrated_memory = session.query(SessionCharacterMemory).one()

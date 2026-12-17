@@ -29,6 +29,7 @@ class TemplateNarrativeService:
         world_description: str,
         initial_situation: str,
         template_description: str | None = None,
+        available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Create and persist a narrative template.
 
@@ -37,12 +38,16 @@ class TemplateNarrativeService:
             world_description: World setting description.
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
+            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
         """
         data = TemplateNarrativeCreate(
             name=name,
             world_description=world_description,
             initial_situation=initial_situation,
             template_description=template_description,
+            available_backdrops=(
+                [] if available_backdrops is None else list(available_backdrops)
+            ),
         )
 
         template_narrative = TemplateNarrative(**data.model_dump())

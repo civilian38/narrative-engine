@@ -104,7 +104,25 @@ async def stream_story_turn(
         since_previous = now - previous_event_at
         previous_event_at = now
 
-        if event.type == StreamQueueItemType.content:
+        if event.type == StreamQueueItemType.backdrop:
+            if first_content_at is None:
+                first_content_at = now
+                print(
+                    "[시간] 입력 시작 → 첫 스트리밍 결과: "
+                    f"{first_content_at - started_at:.3f}초"
+                )
+            value = (
+                event.content.model_dump(mode="json")
+                if event.content is not None
+                else None
+            )
+            print(
+                f"\n[스트림 backdrop | 입력 후 {elapsed:.3f}초 | "
+                f"이전 이벤트 후 {since_previous:.3f}초]"
+            )
+            print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+        elif event.type == StreamQueueItemType.content:
             content_index += 1
             if first_content_at is None:
                 first_content_at = now
@@ -119,10 +137,12 @@ async def stream_story_turn(
             )
             kind = getattr(event.content, "kind", "알 수 없는 콘텐츠")
             if kind == "Dialogue":
+                emotion = getattr(event.content, "emotion", None)
+                emotion_suffix = f", emotion={emotion}" if emotion is not None else ""
                 description = (
                     f"대사 #{content_index} "
                     f"(발화자={getattr(event.content, 'speaker_name', '미상')}, "
-                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')})"
+                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')}{emotion_suffix})"
                 )
             elif kind == "Narration":
                 description = f"서술 #{content_index}"
@@ -942,12 +962,27 @@ async def main(
                 "등대의 불빛이 사흘째 꺼져 있고, 항구에 정체불명의 배가 들어왔다. "
                 "미라는 도윤이 밀수 조직의 거래를 막으려 한다고 믿고 함께 움직인다."
             ),
+            available_backdrops=[
+                "harbor_pier_fog",
+                "lighthouse_steps",
+                "lighthouse_entrance",
+                "underground_canal",
+                "canal_ambush",
+            ],
         )
         engine.create_template_character(
             template_narrative_id=template.id,
             name="미라",
             background_description="항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있다.",
             initial_status="등대 아래에서 젖은 발자국과 낡은 황동 열쇠를 발견했다.",
+            available_emotions=[
+                "neutral",
+                "anxious",
+                "curious",
+                "shocked",
+                "angry",
+                "determined",
+            ],
         )
         engine.create_template_character(
             template_narrative_id=template.id,
@@ -960,6 +995,13 @@ async def main(
                 "정체불명의 배를 감시 중이다. 미라가 자신을 믿고 있다는 사실을 이용해 "
                 "그녀가 찾은 황동 열쇠를 손에 넣으려 한다."
             ),
+            available_emotions=[
+                "calm",
+                "watchful",
+                "cold",
+                "threatening",
+                "smirk",
+            ],
         )
 
         story = engine.create_session_narrative(
@@ -968,10 +1010,13 @@ async def main(
                 "누아르 스릴러 분위기를 유지하고, 인물들의 대사는 짧고 긴장감 있게 작성하라. "
                 "항구의 안개와 파도 소리 같은 감각적 묘사를 적절히 활용하라."
             ),
+            current_backdrop="underground_canal",
         )
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
         )
+        engine.update_session_character(mira.id, current_emotion="anxious")
+        engine.update_session_character(doyoon.id, current_emotion="watchful")
         engine.create_session_character_opinion(
             session_narrative_id=story.id,
             from_character_id=mira.id,
@@ -992,6 +1037,7 @@ async def main(
         prior_turns_data = [
             {
                 "user_input": "항구 선착장에서 정체불명의 배를 발견하고 도윤과 합류한다.",
+                "backdrop": "harbor_pier_fog",
                 "event_summary": (
                     "북쪽 선착장에 깃발 없는 배가 정박했고, 미라와 도윤이 합류해 "
                     "불빛이 꺼진 등대 쪽을 함께 조사하기로 했다."
@@ -1007,12 +1053,14 @@ async def main(
                         position=1,
                         kind=DialogueType.Dialogue,
                         speaker_id=doyoon.id,
+                        emotion="calm",
                     ),
                     SessionDialogue(
                         content="마침 잘 왔어. 등대 불빛이 꺼진 시점이랑 저 배가 들어온 시점이 겹쳐.",
                         position=2,
                         kind=DialogueType.Dialogue,
                         speaker_id=mira.id,
+                        emotion="anxious",
                     ),
                 ],
                 "mira_memory": (
@@ -1026,6 +1074,7 @@ async def main(
             },
             {
                 "user_input": "등대 주변을 수색하다가 낡은 황동 열쇠를 주워 챙긴다.",
+                "backdrop": "lighthouse_steps",
                 "event_summary": (
                     "미라가 등대 계단 아래에서 항로 문양이 새겨진 황동 열쇠를 발견해 챙겼고, "
                     "도윤이 그 문양을 확인했다."
@@ -1041,12 +1090,14 @@ async def main(
                         position=1,
                         kind=DialogueType.Dialogue,
                         speaker_id=mira.id,
+                        emotion="curious",
                     ),
                     SessionDialogue(
                         content="쉽게 볼 수 없는 물건이군요. 잃어버리지 않게 잘 챙겨 두시죠.",
                         position=2,
                         kind=DialogueType.Dialogue,
                         speaker_id=doyoon.id,
+                        emotion="watchful",
                     ),
                 ],
                 "mira_memory": (
@@ -1060,6 +1111,7 @@ async def main(
             },
             {
                 "user_input": "등대 입구에서 젖은 발자국을 발견하고 문을 열 방법을 의논한다.",
+                "backdrop": "lighthouse_entrance",
                 "event_summary": (
                     "미라가 등대 문에 맞을 황동 열쇠를 꺼내 보였고, 도윤은 입구의 젖은 발자국을 살핀 뒤 "
                     "밀물이 차기 전에 아래쪽 통로를 확인하자고 제안했다."
@@ -1070,6 +1122,7 @@ async def main(
                         position=0,
                         kind=DialogueType.Dialogue,
                         speaker_id=mira.id,
+                        emotion="curious",
                     ),
                     SessionDialogue(
                         content="도윤은 등대 입구의 젖은 발자국을 살폈다.",
@@ -1081,6 +1134,7 @@ async def main(
                         position=2,
                         kind=DialogueType.Dialogue,
                         speaker_id=doyoon.id,
+                        emotion="calm",
                     ),
                 ],
                 "mira_memory": (
@@ -1094,6 +1148,7 @@ async def main(
             },
             {
                 "user_input": "등대 지하 계단으로 내려가자 수로 너머에서 낯선 속삭임이 들려온다.",
+                "backdrop": "underground_canal",
                 "event_summary": (
                     "미라와 도윤이 등대 지하 계단으로 내려갔고, 지하 수로 너머에서 낯선 사람들의 목소리가 들렸다. "
                     "도윤은 미라에게 자기 뒤에 있으라고 말했다."
@@ -1109,12 +1164,14 @@ async def main(
                         position=1,
                         kind=DialogueType.Dialogue,
                         speaker_id=mira.id,
+                        emotion="anxious",
                     ),
                     SessionDialogue(
                         content="목소리 낮추고 내 뒤에 서세요. 곧 정체가 드러날 겁니다.",
                         position=2,
                         kind=DialogueType.Dialogue,
                         speaker_id=doyoon.id,
+                        emotion="watchful",
                     ),
                 ],
                 "mira_memory": (
@@ -1134,6 +1191,7 @@ async def main(
                 user_input=turn_data["user_input"],
                 session_dialogues=turn_data["dialogues"],
                 event_summary=turn_data["event_summary"],
+                backdrop=turn_data["backdrop"],
             )
             engine.create_session_character_memory(
                 session_character_id=mira.id,

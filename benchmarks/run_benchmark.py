@@ -1222,11 +1222,16 @@ async def run_single_request(
 
     story_llm_seconds = sum(float(c["elapsed_seconds"]) for c in story_calls)
     char_llm_seconds = sum(float(c["elapsed_seconds"]) for c in char_calls)
-    char_wall_seconds = _compute_union_wall_seconds(char_calls)
+    # Clamp union wall-clock durations to individual sums to prevent 6-decimal rounding inversions.
+    char_wall_seconds = min(char_llm_seconds, _compute_union_wall_seconds(char_calls))
     summary_llm_seconds = sum(float(c["elapsed_seconds"]) for c in summary_calls)
-    summary_wall_seconds = _compute_union_wall_seconds(summary_calls)
+    summary_wall_seconds = min(
+        summary_llm_seconds, _compute_union_wall_seconds(summary_calls)
+    )
     total_llm_seconds = sum(float(c["elapsed_seconds"]) for c in llm_calls)
-    total_llm_wall_seconds = _compute_union_wall_seconds(llm_calls)
+    total_llm_wall_seconds = min(
+        total_llm_seconds, _compute_union_wall_seconds(llm_calls)
+    )
     non_llm_overhead = max(0.0, total_request_seconds - total_llm_wall_seconds)
 
     prompt_token_values = [c["prompt_tokens"] for c in llm_calls if c["prompt_tokens"] is not None]

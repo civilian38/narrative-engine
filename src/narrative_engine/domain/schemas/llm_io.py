@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from enum import Enum
 
 from pydantic import (
@@ -145,6 +145,66 @@ def _resolve_max_length(info: ValidationInfo, key: str, default: int) -> int:
     return default
 
 
+def _extract_allowed_backdrops(info: ValidationInfo) -> list[str] | None:
+    """Extract optional allowed backdrop markers from Pydantic validation context."""
+    if not info.context or "allowed_backdrops" not in info.context:
+        return None
+    allowed = info.context["allowed_backdrops"]
+    if allowed is None:
+        return None
+    return list(allowed)
+
+
+def _extract_allowed_character_emotions(info: ValidationInfo) -> dict[int, list[str]] | None:
+    """Extract optional per-character allowed emotion markers from validation context."""
+    if not info.context or "allowed_character_emotions" not in info.context:
+        return None
+    mapping = info.context["allowed_character_emotions"]
+    if mapping is None:
+        return None
+    return {int(character_id): list(emotions) for character_id, emotions in mapping.items()}
+
+
+def _validate_marker_value(
+    value: str | None,
+    allowed_values: list[str] | None,
+    *,
+    field_label: str,
+) -> str | None:
+    """Validate an optional visual marker against an allowed list.
+
+    Empty or whitespace-only strings are normalized to ``None``. When
+    ``allowed_values`` is ``None`` (no context restriction supplied), only
+    normalization is applied. When ``allowed_values`` is empty, only ``None``
+    is accepted; otherwise the value must exactly match one of the configured
+    markers.
+    """
+    normalized = value.strip() or None if isinstance(value, str) else value
+
+    if allowed_values is None:
+        return normalized
+
+    if not allowed_values:
+        if normalized is not None:
+            raise ValueError(
+                f"Invalid {field_label} {normalized!r}. "
+                "No allowed markers are configured; return null."
+            )
+        return None
+
+    if normalized is None or normalized not in allowed_values:
+        raise ValueError(
+            f"Invalid {field_label} {normalized!r}. Allowed values: {allowed_values}."
+        )
+    return normalized
+
+
+def _validate_backdrop_from_context(value: str | None, info: ValidationInfo) -> str | None:
+    """Validate a scene backdrop marker against ``allowed_backdrops`` in context."""
+    allowed_backdrops = _extract_allowed_backdrops(info)
+    return _validate_marker_value(value, allowed_backdrops, field_label="backdrop")
+
+
 # Reusable type with built-in allowed ID validation
 AllowedId = Annotated[int, AfterValidator(_validate_single_allowed_id)]
 
@@ -153,6 +213,25 @@ AllowedId = Annotated[int, AfterValidator(_validate_single_allowed_id)]
 # 1. Story Creation
 # ==========================================
 
+class BackdropOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backdrop: str = Field(description="Selected scene visual backdrop marker.")
+
+
+class BackdropValidationPayload(BaseModel):
+    """Internal helper schema for validating a streamed ``backdrop`` field early."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backdrop: str | None = Field(default=None, validate_default=True)
+
+    @field_validator("backdrop")
+    @classmethod
+    def validate_backdrop(cls, value: str | None, info: ValidationInfo) -> str | None:
+        return _validate_backdrop_from_context(value, info)
+
+
 class NarrationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -160,20 +239,52 @@ class NarrationOutput(BaseModel):
     content: str = Field(description="Narration text.")
 
 
+def _require_schema_fields(*field_names: str):
+    """Ensure nullable fields with Python defaults stay required and ordered in JSON Schema.
+
+    ``llama-server``'s JSON-schema-to-GBNF compiler emits ``required`` properties first
+    and moves optional properties to the end (allowing the model to omit them).
+    Marking ``backdrop`` and ``emotion`` as required in the exported schema guarantees
+    ``backdrop`` is generated before ``contents`` and ``emotion`` is generated before
+    ``content`` without omission (using ``null`` when no markers are configured).
+    """
+
+    def _patch_schema(schema: dict[str, Any]) -> None:
+        properties = schema.get("properties", {})
+        required_set = set(schema.get("required", [])) | set(field_names)
+        schema["required"] = [name for name in properties if name in required_set]
+        for name in field_names:
+            if name in properties:
+                properties[name].pop("default", None)
+
+    return _patch_schema
+
+
 class DialogueOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=_require_schema_fields("emotion"),
+    )
 
     kind: Literal["Dialogue"]
     speaker_name: str = Field(description="Speaking character's name.")
     speaker_id: AllowedId = Field(description="Speaking character's ID (allowed IDs only).")
+    emotion: str | None = Field(
+        default=None,
+        description=(
+            "Speaker's expression/emotion visual marker from this speaker's allowed list, "
+            "or null if none are configured."
+        ),
+    )
     content: str = Field(description="Spoken dialogue text.")
 
     @model_validator(mode="after")
     def validate_speaker_name_matches_id(self, info: ValidationInfo) -> "DialogueOutput":
-        """Verify that ``speaker_name`` matches the DB name mapped to ``speaker_id``.
+        """Verify ``speaker_name`` matches ``speaker_id`` and ``emotion`` is in this speaker's allowed markers.
 
         Args:
-            info: Pydantic validation info containing ``allowed_character_names``.
+            info: Pydantic validation info containing ``allowed_character_names``
+                and ``allowed_character_emotions``.
         """
         _validate_character_name_matches_id(
             self.speaker_id,
@@ -182,6 +293,17 @@ class DialogueOutput(BaseModel):
             id_field="speaker_id",
             name_field="speaker_name",
             extra_hint="Use Narration for speakers not in the allowed list.",
+        )
+        allowed_character_emotions = _extract_allowed_character_emotions(info)
+        allowed_emotions = (
+            allowed_character_emotions.get(self.speaker_id, [])
+            if allowed_character_emotions is not None
+            else None
+        )
+        self.emotion = _validate_marker_value(
+            self.emotion,
+            allowed_emotions,
+            field_label=f"emotion for {self.speaker_name}(id:{self.speaker_id})",
         )
         return self
 
@@ -193,8 +315,19 @@ StoryContentItem = Annotated[
 
 
 class StoryCreationResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=_require_schema_fields("backdrop"),
+    )
 
+    backdrop: str | None = Field(
+        default=None,
+        validate_default=True,
+        description=(
+            "Scene visual backdrop marker from the allowed backdrop list, "
+            "or null if none are configured."
+        ),
+    )
     contents: list[StoryContentItem] = Field(
         description="Ordered narration and dialogue items (use Narration for non-allowed speakers)."
     )
@@ -210,6 +343,12 @@ class StoryCreationResponse(BaseModel):
     involved_character_ids: list[AllowedId] = Field(
         description="Unique allowed IDs of characters involved in this turn."
     )
+
+    @field_validator("backdrop")
+    @classmethod
+    def validate_backdrop(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Ensure ``backdrop`` matches one of the allowed backdrop markers (or ``None`` if unconfigured)."""
+        return _validate_backdrop_from_context(value, info)
 
     @field_validator("event_summary")
     @classmethod
@@ -399,6 +538,7 @@ class CharacterUpdateResponse(BaseModel):
 class StreamQueueItemType(str, Enum):
     """Kinds of events delivered to consumers of the model output stream."""
 
+    backdrop = "backdrop"
     content = "content"
     done = "done"
     error_retry = "error_retry"
@@ -406,10 +546,10 @@ class StreamQueueItemType(str, Enum):
 
 
 class StreamQueueItem(BaseModel):
-    """Represent one content, completion, or failure event in the output stream."""
+    """Represent one backdrop, content, completion, or failure event in the output stream."""
 
     type: StreamQueueItemType
-    content: StoryContentItem | SessionTurnRetrieve | None
+    content: StoryContentItem | BackdropOutput | SessionTurnRetrieve | None
 
 
 class LMSStatus(str, Enum):

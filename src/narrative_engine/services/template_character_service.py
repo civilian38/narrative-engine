@@ -25,7 +25,8 @@ class TemplateCharacterService:
         template_narrative_id: int,
         name: str,
         background_description: str,
-        initial_status: str
+        initial_status: str,
+        available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Create and persist a character template under a narrative template.
 
@@ -34,12 +35,16 @@ class TemplateCharacterService:
             name: Character name (1-100 chars).
             background_description: Character backstory and traits.
             initial_status: Starting character state (<=500 chars).
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
         """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
             name=name,
             background_description=background_description,
-            initial_status=initial_status
+            initial_status=initial_status,
+            available_emotions=(
+                [] if available_emotions is None else list(available_emotions)
+            ),
         )
 
         template_character = TemplateCharacter(**data.model_dump())

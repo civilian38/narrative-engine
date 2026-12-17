@@ -237,6 +237,7 @@ class NarrativeEngine:
         world_description: str,
         initial_situation: str,
         template_description: str | None = None,
+        available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Create a reusable narrative template.
 
@@ -245,6 +246,7 @@ class NarrativeEngine:
             world_description: World setting and lore description.
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
+            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -254,6 +256,7 @@ class NarrativeEngine:
             world_description=world_description,
             initial_situation=initial_situation,
             template_description=template_description,
+            available_backdrops=available_backdrops,
         )
 
     def get_template_narrative(
@@ -291,7 +294,8 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``world_description``,
-                ``initial_situation`` (<=1000 chars), ``template_description`` (nullable).
+                ``initial_situation`` (<=1000 chars), ``template_description`` (nullable),
+                ``available_backdrops`` (``list[str]``, each <=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -323,6 +327,7 @@ class NarrativeEngine:
         name: str,
         background_description: str,
         initial_status: str,
+        available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Create a character template under a narrative template.
 
@@ -331,6 +336,7 @@ class NarrativeEngine:
             name: Character name (1-100 chars).
             background_description: Character backstory and traits.
             initial_status: Starting character state (<=500 chars).
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -341,6 +347,7 @@ class NarrativeEngine:
             name=name,
             background_description=background_description,
             initial_status=initial_status,
+            available_emotions=available_emotions,
         )
 
     def get_template_character(
@@ -378,7 +385,7 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``background_description``,
-                ``initial_status`` (<=500 chars); none nullable.
+                ``initial_status`` (<=500 chars), ``available_emotions`` (``list[str]``, each <=30 chars); none nullable.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -409,6 +416,8 @@ class NarrativeEngine:
         template_narrative_id: int,
         title: str | None = None,
         user_note: str | None = None,
+        available_backdrops: list[str] | None = None,
+        current_backdrop: str | None = None,
     ) -> SessionNarrativeRetrieve:
         """Create a playable session snapshot from a template and clone its characters.
 
@@ -416,6 +425,9 @@ class NarrativeEngine:
             template_narrative_id: Source ``TemplateNarrative`` ID.
             title: Session title (1-100 chars); defaults to the template's ``name``.
             user_note: Optional guidance injected into story and character-update prompts.
+            available_backdrops: Optional override for allowed scene backdrop markers (each <=30 chars);
+                defaults to a copy of the template's ``available_backdrops``.
+            current_backdrop: Optional initial backdrop marker for the session (<=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``template_narrative_id`` does not exist.
@@ -425,6 +437,8 @@ class NarrativeEngine:
             template_narrative_id=template_narrative_id,
             title=title,
             user_note=user_note,
+            available_backdrops=available_backdrops,
+            current_backdrop=current_backdrop,
         )
 
     def get_session_narrative(
@@ -464,7 +478,8 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionNarrative`` to update.
             **kwargs: Updatable fields: ``title`` (1-100 chars), ``world_description``,
-                ``situation`` (<=1000 chars), ``user_note`` (nullable).
+                ``situation`` (<=1000 chars), ``user_note`` (nullable),
+                ``available_backdrops`` (``list[str]``, each <=30 chars), ``current_backdrop`` (<=30 chars, nullable).
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -523,6 +538,8 @@ class NarrativeEngine:
         name: str,
         background_description: str,
         status: str,
+        available_emotions: list[str] | None = None,
+        current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
         """Add a character to an existing session narrative.
 
@@ -531,6 +548,8 @@ class NarrativeEngine:
             name: Character name (1-100 chars).
             background_description: Character backstory and traits.
             status: Current character state (<=500 chars).
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            current_emotion: Optional initial emotion/expression marker (<=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
@@ -541,6 +560,8 @@ class NarrativeEngine:
             name=name,
             background_description=background_description,
             status=status,
+            available_emotions=available_emotions,
+            current_emotion=current_emotion,
         )
 
     def get_session_character(self, resource_id: int) -> SessionCharacterRetrieve:
@@ -580,7 +601,8 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacter`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``background_description``,
-                ``status`` (<=500 chars); none nullable.
+                ``status`` (<=500 chars), ``available_emotions`` (``list[str]``, each <=30 chars),
+                ``current_emotion`` (<=30 chars, nullable).
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -844,6 +866,7 @@ class NarrativeEngine:
             user_input: str,
             session_dialogues: list[SessionDialogue],
             event_summary: str = "",
+            backdrop: str | None = None,
     ) -> SessionTurnRetrieve:
         """Append a turn with the next sequential zero-based ``turn_index``.
 
@@ -852,6 +875,7 @@ class NarrativeEngine:
             user_input: User action or prompt text that triggered the turn.
             session_dialogues: Attached ``SessionDialogue`` ORM instances for this turn.
             event_summary: Objective factual summary of the turn (<=400 chars).
+            backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
@@ -863,6 +887,7 @@ class NarrativeEngine:
             user_input=user_input,
             session_dialogues=session_dialogues,
             event_summary=event_summary,
+            backdrop=backdrop,
         )
 
     def get_session_turn(
@@ -904,7 +929,8 @@ class NarrativeEngine:
 
         Args:
             resource_id: Primary key of the ``SessionTurn`` to update.
-            **kwargs: Updatable fields: ``user_input``, ``event_summary`` (<=400 chars); neither nullable.
+            **kwargs: Updatable fields: ``user_input``, ``event_summary`` (<=400 chars),
+                ``backdrop`` (<=30 chars, nullable).
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -937,10 +963,12 @@ class NarrativeEngine:
         position: int,
         kind: DialogueType,
         speaker_id: int | None = None,
+        emotion: str | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a dialogue or narration entry at a unique non-negative ``position`` within a turn.
 
-        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires ``speaker_id=None``.
+        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires ``speaker_id=None``
+        and ``emotion=None``.
 
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
@@ -948,11 +976,12 @@ class NarrativeEngine:
             position: Zero-based unique ordering index within the turn.
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
+            emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
 
         Raises:
             ResourceNotFoundError: If the turn or speaker does not exist.
             InvalidOperationError: If the speaker belongs to another session.
-            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id`` mismatch.
+            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion`` mismatch.
             sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         return self.session_dialogue_service.create(
@@ -961,6 +990,7 @@ class NarrativeEngine:
             position=position,
             kind=kind,
             speaker_id=speaker_id,
+            emotion=emotion,
         )
 
     def get_session_dialogue(
@@ -1018,7 +1048,8 @@ class NarrativeEngine:
 
         Args:
             resource_id: Primary key of the ``SessionDialogue`` to update.
-            **kwargs: Updatable fields: ``content``, ``position`` (>=0), ``kind``, ``speaker_id`` (nullable).
+            **kwargs: Updatable fields: ``content``, ``position`` (>=0), ``kind``,
+                ``speaker_id`` (nullable), ``emotion`` (<=30 chars, nullable).
 
         Raises:
             ResourceNotFoundError: If the dialogue, parent turn, or speaker does not exist.

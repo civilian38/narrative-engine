@@ -39,6 +39,7 @@ class DialogueInput:
     content: str
     speaker_id: int | None = None
     speaker_name: str | None = None
+    emotion: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,7 @@ class TurnInput:
     event_summary: str = ""
     dialogues: tuple[DialogueInput, ...] = ()
     user_input: str = ""
+    backdrop: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,8 @@ class NarrativeContextInput:
     world_description: str
     situation: str
     user_note: str | None = None
+    available_backdrops: tuple[str, ...] = ()
+    current_backdrop: str | None = None
     story_cutoff_index: int = 0
     pre_cutoff_story_summary: str | None = None
     turns: tuple[TurnInput, ...] = ()
@@ -72,6 +76,8 @@ class CharacterPromptInput:
     name: str
     background_description: str
     status: str
+    available_emotions: tuple[str, ...] = ()
+    current_emotion: str | None = None
     memory_cutoff_index: int = 0
     pre_cutoff_memory_summary: str | None = None
     memories: tuple[CharacterMemoryInput, ...] = ()

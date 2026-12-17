@@ -45,11 +45,17 @@ KO_PROMPT_PACK = PromptPack(
     story_user_input_header="===사용자 입력===",
     story_output_instructions_template=(
         "출력은 JSON 객체로 작성하며 다음 필드를 순서대로 포함하라:\n"
+        "- `backdrop`: 화면의 뒷배경 이미지를 지정하기 위한 단순 시각 마커 태그(긴 묘사나 서술이 아님). "
+        "하단의 사용할 수 있는 배경 마커 목록 중 하나를 임의로 생성·번역·변형하지 말고 원문 그대로 선택하라. "
+        "허용된 배경 마커 목록이 없으면 `null`을 반환하라.\n"
         "- `contents`: 순서대로 배열된 이야기 항목 목록.\n"
-        '  - 대사 형식: {{"kind": "Dialogue", "speaker_name": 이름, "speaker_id": ID, "content": 내용}}\n'
+        '  - 대사 형식: {{"kind": "Dialogue", "speaker_name": 이름, "speaker_id": ID, "emotion": 마커_또는_null, "content": 내용}}\n'
         '  - 서술 형식: {{"kind": "Narration", "content": 내용}}\n'
         "  - Dialogue는 허용된 ID 목록에 있는 발화자의 이름과 ID를 정확히 사용하고, "
         "인물의 발화가 아닌 서술이나 허용된 ID 목록에 없는 인물의 대사는 Narration으로 작성하라.\n"
+        "  - `emotion`은 대사 순간 발화자의 표정/감정 이미지를 지정하기 위한 단순 시각 마커 태그(긴 감정 설명이 아님). "
+        "해당 발화자의 사용할 수 있는 감정 마커 목록 중 하나를 임의로 생성·번역·변형하지 말고 원문 그대로 선택하라. "
+        "해당 발화자에게 허용된 감정 마커 목록이 없으면 `null`을 반환하라.\n"
         "- `event_summary`: 공백 포함 1자 이상 {max_turn_event_summary_length}자 이내의 문자열로, "
         "이번 턴에 실제로 벌어진 사건만 객관적이고 건조한 톤으로 간결하게 기록하라. "
         "문학적 수사, 감정 묘사, 인물의 내면 추측은 배제하고 누가 어디서 무엇을 했고 "
@@ -57,7 +63,8 @@ KO_PROMPT_PACK = PromptPack(
         "- `new_world_situation`: 공백 포함 {max_world_situation_length}자 이내의 문자열로, "
         "다음 이야기를 만들 때 참고해야 할 이번 턴 이후 세계관의 상태를 정리하라.\n"
         "- `involved_character_ids`: 이번 이야기에 연관된 인물들의 중복 없는 허용 ID 배열.\n"
-        "모든 서술, 대사, `event_summary`, `new_world_situation`은 한국어로 작성하라."
+        "모든 서술, 대사, `event_summary`, `new_world_situation`은 한국어로 작성하라 "
+        "(단, `backdrop`과 `emotion` 마커는 허용 목록의 원문을 그대로 사용하라)."
     ),
     # Character update prompt (shared context first, target character last for batch prefix sharing)
     character_update_intro=(
@@ -178,4 +185,9 @@ KO_PROMPT_PACK = PromptPack(
     summary_placeholder_sample=(
         "사건 요약: 인물 행동, 단서 발견, 대화 내용, 갈등 변화, 이동 경로, 핵심 결과."
     ),
+    world_backdrop_label="현재 배경 마커",
+    allowed_backdrops_label="사용할 수 있는 배경 마커 목록",
+    character_emotion_label="현재 감정 마커",
+    character_allowed_emotions_label="사용할 수 있는 감정 마커 목록",
+    no_allowed_markers_label="(없음 - null 반환)",
 )

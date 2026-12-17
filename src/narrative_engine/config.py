@@ -50,6 +50,9 @@ MAX_MEMORY_LENGTH = 500
 MAX_TURN_EVENT_SUMMARY_LENGTH = 400
 MAX_CHARACTER_STATUS_LENGTH = 500
 MAX_WORLD_SITUATION_LENGTH = 1000
+# Short visual marker tag limits (e.g. scene backdrop / character expression asset tags, <=30 chars).
+MAX_BACKDROP_LENGTH = 30
+MAX_EMOTION_LENGTH = 30
 RECENT_FULL_TURNS_COUNT = 2
 
 # ==============================================================================

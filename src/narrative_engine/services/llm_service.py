@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import func, select
@@ -88,6 +88,8 @@ class LLMService:
         prompt_pack: PromptPack | None = None,
         *,
         allowed_character_names: Mapping[int, str] | None = None,
+        allowed_backdrops: Sequence[str] | None = None,
+        allowed_character_emotions: Mapping[int, Sequence[str]] | None = None,
     ) -> dict[str, object] | None:
         """Build a Pydantic validation context dictionary for LLM output schemas.
 
@@ -96,15 +98,21 @@ class LLMService:
             prompt_pack: Optional :class:`PromptPack` supplying per-language length limits.
             allowed_character_names: Optional ``{character_id: character_name}`` map used
                 to verify returned character names match DB records.
+            allowed_backdrops: Optional sequence of permitted scene backdrop markers.
+            allowed_character_emotions: Optional ``{character_id: allowed_emotions}`` map
+                used to validate speaker emotion markers per character.
         """
         if (
             allowed_ids is None
             and prompt_pack is None
             and allowed_character_names is None
+            and allowed_backdrops is None
+            and allowed_character_emotions is None
         ):
             return None
 
         context: dict[str, object] = {}
+        allowed_id_set: set[int] | None = None
         if allowed_ids is not None:
             allowed_id_set = set(allowed_ids)
             context["allowed_ids"] = allowed_id_set
@@ -116,8 +124,17 @@ class LLMService:
                 }
         elif allowed_character_names is not None:
             names_map = dict(allowed_character_names)
-            context["allowed_ids"] = set(names_map.keys())
+            allowed_id_set = set(names_map.keys())
+            context["allowed_ids"] = allowed_id_set
             context["allowed_character_names"] = names_map
+        if allowed_backdrops is not None:
+            context["allowed_backdrops"] = list(allowed_backdrops)
+        if allowed_character_emotions is not None:
+            context["allowed_character_emotions"] = {
+                character_id: list(emotions)
+                for character_id, emotions in allowed_character_emotions.items()
+                if allowed_id_set is None or character_id in allowed_id_set
+            }
         if prompt_pack is not None:
             context.update(
                 {
@@ -137,17 +154,23 @@ class LLMService:
         allowed_ids: list[int] | None = None,
         *,
         allowed_character_names: Mapping[int, str] | None = None,
+        allowed_backdrops: Sequence[str] | None = None,
+        allowed_character_emotions: Mapping[int, Sequence[str]] | None = None,
     ) -> dict[str, object] | None:
         """Build Pydantic validation context using this service's active prompt pack.
 
         Args:
             allowed_ids: Optional list of permitted character IDs.
             allowed_character_names: Optional ``{character_id: character_name}`` mapping.
+            allowed_backdrops: Optional sequence of permitted scene backdrop markers.
+            allowed_character_emotions: Optional ``{character_id: allowed_emotions}`` mapping.
         """
         return self.create_validation_context(
             allowed_ids,
             prompt_pack=self.prompt_pack,
             allowed_character_names=allowed_character_names,
+            allowed_backdrops=allowed_backdrops,
+            allowed_character_emotions=allowed_character_emotions,
         )
 
     @staticmethod
@@ -170,6 +193,7 @@ class LLMService:
             content=session_dialogue.content,
             speaker_id=session_dialogue.speaker.id,
             speaker_name=session_dialogue.speaker.name,
+            emotion=session_dialogue.emotion,
         )
 
     @classmethod
@@ -187,6 +211,7 @@ class LLMService:
                 for session_dialogue in session_turn.session_dialogues
             ),
             user_input=session_turn.user_input,
+            backdrop=session_turn.backdrop,
         )
 
     @classmethod
@@ -204,6 +229,8 @@ class LLMService:
             world_description=session_narrative.world_description,
             situation=session_narrative.situation,
             user_note=session_narrative.user_note,
+            available_backdrops=tuple(session_narrative.available_backdrops),
+            current_backdrop=session_narrative.current_backdrop,
             story_cutoff_index=session_narrative.story_cutoff_index,
             pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
             turns=tuple(
@@ -249,6 +276,8 @@ class LLMService:
             name=session_character.name,
             background_description=session_character.background_description,
             status=session_character.status,
+            available_emotions=tuple(session_character.available_emotions),
+            current_emotion=session_character.current_emotion,
             memory_cutoff_index=session_character.memory_cutoff_index,
             pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
             memories=memories,
@@ -537,9 +566,15 @@ class LLMService:
             character.id: character.name
             for character in story_input.characters
         }
+        allowed_character_emotions = {
+            character.id: list(character.available_emotions)
+            for character in story_input.characters
+        }
         validation_context = self.build_validation_context(
             character_ids,
             allowed_character_names=allowed_character_names,
+            allowed_backdrops=story_input.narrative.available_backdrops,
+            allowed_character_emotions=allowed_character_emotions,
         )
         return prompt, validation_context
 
@@ -735,6 +770,19 @@ class LLMService:
                 resource_id=session_narrative_id,
             )
 
+        allowed_backdrops = list(session_narrative.available_backdrops)
+        if allowed_backdrops:
+            if story_result.backdrop not in allowed_backdrops:
+                raise InvalidOperationError(
+                    f"Story backdrop {story_result.backdrop!r} is not in SessionNarrative "
+                    f"id={session_narrative.id} available_backdrops {allowed_backdrops}."
+                )
+        elif story_result.backdrop is not None:
+            raise InvalidOperationError(
+                f"Story backdrop {story_result.backdrop!r} is not allowed because "
+                f"SessionNarrative id={session_narrative.id} has no available_backdrops configured."
+            )
+
         next_turn_index = session.scalar(
             select(func.max(SessionTurn.turn_index)).where(
                 SessionTurn.session_narrative_id == session_narrative_id
@@ -744,6 +792,7 @@ class LLMService:
             turn_index=(next_turn_index + 1) if next_turn_index is not None else 0,
             user_input=user_input,
             event_summary=story_result.event_summary,
+            backdrop=story_result.backdrop,
             session_narrative_id=session_narrative_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
@@ -757,6 +806,7 @@ class LLMService:
                 position=index,
                 kind=cast(DialogueType, cast(object, content.kind)),
                 speaker_id=content.speaker_id if isinstance(content, DialogueOutput) else None,
+                emotion=content.emotion if isinstance(content, DialogueOutput) else None,
             )
             speaker = SessionDialogueService.validate_speaker(
                 session,
@@ -769,9 +819,25 @@ class LLMService:
                         f"Dialogue speaker_name {content.speaker_name!r} does not match "
                         f"SessionCharacter id={speaker.id} (expected {speaker.name!r})."
                     )
+                allowed_emotions = list(speaker.available_emotions)
+                if allowed_emotions:
+                    if content.emotion not in allowed_emotions:
+                        raise InvalidOperationError(
+                            f"Dialogue emotion {content.emotion!r} is not in SessionCharacter "
+                            f"id={speaker.id} available_emotions {allowed_emotions}."
+                        )
+                elif content.emotion is not None:
+                    raise InvalidOperationError(
+                        f"Dialogue emotion {content.emotion!r} is not allowed because "
+                        f"SessionCharacter id={speaker.id} has no available_emotions configured."
+                    )
+                if content.emotion is not None:
+                    speaker.current_emotion = content.emotion
             session.add(SessionDialogue(**dialogue_data.model_dump()))
 
         session_narrative.situation = story_result.new_world_situation
+        if story_result.backdrop is not None:
+            session_narrative.current_backdrop = story_result.backdrop
         session.flush()
         return session_turn
 

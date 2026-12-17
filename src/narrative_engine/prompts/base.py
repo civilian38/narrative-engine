@@ -97,3 +97,10 @@ class PromptPack:
     # Optional localized prose sample used to estimate max-length summary tokens.
     # When omitted, PromptBuilder falls back to `story_intro` / `character_update_intro`.
     summary_placeholder_sample: str | None = None
+
+    # Visual marker labels (backdrop & character emotion/expression tags)
+    world_backdrop_label: str = "Current Backdrop Marker"
+    allowed_backdrops_label: str = "Allowed Backdrop Markers"
+    character_emotion_label: str = "Current Emotion Marker"
+    character_allowed_emotions_label: str = "Allowed Emotion Markers"
+    no_allowed_markers_label: str = "(None - return null)"

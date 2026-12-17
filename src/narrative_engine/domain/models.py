@@ -1,7 +1,7 @@
 from typing import List
 from enum import Enum
 
-from sqlalchemy import String, Text, ForeignKey, Integer, UniqueConstraint, CheckConstraint, ForeignKeyConstraint
+from sqlalchemy import JSON, String, Text, ForeignKey, Integer, UniqueConstraint, CheckConstraint, ForeignKeyConstraint
 from sqlalchemy import select
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.orm import (
@@ -12,7 +12,9 @@ from sqlalchemy.orm import (
 )
 
 from narrative_engine.config import (
+    MAX_BACKDROP_LENGTH,
     MAX_CHARACTER_STATUS_LENGTH,
+    MAX_EMOTION_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
@@ -60,6 +62,13 @@ class TemplateNarrative(Base):
         nullable=False
     )
 
+    available_backdrops: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
     template_characters: Mapped[List["TemplateCharacter"]] = relationship(
         back_populates="template_narrative",
         cascade="all, delete-orphan",
@@ -101,6 +110,13 @@ class TemplateCharacter(Base):
         nullable=False
     )
 
+    available_emotions: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
     template_narrative_id: Mapped[int] = mapped_column(
         ForeignKey('template_narrative.id', ondelete='CASCADE'),
         nullable=False
@@ -127,6 +143,10 @@ class SessionNarrative(Base):
             f"pre_cutoff_story_summary IS NULL OR length(pre_cutoff_story_summary) <= {MAX_STORY_SUMMARY_BLOCK_LENGTH}",
             name="ck_session_narrative_pre_cutoff_story_summary_length",
         ),
+        CheckConstraint(
+            f"current_backdrop IS NULL OR length(current_backdrop) <= {MAX_BACKDROP_LENGTH}",
+            name="ck_session_narrative_current_backdrop_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -151,6 +171,19 @@ class SessionNarrative(Base):
     user_note: Mapped[str | None] = mapped_column(
         Text,
         nullable=True
+    )
+
+    available_backdrops: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
+    current_backdrop: Mapped[str | None] = mapped_column(
+        String(MAX_BACKDROP_LENGTH),
+        nullable=True,
+        default=None,
     )
 
     story_cutoff_index: Mapped[int] = mapped_column(
@@ -218,6 +251,10 @@ class SessionCharacter(Base):
             f"pre_cutoff_memory_summary IS NULL OR length(pre_cutoff_memory_summary) <= {MAX_MEMORY_SUMMARY_BLOCK_LENGTH}",
             name="ck_session_character_pre_cutoff_memory_summary_length",
         ),
+        CheckConstraint(
+            f"current_emotion IS NULL OR length(current_emotion) <= {MAX_EMOTION_LENGTH}",
+            name="ck_session_character_current_emotion_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -237,6 +274,19 @@ class SessionCharacter(Base):
     status: Mapped[str] = mapped_column(
         String(MAX_CHARACTER_STATUS_LENGTH),
         nullable=False
+    )
+
+    available_emotions: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
+    current_emotion: Mapped[str | None] = mapped_column(
+        String(MAX_EMOTION_LENGTH),
+        nullable=True,
+        default=None,
     )
 
     memory_cutoff_index: Mapped[int] = mapped_column(
@@ -427,6 +477,10 @@ class SessionTurn(Base):
             f"length(event_summary) <= {MAX_TURN_EVENT_SUMMARY_LENGTH}",
             name="ck_session_turn_event_summary_length",
         ),
+        CheckConstraint(
+            f"backdrop IS NULL OR length(backdrop) <= {MAX_BACKDROP_LENGTH}",
+            name="ck_session_turn_backdrop_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -448,6 +502,12 @@ class SessionTurn(Base):
         nullable=False,
         default="",
         server_default="",
+    )
+
+    backdrop: Mapped[str | None] = mapped_column(
+        String(MAX_BACKDROP_LENGTH),
+        nullable=True,
+        default=None,
     )
 
     session_narrative_id: Mapped[int] = mapped_column(
@@ -499,6 +559,14 @@ class SessionDialogue(Base):
             """,
             name="ck_session_dialogue_speaker",
         ),
+        CheckConstraint(
+            "kind != 'Narration' OR emotion IS NULL",
+            name="ck_session_dialogue_emotion",
+        ),
+        CheckConstraint(
+            f"emotion IS NULL OR length(emotion) <= {MAX_EMOTION_LENGTH}",
+            name="ck_session_dialogue_emotion_length",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -518,6 +586,12 @@ class SessionDialogue(Base):
     kind: Mapped[DialogueType] = mapped_column(
         SQLEnum(DialogueType, validate_strings=True),
         nullable=False
+    )
+
+    emotion: Mapped[str | None] = mapped_column(
+        String(MAX_EMOTION_LENGTH),
+        nullable=True,
+        default=None,
     )
 
     # Use a deferred NO ACTION foreign key instead of RESTRICT.

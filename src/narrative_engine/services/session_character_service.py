@@ -34,7 +34,9 @@ class SessionCharacterService:
         session_narrative_id: int,
         name: str,
         background_description: str,
-        status: str
+        status: str,
+        available_emotions: list[str] | None = None,
+        current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
         """Add a character to an existing session narrative.
 
@@ -43,12 +45,18 @@ class SessionCharacterService:
             name: Character name (1-100 chars).
             background_description: Character backstory and traits.
             status: Current character state (<=500 chars).
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            current_emotion: Optional initial emotion/expression marker (<=30 chars).
         """
         data = SessionCharacterCreate(
             session_narrative_id=session_narrative_id,
             name=name,
             background_description=background_description,
-            status=status
+            status=status,
+            available_emotions=(
+                [] if available_emotions is None else list(available_emotions)
+            ),
+            current_emotion=current_emotion,
         )
 
         session_character = SessionCharacter(**data.model_dump())

@@ -20,6 +20,8 @@ from narrative_engine.exceptions import (
     InvalidOperationError, ExceedMaxRetriesError, ExternalServiceError,
 )
 from narrative_engine.domain.schemas.llm_io import (
+    BackdropOutput,
+    BackdropValidationPayload,
     StoryContentItem,
     StoryCreationResponse,
     CharacterUpdateResponse,
@@ -70,21 +72,53 @@ class StreamJsonParser:
         self.raw_response: list[str] = []
         self.in_string = False
         self.escaped = False
+        self._backdrop_emitted = False
 
         self.content_adapter = TypeAdapter(StoryContentItem)
         self.validation_context = validation_context
 
+    def _try_extract_backdrop(self, candidate_json: str) -> BackdropOutput | None:
+        """Parse and validate the top-level ``backdrop`` marker once it completes."""
+        try:
+            data = json.loads(candidate_json)
+        except json.JSONDecodeError as exc:
+            raise InvalidModelResponseError(
+                f"The model returned malformed JSON: {exc.msg} at character {exc.pos}."
+            ) from exc
+
+        if not isinstance(data, dict) or "backdrop" not in data:
+            return None
+
+        self._backdrop_emitted = True
+        try:
+            validated = BackdropValidationPayload.model_validate(
+                {"backdrop": data["backdrop"]},
+                context=self.validation_context,
+            )
+        except ValidationError as exc:
+            error_summary = "; ".join(
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                for err in exc.errors()
+            )
+            raise InvalidModelResponseError(
+                f"The model returned invalid story backdrop: {error_summary}"
+            ) from exc
+
+        if validated.backdrop is None:
+            return None
+        return BackdropOutput(backdrop=validated.backdrop)
+
     def stream_in(
         self,
         chunk: str,
-    ) -> Iterator[StoryContentItem]:
-        """Consume a streamed text chunk and yield any completed story content items.
+    ) -> Iterator[StoryContentItem | BackdropOutput]:
+        """Consume a streamed text chunk and yield any completed backdrop or story content items.
 
         Args:
             chunk: Next text fragment streamed from the LLM response.
 
         Raises:
-            InvalidModelResponseError: On malformed JSON or an invalid content item.
+            InvalidModelResponseError: On malformed JSON or an invalid backdrop/content item.
         """
         self.raw_response.append(chunk)
 
@@ -115,6 +149,19 @@ class StreamJsonParser:
                 self.stack.append(char)
                 continue
 
+            # Check top-level `backdrop` as soon as its root-object field ends with a comma.
+            if (
+                char == ","
+                and len(self.stack) == 1
+                and self.stack[0].startswith("{")
+                and not self._backdrop_emitted
+            ):
+                backdrop_item = self._try_extract_backdrop(self.stack[0] + "}")
+                if backdrop_item is not None:
+                    yield backdrop_item
+                self.stack[-1] += char
+                continue
+
             # Handle the end of an object or array.
             if char in {"}", "]"}:
                 if not self.stack:
@@ -135,6 +182,10 @@ class StreamJsonParser:
                 # Append the completed structure to its parent object or array.
                 if self.stack:
                     self.stack[-1] += popped
+                elif char == "}" and not self._backdrop_emitted:
+                    backdrop_item = self._try_extract_backdrop(popped)
+                    if backdrop_item is not None:
+                        yield backdrop_item
 
                 # Validate only nested objects, excluding the root object.
                 if char == "}" and self.stack:
@@ -991,9 +1042,14 @@ class LocalModelService:
                         if content is None:
                             continue
                         for item in parser.stream_in(content):
+                            item_type = (
+                                StreamQueueItemType.backdrop
+                                if isinstance(item, BackdropOutput)
+                                else StreamQueueItemType.content
+                            )
                             await task.stream_queue.put(
                                 StreamQueueItem(
-                                    type=StreamQueueItemType.content,
+                                    type=item_type,
                                     content=item
                                 )
                             )
