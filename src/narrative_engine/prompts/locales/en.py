@@ -39,6 +39,8 @@ EN_PROMPT_PACK = PromptPack(
         "the present inner state and behavioral direction shaped by their accumulated experiences. "
         "Follow each character's current status closely to drive their mood, speech tone, and "
         "actions in this turn.\n"
+        "Each character knows only what they directly witnessed or were told; portray them as "
+        "unaware of conversations or secrets from scenes they did not attend.\n"
         "If a User Note is provided, follow its instructions and guidelines."
     ),
     story_characters_header="===Characters' Current States===",

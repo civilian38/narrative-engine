@@ -959,13 +959,16 @@ def test_llama_server_startup_flags_and_tokenize_endpoint(tmp_path, monkeypatch)
     assert "-ctk" in q8_cmd and "q8_0" in q8_cmd and "-fa" in q8_cmd
     assert q8_cmd[q8_cmd.index("-np") + 1] == str(MAX_CONCURRENCY)
     assert q8_cmd[q8_cmd.index("-c") + 1] == str(4096 * MAX_CONCURRENCY)
-    assert "--reasoning" in q8_cmd and q8_cmd[q8_cmd.index("--reasoning") + 1] == "off"
+    assert "--reasoning" in q8_cmd and q8_cmd[q8_cmd.index("--reasoning") + 1] == "auto"
+    assert "--kv-unified" in q8_cmd
     assert str(fake_bin.parent) in q8_kwargs["env"]["LD_LIBRARY_PATH"]
 
     assert plain_cmd[0] == str(fake_bin)
     assert "-ctk" not in plain_cmd and "-fa" not in plain_cmd
     assert plain_cmd[plain_cmd.index("-np") + 1] == "2"
     assert plain_cmd[plain_cmd.index("-c") + 1] == str(4096 * 2)
+    assert "--reasoning" in plain_cmd and plain_cmd[plain_cmd.index("--reasoning") + 1] == "auto"
+    assert "--kv-unified" in plain_cmd
     assert str(fake_bin.parent) in plain_kwargs["env"]["LD_LIBRARY_PATH"]
 
 
@@ -1903,3 +1906,248 @@ def test_summary_batch_partial_failure_persists_successful_summaries_and_respect
     refreshed_bob = engine.get_session_character(bob.id)
     assert refreshed_bob.memory_cutoff_index == 2
     assert refreshed_bob.pre_cutoff_memory_summary == "Bob summary ok."
+
+
+def test_story_creation_thinking_budget_adapts_to_spare_unified_context(
+    engine,
+    monkeypatch,
+):
+    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    story = engine.create_session_narrative(template.id)
+    alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
+
+    patch_llama_server(monkeypatch)
+
+    def _run_case(
+        *,
+        n_ctx: int,
+        max_concurrency: int,
+        max_tokens: int,
+        prompt_token_count: int,
+    ) -> tuple[dict, dict]:
+        captured: dict[str, dict] = {}
+        tokenize_calls = 0
+
+        def fake_count_tokens(text: str) -> int:
+            nonlocal tokenize_calls
+            tokenize_calls += 1
+            return prompt_token_count
+
+        async def fake_create(**kwargs):
+            if kwargs.get("stream"):
+                captured["story"] = kwargs
+                payload = json.dumps(
+                    {
+                        "contents": [{"kind": "Narration", "content": "Fog rolls in."}],
+                        "event_summary": "Fog rolled in.",
+                        "new_world_situation": "Foggy.",
+                        "involved_character_ids": [alice.id],
+                    }
+                )
+                return make_stream([payload])
+
+            captured["character"] = kwargs
+            return make_completion(
+                json.dumps(
+                    {
+                        "new_memory": "Saw the fog.",
+                        "opinion_alter": {"alter_data": []},
+                        "new_status": "Watchful",
+                    }
+                )
+            )
+
+        service = local_model_service.LocalModelService(
+            database=engine.database,
+            model_path="unused.gguf",
+            n_gpu_layers=0,
+            n_ctx=n_ctx,
+            max_tokens=max_tokens,
+            max_concurrency=max_concurrency,
+        )
+        attach_fake_llm(service, create=fake_create, count_tokens=fake_count_tokens)
+
+        async def _noop_schedule_summaries(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(
+            service,
+            "_schedule_summaries_if_needed",
+            _noop_schedule_summaries,
+        )
+
+        async def _execute():
+            await service.start()
+            try:
+                stream_queue = await service.schedule_story_creation(story.id, "Look around.")
+                events = await _drain_stream(service, stream_queue)
+                await service.join_task_queue()
+                assert events[-1].type is StreamQueueItemType.done
+            finally:
+                await service.stop()
+
+        asyncio.run(_execute())
+        return captured["story"], captured["character"], tokenize_calls
+
+    # Case 1: Plenty of unified spare context -> thinking budget capped at max_tokens.
+    story_full, char_full, tok_full = _run_case(
+        n_ctx=32768,
+        max_concurrency=4,
+        max_tokens=4096,
+        prompt_token_count=2000,
+    )
+    assert tok_full == 1
+    assert story_full["max_tokens"] == 4096 + 4096
+    assert story_full["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert story_full["extra_body"]["thinking_budget_tokens"] == 4096
+    assert char_full["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_budget_tokens" not in char_full["extra_body"]
+
+    # Case 2: Single slot with partial spare context -> thinking budget shrunk to fit.
+    # safety_margin = max(512, int(8192 * 0.03)) = 512; available = 8192 - 512 - 2048 - 5000 = 632.
+    story_partial, _, tok_partial = _run_case(
+        n_ctx=8192,
+        max_concurrency=1,
+        max_tokens=2048,
+        prompt_token_count=5000,
+    )
+    assert tok_partial == 1
+    assert story_partial["max_tokens"] == 2048 + 632
+    assert story_partial["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert story_partial["extra_body"]["thinking_budget_tokens"] == 632
+
+    # Case 3: Prompt leaves no spare room -> thinking disabled and max_tokens preserved.
+    story_tight, _, tok_tight = _run_case(
+        n_ctx=8192,
+        max_concurrency=1,
+        max_tokens=2048,
+        prompt_token_count=6000,
+    )
+    assert tok_tight == 1
+    assert story_tight["max_tokens"] == 2048
+    assert story_tight["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_budget_tokens" not in story_tight["extra_body"]
+
+    # Case 4: Total KV pool smaller than max_tokens -> short-circuits without /tokenize,
+    # no negative budget, thinking disabled.
+    story_small, _, tok_small = _run_case(
+        n_ctx=128,
+        max_concurrency=2,
+        max_tokens=4096,
+        prompt_token_count=50,
+    )
+    assert tok_small == 0
+    assert story_small["max_tokens"] == 4096
+    assert story_small["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_budget_tokens" not in story_small["extra_body"]
+
+
+def test_story_creation_retries_when_stream_contains_only_reasoning_chunks(
+    engine,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    story = engine.create_session_narrative(template.id)
+
+    patch_llama_server(monkeypatch)
+    attempts = 0
+
+    async def reasoning_only_then_valid(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            async def reasoning_only_stream():
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=None, reasoning_content="Thinking..."),
+                            finish_reason="length",
+                        )
+                    ],
+                    usage=None,
+                )
+
+            return reasoning_only_stream()
+
+        payload = json.dumps(
+            {
+                "contents": [{"kind": "Narration", "content": "Recovered scene."}],
+                "event_summary": "Recovered.",
+                "new_world_situation": "Clear.",
+                "involved_character_ids": [],
+            }
+        )
+        return make_stream([payload])
+
+    service = local_model_service.LocalModelService(
+        database=engine.database,
+        model_path="unused.gguf",
+        n_gpu_layers=0,
+        n_ctx=32768,
+    )
+    attach_fake_llm(
+        service,
+        create=reasoning_only_then_valid,
+        count_tokens=lambda text: len(text.encode("utf-8")),
+    )
+
+    async def _execute():
+        await service.start()
+        try:
+            stream_queue = await service.schedule_story_creation(story.id, "Wait.")
+            events = await _drain_stream(service, stream_queue)
+            await service.join_task_queue()
+            return events
+        finally:
+            await service.stop()
+
+    events = asyncio.run(_execute())
+    assert attempts == 2
+    assert [e.type for e in events] == [
+        StreamQueueItemType.error_retry,
+        StreamQueueItemType.content,
+        StreamQueueItemType.done,
+    ]
+
+
+def test_engine_generate_structured_output_forwards_enable_thinking(tmp_path, monkeypatch):
+    from pydantic import BaseModel
+
+    class TagOutput(BaseModel):
+        tag: str
+
+    seen_extra_bodies: list[dict] = []
+
+    async def fake_create(**kwargs):
+        seen_extra_bodies.append(kwargs["extra_body"])
+        return make_completion('{"tag": "ok"}')
+
+    patch_llama_server(monkeypatch, create=fake_create)
+    monkeypatch.setattr(
+        "narrative_engine.engine.resolve_model_path",
+        lambda **kwargs: str(tmp_path / "test-model.gguf"),
+    )
+
+    async def _execute():
+        async with NarrativeEngine(
+            db_path=str(tmp_path / "thinking_toggle.db"),
+            repo_id="test/model",
+        ) as test_engine:
+            await test_engine.initialize()
+            default_res = await test_engine.generate_structured_output(
+                "Classify.",
+                TagOutput,
+            )
+            thinking_res = await test_engine.generate_structured_output(
+                "Classify carefully.",
+                TagOutput,
+                enable_thinking=True,
+            )
+            assert default_res == TagOutput(tag="ok")
+            assert thinking_res == TagOutput(tag="ok")
+
+    asyncio.run(_execute())
+    assert seen_extra_bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen_extra_bodies[1]["chat_template_kwargs"] == {"enable_thinking": True}

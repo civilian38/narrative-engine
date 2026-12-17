@@ -256,13 +256,11 @@ engine = NarrativeEngine(
     max_concurrency=4,
     # Enable flash attention + q8_0 KV-cache quantization (default: True).
     apply_kv_q8_quantization=True,
-    # Toggle llama-server --reasoning mode (default: False).
-    enable_thinking=False,
 )
 ```
 
-- **Parallel Batch Inference & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update and post-turn summary requests per batch and configures `llama-server` with `-np max_concurrency` and `-c (n_ctx * max_concurrency)` (default `131,072` total context tokens across 4 slots). `apply_kv_q8_quantization=True` (default) passes `-fa on -ctk q8_0 -ctv q8_0` to reduce KV-cache VRAM usage; lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs.
-- **Reasoning Mode**: `enable_thinking` (default `False`) passes `--reasoning on` or `--reasoning off` to `llama-server`.
+- **Parallel Batch Inference & KV-Cache Sizing**: `max_concurrency` (default `4`) caps concurrent character-update and post-turn summary requests per batch and configures `llama-server` with `-np max_concurrency`, `-c (n_ctx * max_concurrency)`, and `--kv-unified` (default `131,072` shared context tokens across 4 slots). `apply_kv_q8_quantization=True` (default) passes `-fa on -ctk q8_0 -ctv q8_0` to reduce KV-cache VRAM usage; lower `max_concurrency` (e.g. `1` or `2`) on memory-constrained GPUs.
+- **Reasoning Mode**: `llama-server` starts with `--reasoning auto`. During single-slot story creation, reasoning is enabled automatically via `chat_template_kwargs={"enable_thinking": True}` with `thinking_budget_tokens` bounded by the remaining unified KV-cache context (up to `max_tokens`) and disabled automatically when no spare context remains. Character updates, compaction summaries, and ad-hoc `generate_structured_output()` calls default to `enable_thinking=False` (and `generate_structured_output()` accepts `enable_thinking=True` per call).
 
 - **Selecting a GGUF file**: If the repository contains exactly one `.gguf` file, `model_filename` can be omitted. If it contains multiple GGUF files, specify `model_filename` explicitly to avoid ambiguity.
 - **Authentication**: Public repositories download without credentials. For gated or private repositories, configure your Hugging Face token in the environment (e.g. `HF_TOKEN`) before calling `await engine.initialize()`.
