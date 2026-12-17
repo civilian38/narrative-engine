@@ -173,8 +173,8 @@ class StreamJsonParser:
         """Validate and return the buffered story response.
 
         Raises:
-            InvalidModelResponseError: If the JSON document is incomplete.
-            InvalidOperationError: If no chunks were received.
+            InvalidModelResponseError: If the JSON document is incomplete or no
+                content chunks were received (e.g., reasoning-only output).
             pydantic.ValidationError: If the document fails schema validation.
         """
         if self.stack or self.in_string:
@@ -183,8 +183,8 @@ class StreamJsonParser:
             )
 
         if not self.raw_response:
-            raise InvalidOperationError(
-                "chunk response not executed"
+            raise InvalidModelResponseError(
+                "The model response contained no JSON content."
             )
 
         return StoryCreationResponse.model_validate_json(
@@ -264,6 +264,7 @@ class GeneralTask(LLMTask):
     max_tokens: int | None = None
     temperature: float | None = None
     repeat_penalty: float | None = None
+    enable_thinking: bool = False
 
     async def fail(self, exc: Exception) -> None:
         """Propagate ``exc`` to the awaiting future if it is not yet resolved.
@@ -310,9 +311,12 @@ class SummaryTask(QueueTask):
 class LocalModelService:
     """Run local GGUF inference via a priority worker queue with atomic DB commits.
 
-    Streams story items as they arrive, runs involved character updates and
-    post-turn compaction summaries concurrently up to ``max_concurrency``, and
-    commits all turn and character changes together after validation.
+    Launches ``llama-server`` with ``--reasoning auto`` and ``--kv-unified`` over a
+    shared ``n_ctx * max_concurrency`` KV-cache pool. Story creation runs solo on the
+    worker and automatically enables bounded reasoning when spare context remains
+    beyond the prompt, safety margin, and output limit; involved character updates
+    and post-turn compaction summaries run concurrently up to ``max_concurrency``
+    with reasoning disabled and commit atomically after validation.
     """
 
     def __init__(
@@ -322,7 +326,6 @@ class LocalModelService:
         n_gpu_layers: int,
         n_ctx: int,
         apply_kv_q8_quantization: bool = True,
-        enable_thinking: bool = False,
         max_tokens: int = MAX_TOKENS,
         max_concurrency: int = MAX_CONCURRENCY,
         verbose: bool = False,
@@ -339,16 +342,20 @@ class LocalModelService:
             database: Active :class:`Database` instance.
             model_path: Local filesystem path to the resolved ``.gguf`` model.
             n_gpu_layers: Number of model layers offloaded to GPU (``-1`` for all).
-            n_ctx: Per-slot context window size in tokens.
+            n_ctx: Per-slot context window size in tokens. Combined with
+                ``max_concurrency`` to size the unified ``llama-server`` KV cache
+                (``-c n_ctx * max_concurrency --kv-unified``).
             apply_kv_q8_quantization: Whether to enable flash attention and ``q8_0`` KV quantization.
-            enable_thinking: Whether to pass ``--reasoning on`` to ``llama-server``.
-            max_tokens: Default maximum tokens generated per LLM call.
+            max_tokens: Default maximum output tokens generated per LLM call (also
+                caps the extra thinking token budget for story creation).
             max_concurrency: Positive integer capping concurrent requests and server slots.
             verbose: Whether to forward ``llama-server`` stderr lines to the logger.
             temperature: Default sampling temperature.
             repeat_penalty: Default repetition penalty.
             language: Optional built-in prompt language code.
             prompt_pack: Optional custom :class:`PromptPack` taking precedence over ``language``.
+            bin_dir: Optional directory for caching the ``llama-server`` binary.
+            llama_server_path: Optional explicit path to an existing ``llama-server`` executable.
         """
         if (
             isinstance(max_concurrency, bool)
@@ -368,7 +375,6 @@ class LocalModelService:
         self.task_queue: asyncio.PriorityQueue[QueueTask] = asyncio.PriorityQueue()
 
         self._apply_kv_q8_quantization = apply_kv_q8_quantization
-        self._enable_thinking = enable_thinking
         self.port = find_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.client = AsyncOpenAI(
@@ -470,7 +476,7 @@ class LocalModelService:
         return self.count_tokens
 
     async def _start_server(self) -> None:
-        """Ensure ``llama-server`` is installed, spawn it, and wait until healthy."""
+        """Ensure ``llama-server`` is installed, spawn it with unified KV and auto reasoning, and wait until healthy."""
         if self._server_proc is not None and self._server_proc.returncode is None:
             return
 
@@ -502,7 +508,8 @@ class LocalModelService:
             "--port", str(self.port),
             "-np", str(self.max_concurrency),
             "-c", str(self.n_ctx * self.max_concurrency),
-            "--reasoning", "on" if self._enable_thinking else "off",
+            "--reasoning", "auto",
+            "--kv-unified",
         ]
         if self._apply_kv_q8_quantization:
             cmd.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
@@ -575,6 +582,7 @@ class LocalModelService:
         repeat_penalty: float | None = None,
         max_retries: int = 3,
         validation_context: Any | None = None,
+        enable_thinking: bool = False,
     ) -> T:
         """Execute a schema-constrained LLM completion with automatic validation retries.
 
@@ -586,6 +594,8 @@ class LocalModelService:
             repeat_penalty: Optional repetition penalty override.
             max_retries: Maximum validation retry attempts after the initial call.
             validation_context: Optional context dictionary passed to Pydantic validation.
+            enable_thinking: Whether to enable per-request reasoning via
+                ``chat_template_kwargs`` (defaults to ``False``).
         """
         error_history = ""
         for retry_count in range(max_retries + 1):
@@ -604,7 +614,10 @@ class LocalModelService:
                 extra_body={
                     "repeat_penalty": (
                         self.repeat_penalty if repeat_penalty is None else repeat_penalty
-                    )
+                    ),
+                    "chat_template_kwargs": {
+                        "enable_thinking": enable_thinking
+                    }
                 },
             )
             response_text = response.choices[0].message.content or ""
@@ -831,6 +844,31 @@ class LocalModelService:
 
         return stream_queue
 
+    async def _compute_story_thinking_budget(self, prompt: str) -> int:
+        """Compute the thinking token budget available for a solo story-creation request.
+
+        Because ``llama-server`` runs with ``--kv-unified`` over a shared KV pool of
+        ``n_ctx * max_concurrency`` tokens and story creation runs alone on the
+        worker, any context left after reserving the prompt, context safety margin,
+        and ``max_tokens`` for JSON output can be used for thinking (capped at
+        ``max_tokens``). Returns ``0`` when no spare context remains.
+
+        Args:
+            prompt: Full user prompt sent to the model, including any retry feedback.
+        """
+        total_ctx = self.n_ctx * self.max_concurrency
+        safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
+            self.n_ctx
+        )
+        # Short-circuit before calling /tokenize if the pool cannot even fit output + margin.
+        max_possible_budget = total_ctx - safety_margin - self.max_tokens
+        if max_possible_budget <= 0:
+            return 0
+
+        prompt_tokens = await asyncio.to_thread(self.count_tokens, prompt)
+        available_tokens = max_possible_budget - prompt_tokens
+        return max(0, min(available_tokens, self.max_tokens))
+
     async def schedule_general_task[T: BaseModel](
             self,
             user_input: str,
@@ -840,6 +878,7 @@ class LocalModelService:
             repeat_penalty: float | None = None,
             max_retries: int = 3,
             validation_context: Any | None = None,
+            enable_thinking: bool = False,
     ) -> T:
         """Enqueue an ad-hoc structured generation task and await its validated result.
 
@@ -851,6 +890,8 @@ class LocalModelService:
             repeat_penalty: Optional repetition penalty override.
             max_retries: Maximum validation retry attempts.
             validation_context: Optional context dictionary passed to Pydantic validation.
+            enable_thinking: Whether to enable per-request reasoning via
+                ``chat_template_kwargs`` (defaults to ``False``).
         """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
@@ -867,6 +908,7 @@ class LocalModelService:
                 max_tokens=max_tokens,
                 temperature=temperature,
                 repeat_penalty=repeat_penalty,
+                enable_thinking=enable_thinking,
             )
         )
 
@@ -911,10 +953,23 @@ class LocalModelService:
 
             try:
                 parser = StreamJsonParser(task.validation_context)
+                full_prompt = task.prompt + task.error_history
+                # Enable bounded thinking only when the unified KV cache has spare
+                # room beyond the prompt, safety margin, and JSON output allowance.
+                thinking_budget = await self._compute_story_thinking_budget(full_prompt)
+                enable_thinking = thinking_budget > 0
+                extra_body: dict[str, Any] = {
+                    "repeat_penalty": self.repeat_penalty,
+                    "chat_template_kwargs": {
+                        "enable_thinking": enable_thinking,
+                    },
+                }
+                if enable_thinking:
+                    extra_body["thinking_budget_tokens"] = thinking_budget
 
                 stream = await self.client.chat.completions.create(
                     model="local-model",
-                    messages=[{"role": "user", "content": task.prompt + task.error_history}],
+                    messages=[{"role": "user", "content": full_prompt}],
                     response_format={
                         "type": "json_schema",
                         "json_schema": {
@@ -922,9 +977,9 @@ class LocalModelService:
                             "schema": task.response_model.model_json_schema(),
                         },
                     },
-                    max_tokens=self.max_tokens,
+                    max_tokens=self.max_tokens + thinking_budget,
                     temperature=self.temperature,
-                    extra_body={"repeat_penalty": self.repeat_penalty},
+                    extra_body=extra_body,
                     stream=True,
                 )
 
@@ -1079,6 +1134,7 @@ class LocalModelService:
                 repeat_penalty=repeat_penalty,
                 max_retries=task.max_retries,
                 validation_context=task.validation_context,
+                enable_thinking=task.enable_thinking,
             )
 
             if not task.future.done():

@@ -88,7 +88,6 @@ class NarrativeEngine:
         max_concurrency: int | None = None,
         max_tokens: int | None = None,
         apply_kv_q8_quantization: bool = True,
-        enable_thinking: bool = False,
         verbose: bool = False,
         language: str = DEFAULT_LANGUAGE,
         prompt_pack: PromptPack | None = None,
@@ -120,11 +119,14 @@ class NarrativeEngine:
             n_ctx: Per-slot context window size in tokens (defaults to ``N_CTX``).
             max_concurrency: Positive integer capping concurrent character-update and
                 compaction requests as well as parallel ``llama-server`` slots
-                (defaults to ``MAX_CONCURRENCY``; total KV-cache is ``n_ctx * max_concurrency``).
-            max_tokens: Maximum tokens generated per LLM response (defaults to ``MAX_TOKENS``).
+                (defaults to ``MAX_CONCURRENCY``; total unified KV-cache is
+                ``n_ctx * max_concurrency`` via ``--kv-unified``, and unused capacity
+                during single-slot story creation funds an automatic thinking budget).
+            max_tokens: Maximum output tokens generated per LLM response (defaults to
+                ``MAX_TOKENS``; also caps the additional thinking token budget allocated
+                to story creation when spare context is available).
             apply_kv_q8_quantization: Whether to enable flash attention and ``q8_0``
                 KV-cache quantization in ``llama-server``.
-            enable_thinking: Whether to enable ``llama-server`` reasoning mode.
             verbose: Whether to forward ``llama-server`` stderr lines to the logger.
             language: Built-in prompt language code (default ``"en"``).
             prompt_pack: Optional custom :class:`PromptPack` overriding ``language``.
@@ -175,7 +177,6 @@ class NarrativeEngine:
             n_gpu_layers=n_gpu_layers,
             n_ctx=N_CTX if n_ctx is None else n_ctx,
             apply_kv_q8_quantization=apply_kv_q8_quantization,
-            enable_thinking=enable_thinking,
             max_tokens=MAX_TOKENS if max_tokens is None else max_tokens,
             max_concurrency=MAX_CONCURRENCY if max_concurrency is None else max_concurrency,
             verbose=verbose,
@@ -1052,6 +1053,8 @@ class NarrativeEngine:
     ) -> AsyncIterator[StreamQueueItem]:
         """Stream a story turn from the background LLM worker (requires :meth:`initialize`).
 
+        Automatically enables bounded reasoning when the unified KV cache has spare
+        context beyond the prompt, safety margin, and ``max_tokens`` output limit.
         Yields provisional ``content`` items, ``error_retry`` notices, and a
         terminal ``done`` (turn, world situation, and involved character updates
         committed atomically) or ``error_fail`` (nothing persisted) event.
@@ -1074,6 +1077,7 @@ class NarrativeEngine:
         repeat_penalty: float | None = None,
         max_retries: int = 3,
         validation_context: Any | None = None,
+        enable_thinking: bool = False,
     ) -> T:
         """Run a schema-constrained local LLM call via the worker (requires :meth:`initialize`) without DB persistence.
 
@@ -1087,6 +1091,8 @@ class NarrativeEngine:
             repeat_penalty: Optional repetition penalty override.
             max_retries: Maximum number of validation retries after the initial attempt.
             validation_context: Optional context dictionary passed to Pydantic validation.
+            enable_thinking: Whether to enable per-request reasoning via
+                ``chat_template_kwargs`` (defaults to ``False``).
 
         Raises:
             ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
@@ -1099,4 +1105,5 @@ class NarrativeEngine:
             repeat_penalty=repeat_penalty,
             max_retries=max_retries,
             validation_context=validation_context,
+            enable_thinking=enable_thinking,
         )
