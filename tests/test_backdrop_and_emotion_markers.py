@@ -33,6 +33,28 @@ def test_public_exports_include_backdrop_output_and_stream_type():
     assert StreamQueueItemType.backdrop.value == "backdrop"
 
 
+def test_story_and_dialogue_json_schema_require_markers_in_declaration_order():
+    story_schema = StoryCreationResponse.model_json_schema()
+    assert story_schema["required"] == [
+        "backdrop",
+        "contents",
+        "event_summary",
+        "new_world_situation",
+        "involved_character_ids",
+    ]
+    assert "default" not in story_schema["properties"]["backdrop"]
+
+    dialogue_schema = story_schema["$defs"]["DialogueOutput"]
+    assert dialogue_schema["required"] == [
+        "kind",
+        "speaker_name",
+        "speaker_id",
+        "emotion",
+        "content",
+    ]
+    assert "default" not in dialogue_schema["properties"]["emotion"]
+
+
 def test_template_and_session_marker_crud_and_cloning(engine):
     # Defaults are empty lists / None.
     plain_template = engine.create_template_narrative("Plain", "World", "Start")

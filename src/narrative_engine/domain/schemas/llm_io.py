@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from enum import Enum
 
 from pydantic import (
@@ -239,8 +239,32 @@ class NarrationOutput(BaseModel):
     content: str = Field(description="Narration text.")
 
 
+def _require_schema_fields(*field_names: str):
+    """Ensure nullable fields with Python defaults stay required and ordered in JSON Schema.
+
+    ``llama-server``'s JSON-schema-to-GBNF compiler emits ``required`` properties first
+    and moves optional properties to the end (allowing the model to omit them).
+    Marking ``backdrop`` and ``emotion`` as required in the exported schema guarantees
+    ``backdrop`` is generated before ``contents`` and ``emotion`` is generated before
+    ``content`` without omission (using ``null`` when no markers are configured).
+    """
+
+    def _patch_schema(schema: dict[str, Any]) -> None:
+        properties = schema.get("properties", {})
+        required_set = set(schema.get("required", [])) | set(field_names)
+        schema["required"] = [name for name in properties if name in required_set]
+        for name in field_names:
+            if name in properties:
+                properties[name].pop("default", None)
+
+    return _patch_schema
+
+
 class DialogueOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=_require_schema_fields("emotion"),
+    )
 
     kind: Literal["Dialogue"]
     speaker_name: str = Field(description="Speaking character's name.")
@@ -291,7 +315,10 @@ StoryContentItem = Annotated[
 
 
 class StoryCreationResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=_require_schema_fields("backdrop"),
+    )
 
     backdrop: str | None = Field(
         default=None,
