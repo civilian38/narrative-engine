@@ -13,6 +13,12 @@ from narrative_engine.domain.schemas.session_character import (
     SessionCharacterList,
     SessionCharacterRetrieve,
 )
+from narrative_engine.domain.schemas.session_character_background import (
+    SessionCharacterBackgroundList,
+    SessionCharacterBackgroundRetrieve,
+    SessionCharacterBackgroundTransitionList,
+    SessionCharacterBackgroundTransitionRetrieve,
+)
 from narrative_engine.domain.schemas.session_character_memory import (
     SessionCharacterMemoryList,
     SessionCharacterMemoryRetrieve,
@@ -42,6 +48,17 @@ from narrative_engine.domain.schemas.session_turn import (
 from narrative_engine.domain.schemas.template_character import (
     TemplateCharacterList,
     TemplateCharacterRetrieve,
+)
+from narrative_engine.domain.schemas.template_character_background import (
+    TemplateCharacterBackgroundGraphBuilder,
+    TemplateCharacterBackgroundGraphResult,
+    TemplateCharacterBackgroundGraphSpec,
+    TemplateCharacterBackgroundList,
+    TemplateCharacterBackgroundNodeSpec,
+    TemplateCharacterBackgroundRetrieve,
+    TemplateCharacterBackgroundTransitionList,
+    TemplateCharacterBackgroundTransitionRetrieve,
+    TemplateCharacterBackgroundTransitionSpec,
 )
 from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeList,
@@ -97,6 +114,10 @@ __all__ = [
     "PromptBuilder",
     "PromptPack",
     "ResourceNotFoundError",
+    "SessionCharacterBackgroundList",
+    "SessionCharacterBackgroundRetrieve",
+    "SessionCharacterBackgroundTransitionList",
+    "SessionCharacterBackgroundTransitionRetrieve",
     "SessionCharacterList",
     "SessionCharacterMemoryList",
     "SessionCharacterMemoryRetrieve",
@@ -116,6 +137,15 @@ __all__ = [
     "StoryContentItem",
     "StreamQueueItem",
     "StreamQueueItemType",
+    "TemplateCharacterBackgroundGraphBuilder",
+    "TemplateCharacterBackgroundGraphResult",
+    "TemplateCharacterBackgroundGraphSpec",
+    "TemplateCharacterBackgroundList",
+    "TemplateCharacterBackgroundNodeSpec",
+    "TemplateCharacterBackgroundRetrieve",
+    "TemplateCharacterBackgroundTransitionList",
+    "TemplateCharacterBackgroundTransitionRetrieve",
+    "TemplateCharacterBackgroundTransitionSpec",
     "TemplateCharacterList",
     "TemplateCharacterRetrieve",
     "TemplateNarrativeBackgroundGraphBuilder",

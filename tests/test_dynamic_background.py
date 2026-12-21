@@ -473,7 +473,7 @@ def test_llm_service_reads_current_session_background_text_and_records_turn_back
         .build(),
     )
     assert graph.initial_background_id is not None
-    engine.create_template_character(template.id, "Mira", "Cartographer", "Alert")
+    engine.create_template_character_with_background(template.id, "Mira", "Cartographer", "Alert")
     story = engine.create_session_narrative(template.id)
     mira = story.session_characters[0]
 

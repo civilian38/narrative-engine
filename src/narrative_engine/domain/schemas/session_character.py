@@ -11,6 +11,7 @@ from narrative_engine.config import (
     MAX_EMOTION_LENGTH,
     MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
 )
+from .session_character_background import SessionCharacterBackgroundList
 from .session_character_memory import SessionCharacterMemoryCharacterList
 from .session_character_opinion import (
     SessionCharacterOpinionToOthers,
@@ -49,7 +50,6 @@ def _normalize_optional_emotion(value: str | None) -> str | None:
 
 class SessionCharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    background_description: str
     status: str = Field(max_length=MAX_CHARACTER_STATUS_LENGTH)
     available_emotions: list[str] = Field(default_factory=list)
     current_emotion: str | None = Field(default=None, max_length=MAX_EMOTION_LENGTH)
@@ -79,7 +79,6 @@ class SessionCharacterUpdate(BaseModel):
         min_length=1,
         max_length=100,
     )
-    background_description: str | None = None
     status: str | None = Field(
         default=None,
         max_length=MAX_CHARACTER_STATUS_LENGTH,
@@ -89,7 +88,6 @@ class SessionCharacterUpdate(BaseModel):
 
     @field_validator(
         "name",
-        "background_description",
         "status",
         "available_emotions",
     )
@@ -140,6 +138,8 @@ class SessionCharacterRetrieve(SessionCharacterBase):
 
     id: int
     session_narrative_id: int
+    background_id: int
+    background: SessionCharacterBackgroundList
     memory_cutoff_index: int = Field(default=0, ge=0)
     pre_cutoff_memory_summary: str | None = Field(
         default=None,
@@ -164,7 +164,8 @@ class SessionCharacterList(BaseModel):
 
     id: int
     name: str
-    background_description: str
+    background_id: int
+    background: SessionCharacterBackgroundList
     status: str
     available_emotions: list[str] = Field(default_factory=list)
     current_emotion: str | None = None

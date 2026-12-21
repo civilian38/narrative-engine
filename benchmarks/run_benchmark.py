@@ -781,10 +781,10 @@ def seed_scenario_pack(
         template_description=pack.template_description,
     )
     for char in pack.characters:
-        engine.create_template_character(
+        engine.create_template_character_with_background(
             template_narrative_id=template.id,
             name=char.name,
-            background_description=char.background_description,
+            initial_background=char.background_description,
             initial_status=char.initial_status,
         )
 

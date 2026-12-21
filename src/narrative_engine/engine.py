@@ -12,6 +12,12 @@ from narrative_engine.domain.schemas.session_character import (
     SessionCharacterRetrieve,
     SessionCharacterList,
 )
+from narrative_engine.domain.schemas.session_character_background import (
+    SessionCharacterBackgroundList,
+    SessionCharacterBackgroundRetrieve,
+    SessionCharacterBackgroundTransitionList,
+    SessionCharacterBackgroundTransitionRetrieve,
+)
 from narrative_engine.domain.schemas.session_character_opinion import SessionCharacterOpinionRetrieve, \
     SessionCharacterOpinionList
 from narrative_engine.domain.schemas.session_character_memory import (
@@ -27,6 +33,9 @@ from narrative_engine.services.local_model_service import (
 from narrative_engine.services.session_character_opinion_service import SessionCharacterOpinionService
 from narrative_engine.services.session_character_memory_service import SessionCharacterMemoryService
 from narrative_engine.services.session_character_service import SessionCharacterService
+from narrative_engine.services.session_character_background_service import (
+    SessionCharacterBackgroundService,
+)
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeRetrieve,
@@ -46,6 +55,16 @@ from narrative_engine.domain.schemas.template_character import (
     TemplateCharacterRetrieve,
     TemplateCharacterList,
 )
+from narrative_engine.domain.schemas.template_character_background import (
+    TemplateCharacterBackgroundGraphResult,
+    TemplateCharacterBackgroundGraphSpec,
+    TemplateCharacterBackgroundList,
+    TemplateCharacterBackgroundNodeSpec,
+    TemplateCharacterBackgroundRetrieve,
+    TemplateCharacterBackgroundTransitionList,
+    TemplateCharacterBackgroundTransitionRetrieve,
+    TemplateCharacterBackgroundTransitionSpec,
+)
 from narrative_engine.domain.schemas.session_narrative import (
     SessionNarrativeRetrieve,
     SessionNarrativeList,
@@ -64,6 +83,9 @@ from narrative_engine.services.template_narrative_background_service import (
 )
 from narrative_engine.services.template_character_service import (
     TemplateCharacterService,
+)
+from narrative_engine.services.template_character_background_service import (
+    TemplateCharacterBackgroundService,
 )
 from narrative_engine.services.session_narrative_service import (
     SessionNarrativeService,
@@ -189,9 +211,11 @@ class NarrativeEngine:
         self.template_narrative_service = TemplateNarrativeService(self.database)
         self.template_narrative_background_service = TemplateNarrativeBackgroundService(self.database)
         self.template_character_service = TemplateCharacterService(self.database)
+        self.template_character_background_service = TemplateCharacterBackgroundService(self.database)
         self.session_narrative_service = SessionNarrativeService(self.database)
         self.session_narrative_background_service = SessionNarrativeBackgroundService(self.database)
         self.session_character_service = SessionCharacterService(self.database)
+        self.session_character_background_service = SessionCharacterBackgroundService(self.database)
         self.session_character_opinion_service = SessionCharacterOpinionService(self.database)
         self.session_character_memory_service = SessionCharacterMemoryService(self.database)
         self.session_turn_service = SessionTurnService(self.database)
@@ -528,16 +552,19 @@ class NarrativeEngine:
         self,
         template_narrative_id: int,
         name: str,
-        background_description: str,
         initial_status: str,
         available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
-        """Create a character template under a narrative template.
+        """Create a character template without initial backgrounds.
+
+        Attach backgrounds and transitions via :meth:`create_template_character_background_graph`
+        or :meth:`create_template_character_background` (setting ``initial_background_id``) before
+        creating sessions from the parent template. For single-background characters, see
+        :meth:`create_template_character_with_background`.
 
         Args:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             name: Character name (1-100 chars).
-            background_description: Character backstory and traits.
             initial_status: Starting character state (<=500 chars).
             available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
 
@@ -548,7 +575,35 @@ class NarrativeEngine:
         return self.template_character_service.create(
             template_narrative_id=template_narrative_id,
             name=name,
-            background_description=background_description,
+            initial_status=initial_status,
+            available_emotions=available_emotions,
+        )
+
+    def create_template_character_with_background(
+        self,
+        template_narrative_id: int,
+        name: str,
+        initial_background: str,
+        initial_status: str,
+        available_emotions: list[str] | None = None,
+    ) -> TemplateCharacterRetrieve:
+        """Atomically create a character template together with its initial background state.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            name: Character name (1-100 chars).
+            initial_background: Initial character background description (1-1000 chars).
+            initial_status: Starting character state (<=500 chars).
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
+            sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does not exist.
+        """
+        return self.template_character_service.create_with_background(
+            template_narrative_id=template_narrative_id,
+            name=name,
+            initial_background=initial_background,
             initial_status=initial_status,
             available_emotions=available_emotions,
         )
@@ -557,7 +612,7 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateCharacterRetrieve:
-        """Return a character template by ID.
+        """Return a character template by ID with its backgrounds.
 
         Args:
             resource_id: Primary key of the ``TemplateCharacter``.
@@ -587,11 +642,13 @@ class NarrativeEngine:
 
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to update.
-            **kwargs: Updatable fields: ``name`` (1-100 chars), ``background_description``,
-                ``initial_status`` (<=500 chars), ``available_emotions`` (``list[str]``, each <=30 chars); none nullable.
+            **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_status`` (<=500 chars),
+                ``available_emotions`` (``list[str]``, each <=30 chars),
+                ``initial_background_id`` (positive int belonging to this character template); none nullable.
 
         Raises:
-            ResourceNotFoundError: If ``resource_id`` does not exist.
+            ResourceNotFoundError: If the character template or ``initial_background_id`` does not exist.
+            InvalidOperationError: If ``initial_background_id`` belongs to another character template.
             pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.template_character_service.update(
@@ -602,7 +659,7 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a character template without affecting cloned session characters.
+        """Delete a character template and its template backgrounds without affecting cloned session characters.
 
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to delete.
@@ -611,6 +668,153 @@ class NarrativeEngine:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.template_character_service.delete(resource_id)
+
+    # Template character backgrounds & transitions
+
+    def create_template_character_background_graph(
+        self,
+        template_character_id: int,
+        graph: TemplateCharacterBackgroundGraphSpec | None = None,
+        *,
+        backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
+        transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
+        initial_key: str | None = None,
+    ) -> TemplateCharacterBackgroundGraphResult:
+        """Atomically create multiple background states and directed transitions for a character template.
+
+        Pass either a :class:`TemplateCharacterBackgroundGraphSpec` (e.g. built via
+        ``TemplateCharacterBackgroundGraphSpec.builder()``) or ``backgrounds`` / ``transitions`` /
+        ``initial_key`` keyword arguments.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec`.
+            backgrounds: Sequence of :class:`TemplateCharacterBackgroundNodeSpec` or matching dicts.
+            transitions: Optional sequence of :class:`TemplateCharacterBackgroundTransitionSpec` or matching dicts.
+            initial_key: Optional node key to set as ``TemplateCharacter.initial_background_id``.
+
+        Raises:
+            ResourceNotFoundError: If ``template_character_id`` does not exist.
+            InvalidOperationError: If arguments are missing or ambiguous.
+            pydantic.ValidationError: If any node, key, condition, or transition fails validation.
+        """
+        return self.template_character_background_service.create_graph(
+            template_character_id=template_character_id,
+            graph=graph,
+            backgrounds=backgrounds,
+            transitions=transitions,
+            initial_key=initial_key,
+        )
+
+    def create_template_character_background(
+        self,
+        template_character_id: int,
+        background: str,
+        *,
+        set_as_initial: bool = False,
+    ) -> TemplateCharacterBackgroundRetrieve:
+        """Create a single background state under a character template.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            background: Character background description (1-1000 chars).
+            set_as_initial: When ``True``, assigns this background as the character template's
+                ``initial_background_id``.
+        """
+        return self.template_character_background_service.create(
+            template_character_id=template_character_id,
+            background=background,
+            set_as_initial=set_as_initial,
+        )
+
+    def get_template_character_background(
+        self,
+        resource_id: int,
+    ) -> TemplateCharacterBackgroundRetrieve:
+        """Return a template character background with its outgoing and incoming transitions."""
+        return self.template_character_background_service.get(resource_id)
+
+    def list_template_character_backgrounds(
+        self,
+        template_character_id: int | None = None,
+        search_term: str | None = None,
+    ) -> list[TemplateCharacterBackgroundList]:
+        """List template character backgrounds ordered by ID."""
+        return self.template_character_background_service.list(
+            template_character_id=template_character_id,
+            search_term=search_term,
+        )
+
+    def update_template_character_background(
+        self,
+        resource_id: int,
+        **kwargs,
+    ) -> TemplateCharacterBackgroundRetrieve:
+        """Partially update a template character background (does not mutate existing session snapshots)."""
+        return self.template_character_background_service.update(resource_id, **kwargs)
+
+    def delete_template_character_background(
+        self,
+        resource_id: int,
+    ) -> None:
+        """Delete a template character background and cascade its transitions.
+
+        Blocked if currently referenced as ``TemplateCharacter.initial_background_id``.
+        """
+        self.template_character_background_service.delete(resource_id)
+
+    def create_template_character_background_transition(
+        self,
+        template_character_id: int,
+        from_background_id: int,
+        to_background_id: int,
+        condition: str,
+    ) -> TemplateCharacterBackgroundTransitionRetrieve:
+        """Create a directed transition between two backgrounds within the same character template."""
+        return self.template_character_background_service.create_transition(
+            template_character_id=template_character_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+            condition=condition,
+        )
+
+    def get_template_character_background_transition(
+        self,
+        resource_id: int,
+    ) -> TemplateCharacterBackgroundTransitionRetrieve:
+        """Return a template character background transition by ID."""
+        return self.template_character_background_service.get_transition(resource_id)
+
+    def list_template_character_background_transitions(
+        self,
+        template_character_id: int,
+        from_background_id: int | None = None,
+        to_background_id: int | None = None,
+    ) -> list[TemplateCharacterBackgroundTransitionList]:
+        """List background transitions for a character template ordered by ID."""
+        return self.template_character_background_service.list_transitions(
+            template_character_id=template_character_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+        )
+
+    def update_template_character_background_transition(
+        self,
+        resource_id: int,
+        **kwargs,
+    ) -> TemplateCharacterBackgroundTransitionRetrieve:
+        """Partially update a template character background transition condition."""
+        return self.template_character_background_service.update_transition(
+            resource_id,
+            **kwargs,
+        )
+
+    def delete_template_character_background_transition(
+        self,
+        resource_id: int,
+    ) -> None:
+        """Delete a template character background transition by ID."""
+        self.template_character_background_service.delete_transition(resource_id)
 
     # Session narratives
 
@@ -781,17 +985,25 @@ class NarrativeEngine:
         self,
         session_narrative_id: int,
         name: str,
-        background_description: str,
+        initial_background: str,
         status: str,
         available_emotions: list[str] | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
-        """Add a character to an existing session narrative.
+        """Add a character with a single immutable background snapshot to an existing session.
+
+        Use this method when introducing a mid-session character that only needs a single
+        static background description. If the newly added session character needs multiple
+        dynamic background states and transition conditions, use
+        :meth:`create_session_character_with_background_graph` instead.
+
+        The created ``SessionCharacterBackground`` is a read-only snapshot and cannot be
+        modified via :meth:`update_session_character`.
 
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             name: Character name (1-100 chars).
-            background_description: Character backstory and traits.
+            initial_background: Initial character background description (1-1000 chars).
             status: Current character state (<=500 chars).
             available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
@@ -803,14 +1015,69 @@ class NarrativeEngine:
         return self.session_character_service.create(
             session_narrative_id=session_narrative_id,
             name=name,
-            background_description=background_description,
+            initial_background=initial_background,
             status=status,
             available_emotions=available_emotions,
             current_emotion=current_emotion,
         )
 
+    def create_session_character_with_background_graph(
+        self,
+        session_narrative_id: int,
+        name: str,
+        status: str,
+        graph: TemplateCharacterBackgroundGraphSpec | None = None,
+        *,
+        backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
+        transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
+        initial_key: str | None = None,
+        available_emotions: list[str] | None = None,
+        current_emotion: str | None = None,
+    ) -> SessionCharacterRetrieve:
+        """Atomically add a character with a multi-state dynamic background graph to an existing session.
+
+        Use this method when spawning a mid-story NPC or session-only character that needs
+        multiple background states and transition conditions rather than a single static
+        background (for single-background characters, use :meth:`create_session_character`).
+
+        Pass either a pre-built ``graph`` (:class:`TemplateCharacterBackgroundGraphSpec`, e.g. via
+        ``TemplateCharacterBackgroundGraphSpec.builder().add_background(..., is_initial=True)...build()``)
+        or ``backgrounds`` / ``transitions`` / ``initial_key`` keyword arguments. ``initial_key``
+        (or ``is_initial=True`` on one node) is required so the character starts in a valid active
+        background state. Once created, the character's backgrounds and transitions are read-only
+        snapshots inspectable via :meth:`get_session_character_background` and
+        :meth:`list_session_character_background_transitions`.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            name: Character name (1-100 chars).
+            status: Current character state (<=500 chars).
+            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_key`` set.
+            backgrounds: Sequence of :class:`TemplateCharacterBackgroundNodeSpec` or matching dicts.
+            transitions: Optional sequence of :class:`TemplateCharacterBackgroundTransitionSpec` or matching dicts.
+            initial_key: Required node key (when not using ``graph``) selecting the active starting background.
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            current_emotion: Optional initial emotion/expression marker (<=30 chars).
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_key``.
+            pydantic.ValidationError: If character fields or graph specification fail validation.
+        """
+        return self.session_character_service.create_with_background_graph(
+            session_narrative_id=session_narrative_id,
+            name=name,
+            status=status,
+            graph=graph,
+            backgrounds=backgrounds,
+            transitions=transitions,
+            initial_key=initial_key,
+            available_emotions=available_emotions,
+            current_emotion=current_emotion,
+        )
+
     def get_session_character(self, resource_id: int) -> SessionCharacterRetrieve:
-        """Return a session character along with its outgoing and incoming opinions.
+        """Return a session character along with its current background and outgoing/incoming opinions.
 
         Args:
             resource_id: Primary key of the ``SessionCharacter``.
@@ -842,10 +1109,11 @@ class NarrativeEngine:
         """Partially update a session character.
 
         Use :meth:`update_session_character_memory_compaction` for compaction fields.
+        Session character backgrounds are immutable snapshots and cannot be modified via this method.
 
         Args:
             resource_id: Primary key of the ``SessionCharacter`` to update.
-            **kwargs: Updatable fields: ``name`` (1-100 chars), ``background_description``,
+            **kwargs: Updatable fields: ``name`` (1-100 chars),
                 ``status`` (<=500 chars), ``available_emotions`` (``list[str]``, each <=30 chars),
                 ``current_emotion`` (<=30 chars, nullable).
 
@@ -883,7 +1151,7 @@ class NarrativeEngine:
         )
 
     def delete_session_character(self, resource_id: int) -> None:
-        """Delete a session character and cascade to its opinions and memories.
+        """Delete a session character and cascade to its cloned backgrounds, transitions, opinions, and memories.
 
         Blocked if any ``SessionDialogue`` references this character as speaker.
 
@@ -895,6 +1163,46 @@ class NarrativeEngine:
             InvalidOperationError: If referenced by any dialogue.
         """
         self.session_character_service.delete(resource_id)
+
+    # Session character backgrounds & transitions (read-only snapshots)
+
+    def get_session_character_background(
+        self,
+        resource_id: int,
+    ) -> SessionCharacterBackgroundRetrieve:
+        """Return a cloned session character background snapshot with its transitions."""
+        return self.session_character_background_service.get(resource_id)
+
+    def list_session_character_backgrounds(
+        self,
+        session_character_id: int | None = None,
+        search_term: str | None = None,
+    ) -> list[SessionCharacterBackgroundList]:
+        """List cloned session character background snapshots ordered by ID."""
+        return self.session_character_background_service.list(
+            session_character_id=session_character_id,
+            search_term=search_term,
+        )
+
+    def get_session_character_background_transition(
+        self,
+        resource_id: int,
+    ) -> SessionCharacterBackgroundTransitionRetrieve:
+        """Return a cloned session character background transition by ID."""
+        return self.session_character_background_service.get_transition(resource_id)
+
+    def list_session_character_background_transitions(
+        self,
+        session_character_id: int,
+        from_background_id: int | None = None,
+        to_background_id: int | None = None,
+    ) -> list[SessionCharacterBackgroundTransitionList]:
+        """List cloned background transitions for a session character ordered by ID."""
+        return self.session_character_background_service.list_transitions(
+            session_character_id=session_character_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+        )
 
     # Session character opinions
 
@@ -1214,11 +1522,13 @@ class NarrativeEngine:
         kind: DialogueType,
         speaker_id: int | None = None,
         emotion: str | None = None,
+        speaker_background_id: int | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a dialogue or narration entry at a unique non-negative ``position`` within a turn.
 
-        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires ``speaker_id=None``
-        and ``emotion=None``.
+        ``Dialogue`` requires a ``speaker_id`` in the same session and records ``speaker_background_id``
+        (defaulting to the speaker's active ``background_id``); ``Narration`` requires ``speaker_id=None``,
+        ``emotion=None``, and ``speaker_background_id=None``.
 
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
@@ -1227,11 +1537,14 @@ class NarrativeEngine:
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
             emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
+            speaker_background_id: Optional ``SessionCharacterBackground`` ID for dialogue; defaults to
+                the speaker's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If the turn or speaker does not exist.
-            InvalidOperationError: If the speaker belongs to another session.
-            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion`` mismatch.
+            ResourceNotFoundError: If the turn, speaker, or ``speaker_background_id`` does not exist.
+            InvalidOperationError: If the speaker belongs to another session or ``speaker_background_id``
+                does not belong to ``speaker_id``.
+            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion``/``speaker_background_id`` mismatch.
             sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         return self.session_dialogue_service.create(
@@ -1241,6 +1554,7 @@ class NarrativeEngine:
             kind=kind,
             speaker_id=speaker_id,
             emotion=emotion,
+            speaker_background_id=speaker_background_id,
         )
 
     def get_session_dialogue(

@@ -1,16 +1,32 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
 import logging
+from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from narrative_engine.domain.database import Database
-from narrative_engine.domain.models import SessionCharacter, SessionNarrative, SessionDialogue
+from narrative_engine.domain.models import (
+    SessionCharacter,
+    SessionCharacterBackground,
+    SessionCharacterBackgroundTransition,
+    SessionDialogue,
+    SessionNarrative,
+)
 from narrative_engine.domain.schemas.session_character import (
     SessionCharacterCreate,
     SessionCharacterList,
     SessionCharacterMemoryCompactionUpdate,
     SessionCharacterRetrieve,
     SessionCharacterUpdate,
+)
+from narrative_engine.domain.schemas.template_character_background import (
+    TemplateCharacterBackgroundBase,
+    TemplateCharacterBackgroundGraphSpec,
+    TemplateCharacterBackgroundNodeSpec,
+    TemplateCharacterBackgroundTransitionSpec,
 )
 from narrative_engine.exceptions import ResourceNotFoundError, InvalidOperationError
 
@@ -33,17 +49,26 @@ class SessionCharacterService:
         self,
         session_narrative_id: int,
         name: str,
-        background_description: str,
+        initial_background: str,
         status: str,
         available_emotions: list[str] | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
-        """Add a character to an existing session narrative.
+        """Add a character with a single immutable background snapshot to an existing session.
+
+        Use this method when introducing a straightforward mid-story character that needs
+        only one background description. For characters that require multiple dynamic
+        background states and transition conditions, use
+        :meth:`create_with_background_graph` instead.
+
+        Once created, session character backgrounds are read-only snapshots and cannot be
+        modified via :meth:`update` or :class:`SessionCharacterBackgroundService`.
 
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             name: Character name (1-100 chars).
-            background_description: Character backstory and traits.
+            initial_background: Initial character background description (1-1000 chars),
+                stored as a read-only ``SessionCharacterBackground`` row.
             status: Current character state (<=500 chars).
             available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
@@ -51,15 +76,13 @@ class SessionCharacterService:
         data = SessionCharacterCreate(
             session_narrative_id=session_narrative_id,
             name=name,
-            background_description=background_description,
             status=status,
             available_emotions=(
                 [] if available_emotions is None else list(available_emotions)
             ),
             current_emotion=current_emotion,
         )
-
-        session_character = SessionCharacter(**data.model_dump())
+        background_data = TemplateCharacterBackgroundBase(background=initial_background)
 
         with self.database.session() as session:
             if session.get(SessionNarrative, session_narrative_id) is None:
@@ -67,17 +90,169 @@ class SessionCharacterService:
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
                 )
+
+            session_character = SessionCharacter(**data.model_dump())
             session.add(session_character)
             session.flush()
 
-            result = SessionCharacterRetrieve.model_validate(
-                session_character
+            bg_row = SessionCharacterBackground(
+                session_character_id=session_character.id,
+                background=background_data.background,
             )
+            session.add(bg_row)
+            session.flush()
+
+            session_character.background_id = bg_row.id
+            session.flush()
+
+            session.expire(session_character, ["background"])
+            loaded = session.get(
+                SessionCharacter,
+                session_character.id,
+                options=[
+                    joinedload(SessionCharacter.background),
+                    selectinload(SessionCharacter.opinions_to_others),
+                    selectinload(SessionCharacter.opinions_from_others),
+                ],
+            )
+            assert loaded is not None
+            result = SessionCharacterRetrieve.model_validate(loaded)
 
         return result
 
+    def create_with_background_graph(
+        self,
+        session_narrative_id: int,
+        name: str,
+        status: str,
+        graph: TemplateCharacterBackgroundGraphSpec | None = None,
+        *,
+        backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
+        transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
+        initial_key: str | None = None,
+        available_emotions: list[str] | None = None,
+        current_emotion: str | None = None,
+    ) -> SessionCharacterRetrieve:
+        """Atomically add a character with a multi-state dynamic background graph to an existing session.
+
+        Use this method when adding an NPC or new character mid-session whose backstory
+        should support multiple states and transition conditions. Pass either a pre-built
+        ``graph`` (:class:`TemplateCharacterBackgroundGraphSpec`, e.g. from
+        ``TemplateCharacterBackgroundGraphSpec.builder().add_background(..., is_initial=True)...build()``)
+        or ``backgrounds`` / ``transitions`` / ``initial_key`` keyword arguments.
+
+        Unlike template graph authoring, ``initial_key`` (or ``is_initial=True`` on one node)
+        is **required** because an active ``SessionCharacter`` must immediately reference a
+        valid starting ``SessionCharacterBackground``. Once created, the character's
+        backgrounds and transitions are read-only snapshots.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            name: Character name (1-100 chars).
+            status: Current character state (<=500 chars).
+            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_key`` set.
+            backgrounds: Sequence of node specs or dicts with ``key`` and ``background``.
+            transitions: Optional sequence of transition specs or dicts with ``from_key``,
+                ``to_key``, and ``condition``.
+            initial_key: Required node key (when not using ``graph``) selecting the active starting background.
+            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            current_emotion: Optional initial emotion/expression marker (<=30 chars).
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_key``.
+            pydantic.ValidationError: If character fields or graph specification fail validation.
+        """
+        if graph is not None and (
+            backgrounds is not None or transitions is not None or initial_key is not None
+        ):
+            raise InvalidOperationError(
+                "Pass either 'graph' or ('backgrounds', 'transitions', 'initial_key'), not both."
+            )
+
+        if graph is None:
+            if backgrounds is None:
+                raise InvalidOperationError(
+                    "Either 'graph' or 'backgrounds' must be provided."
+                )
+            spec = TemplateCharacterBackgroundGraphSpec.model_validate(
+                {
+                    "backgrounds": list(backgrounds),
+                    "transitions": [] if transitions is None else list(transitions),
+                    "initial_key": initial_key,
+                }
+            )
+        else:
+            spec = TemplateCharacterBackgroundGraphSpec.model_validate(graph)
+
+        if spec.initial_key is None:
+            raise InvalidOperationError(
+                "initial_key (or is_initial=True on a background node) is required when "
+                "creating a SessionCharacter with a background graph."
+            )
+
+        data = SessionCharacterCreate(
+            session_narrative_id=session_narrative_id,
+            name=name,
+            status=status,
+            available_emotions=(
+                [] if available_emotions is None else list(available_emotions)
+            ),
+            current_emotion=current_emotion,
+        )
+
+        with self.database.session() as session:
+            if session.get(SessionNarrative, session_narrative_id) is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+
+            session_character = SessionCharacter(**data.model_dump())
+            session.add(session_character)
+            session.flush()
+
+            created_backgrounds: list[tuple[str, SessionCharacterBackground]] = []
+            for node in spec.backgrounds:
+                bg_row = SessionCharacterBackground(
+                    session_character_id=session_character.id,
+                    background=node.background,
+                )
+                session.add(bg_row)
+                created_backgrounds.append((node.key, bg_row))
+
+            session.flush()
+
+            bg_id_by_key = {key: bg_row.id for key, bg_row in created_backgrounds}
+
+            for transition in spec.transitions:
+                session.add(
+                    SessionCharacterBackgroundTransition(
+                        session_character_id=session_character.id,
+                        from_background_id=bg_id_by_key[transition.from_key],
+                        to_background_id=bg_id_by_key[transition.to_key],
+                        condition=transition.condition,
+                    )
+                )
+
+            session_character.background_id = bg_id_by_key[spec.initial_key]
+            session.flush()
+
+            session.expire(session_character, ["background"])
+            loaded = session.get(
+                SessionCharacter,
+                session_character.id,
+                options=[
+                    joinedload(SessionCharacter.background),
+                    selectinload(SessionCharacter.opinions_to_others),
+                    selectinload(SessionCharacter.opinions_from_others),
+                ],
+            )
+            assert loaded is not None
+            return SessionCharacterRetrieve.model_validate(loaded)
+
     def get(self, resource_id: int) -> SessionCharacterRetrieve:
-        """Fetch a session character by ID with outgoing and incoming opinions.
+        """Fetch a session character by ID with its current background and opinions.
 
         Args:
             resource_id: Primary key of the ``SessionCharacter``.
@@ -87,6 +262,7 @@ class SessionCharacterService:
                 SessionCharacter,
                 resource_id,
                 options=[
+                    joinedload(SessionCharacter.background),
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others)
                 ],
@@ -113,7 +289,9 @@ class SessionCharacterService:
             search_term: Optional substring filter matched against ``name``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
         """
-        statement = select(SessionCharacter)
+        statement = select(SessionCharacter).options(
+            joinedload(SessionCharacter.background)
+        )
         if session_narrative_id is not None:
             statement = statement.where(
                 SessionCharacter.session_narrative_id == session_narrative_id
@@ -155,6 +333,7 @@ class SessionCharacterService:
                 SessionCharacter,
                 resource_id,
                 options=[
+                    joinedload(SessionCharacter.background),
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others)
                 ],
@@ -201,6 +380,7 @@ class SessionCharacterService:
                 SessionCharacter,
                 resource_id,
                 options=[
+                    joinedload(SessionCharacter.background),
                     selectinload(SessionCharacter.opinions_to_others),
                     selectinload(SessionCharacter.opinions_from_others),
                 ],

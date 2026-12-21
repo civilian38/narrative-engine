@@ -1,8 +1,9 @@
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
+    TemplateCharacter,
     TemplateNarrative,
     TemplateNarrativeBackground,
 )
@@ -66,7 +67,9 @@ class TemplateNarrativeService:
                 TemplateNarrative,
                 template_narrative.id,
                 options=[
-                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.template_characters).joinedload(
+                        TemplateCharacter.initial_background
+                    ),
                     selectinload(TemplateNarrative.session_narratives),
                     selectinload(TemplateNarrative.narrative_backgrounds),
                     selectinload(TemplateNarrative.initial_background),
@@ -124,7 +127,9 @@ class TemplateNarrativeService:
                 TemplateNarrative,
                 template_narrative.id,
                 options=[
-                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.template_characters).joinedload(
+                        TemplateCharacter.initial_background
+                    ),
                     selectinload(TemplateNarrative.session_narratives),
                     selectinload(TemplateNarrative.narrative_backgrounds),
                     selectinload(TemplateNarrative.initial_background),
@@ -146,7 +151,9 @@ class TemplateNarrativeService:
                 TemplateNarrative,
                 resource_id,
                 options=[
-                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.template_characters).joinedload(
+                        TemplateCharacter.initial_background
+                    ),
                     selectinload(TemplateNarrative.session_narratives),
                     selectinload(TemplateNarrative.narrative_backgrounds),
                     selectinload(TemplateNarrative.initial_background),
@@ -210,7 +217,9 @@ class TemplateNarrativeService:
                 TemplateNarrative,
                 resource_id,
                 options=[
-                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.template_characters).joinedload(
+                        TemplateCharacter.initial_background
+                    ),
                     selectinload(TemplateNarrative.session_narratives),
                     selectinload(TemplateNarrative.narrative_backgrounds),
                     selectinload(TemplateNarrative.initial_background),
@@ -247,7 +256,9 @@ class TemplateNarrativeService:
                     TemplateNarrative,
                     resource_id,
                     options=[
-                        selectinload(TemplateNarrative.template_characters),
+                        selectinload(TemplateNarrative.template_characters).joinedload(
+                        TemplateCharacter.initial_background
+                    ),
                         selectinload(TemplateNarrative.session_narratives),
                         selectinload(TemplateNarrative.narrative_backgrounds),
                         selectinload(TemplateNarrative.initial_background),

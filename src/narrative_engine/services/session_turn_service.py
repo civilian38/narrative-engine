@@ -3,6 +3,8 @@ from sqlalchemy.orm import selectinload
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
+    DialogueType,
+    SessionCharacter,
     SessionDialogue,
     SessionNarrative,
     SessionNarrativeBackground,
@@ -96,6 +98,16 @@ class SessionTurnService:
                 session_narrative_id=session_narrative_id,
                 background_id=resolved_background_id,
             )
+
+            for dialogue in session_dialogues:
+                if (
+                    dialogue.kind == DialogueType.Dialogue
+                    and dialogue.speaker_id is not None
+                    and dialogue.speaker_background_id is None
+                ):
+                    speaker = session.get(SessionCharacter, dialogue.speaker_id)
+                    if speaker is not None and speaker.background_id is not None:
+                        dialogue.speaker_background_id = speaker.background_id
 
             session_turn = SessionTurn(
                 **data.model_dump(),

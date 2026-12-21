@@ -5,6 +5,7 @@ import pytest
 
 from narrative_engine import (
     InvalidOperationError,
+    TemplateCharacterBackgroundGraphSpec,
     TemplateNarrativeBackgroundGraphSpec,
 )
 from narrative_engine.domain.models import DialogueType
@@ -42,18 +43,37 @@ def test_template_narrative_crud(engine):
 
 def test_template_character_crud_and_parent_relationship(engine):
     template = engine.create_template_narrative_with_background("Quest", "World", "Start")
-    character = engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
-    assert engine.get_template_character(character.id).template_narrative_id == template.id
-    assert [c.id for c in engine.get_template_narrative(template.id).template_characters] == [character.id]
+    bare = engine.create_template_character(template.id, "Bare Scout", "Draft")
+    assert bare.initial_background_id is None
+    assert bare.initial_background is None
+    assert bare.character_backgrounds == []
+    assert engine.get_template_character(bare.id).initial_background_id is None
+
+    character = engine.create_template_character_with_background(
+        template.id, "Mira", "Scout", "Healthy"
+    )
+    fetched = engine.get_template_character(character.id)
+    assert fetched.template_narrative_id == template.id
+    assert fetched.initial_background_id is not None
+    assert fetched.initial_background is not None
+    assert fetched.initial_background.background == "Scout"
+    assert [bg.id for bg in fetched.character_backgrounds] == [fetched.initial_background_id]
+    assert [c.id for c in engine.get_template_narrative(template.id).template_characters] == [
+        bare.id,
+        character.id,
+    ]
     assert [c.id for c in engine.list_template_characters("Mi")] == [character.id]
-    assert engine.update_template_character(character.id, initial_status="Wounded").initial_status == "Wounded"
+    updated = engine.update_template_character(character.id, initial_status="Wounded")
+    assert updated.initial_status == "Wounded"
+    assert updated.initial_background_id == character.initial_background_id
+    engine.delete_template_character(bare.id)
     engine.delete_template_character(character.id)
     assert engine.list_template_characters() == []
 
 
 def test_session_narrative_snapshot_and_crud(engine):
     template = engine.create_template_narrative_with_background("Quest", "World", "Start")
-    engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
+    engine.create_template_character_with_background(template.id, "Mira", "Scout", "Healthy")
     story = engine.create_session_narrative(
         template.id,
         title="My quest",
@@ -64,6 +84,7 @@ def test_session_narrative_snapshot_and_crud(engine):
     assert story.background_id == story.background.id
     assert story.background.background == "World"
     assert [c.name for c in story.session_characters] == ["Mira"]
+    assert story.session_characters[0].background.background == "Scout"
     assert engine.get_session_narrative(story.id).template_narrative_id == template.id
     assert [s.id for s in engine.list_session_narratives("quest")] == [story.id]
     updated_story = engine.update_session_narrative(story.id, situation="At the gate")
@@ -81,11 +102,11 @@ def test_session_narrative_snapshot_and_crud(engine):
 
 def test_session_character_opinion_crud(engine):
     template = engine.create_template_narrative_with_background("Quest", "World", "Start")
-    engine.create_template_character(template.id, "Alice", "A", "Well")
-    engine.create_template_character(template.id, "Bob", "B", "Well")
+    engine.create_template_character_with_background(template.id, "Alice", "A", "Well")
+    engine.create_template_character_with_background(template.id, "Bob", "B", "Well")
     story = engine.create_session_narrative(template.id)
     alice, bob = story.session_characters
-    assert [(c.name, c.background_description, c.status) for c in (alice, bob)] == [
+    assert [(c.name, c.background.background, c.status) for c in (alice, bob)] == [
         ("Alice", "A", "Well"),
         ("Bob", "B", "Well"),
     ]
@@ -104,11 +125,12 @@ def test_session_character_opinion_crud(engine):
 
 def test_directly_add_session_character_alongside_template_character(engine):
     template = engine.create_template_narrative_with_background("Quest", "World", "Start")
-    engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
+    engine.create_template_character_with_background(template.id, "Mira", "Scout", "Healthy")
     story = engine.create_session_narrative(template.id)
 
     mira = story.session_characters[0]
     directly_added = engine.create_session_character(story.id, "Rook", "Guide", "Well")
+    assert directly_added.background.background == "Guide"
 
     assert [c.id for c in engine.list_session_characters(session_narrative_id=story.id)] == [
         mira.id,
@@ -242,7 +264,7 @@ def test_empty_update_is_noop_and_missing_resources_raise(engine):
 
 def test_compaction_summary_crud_and_access_separation(engine):
     template = engine.create_template_narrative_with_background("Quest", "World", "Start")
-    engine.create_template_character(template.id, "Mira", "Scout", "Healthy")
+    engine.create_template_character_with_background(template.id, "Mira", "Scout", "Healthy")
     story = engine.create_session_narrative(template.id)
     rook = engine.create_session_character(story.id, "Rook", "Guide", "Well")
 
@@ -556,12 +578,228 @@ def test_template_and_session_background_crud_full_lifecycle(engine):
         engine.list_session_narrative_background_transitions(s1.id, to_background_id=s2.background_id)
 
 
+def test_template_and_session_character_background_crud_full_lifecycle(engine):
+    template = engine.create_template_narrative_with_background("Harbor", "Foggy harbor", "Dawn")
+    c1 = engine.create_template_character(template.id, "Mira", "Waiting")
+    c2 = engine.create_template_character_with_background(
+        template.id, "Doyoon", "Royal guard", "Patrolling"
+    )
+
+    # Single background creation with set_as_initial=True sets TemplateCharacter.initial_background_id.
+    bg_a = engine.create_template_character_background(
+        c1.id,
+        "Harbor cartographer",
+        set_as_initial=True,
+    )
+    bg_b = engine.create_template_character_background(c1.id, "Betrayed fugitive")
+    bg_c = engine.create_template_character_background(c1.id, "Key witness")
+    assert engine.get_template_character(c1.id).initial_background_id == bg_a.id
+
+    # list_template_character_backgrounds: global, filtered by character, and search_term.
+    assert [bg.id for bg in engine.list_template_character_backgrounds()] == [
+        c2.initial_background_id,
+        bg_a.id,
+        bg_b.id,
+        bg_c.id,
+    ]
+    assert [bg.id for bg in engine.list_template_character_backgrounds(template_character_id=c1.id)] == [
+        bg_a.id,
+        bg_b.id,
+        bg_c.id,
+    ]
+    assert [bg.id for bg in engine.list_template_character_backgrounds(search_term="fugitive")] == [
+        bg_b.id
+    ]
+    assert [
+        bg.id
+        for bg in engine.list_template_character_backgrounds(
+            template_character_id=c1.id,
+            search_term="guard",
+        )
+    ] == []
+
+    # Update template character background: empty noop, valid update, reject None / unknown / missing.
+    assert engine.update_template_character_background(bg_b.id).background == "Betrayed fugitive"
+    assert (
+        engine.update_template_character_background(
+            bg_b.id, background="Hunted fugitive"
+        ).background
+        == "Hunted fugitive"
+    )
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background(bg_b.id, background=None)
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background(bg_b.id, unknown_field="x")
+    with pytest.raises(ResourceNotFoundError):
+        engine.update_template_character_background(99999, background="Missing")
+    with pytest.raises(ResourceNotFoundError):
+        engine.get_template_character_background(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.delete_template_character_background(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.create_template_character_background(99999, "Orphan")
+
+    # Template character transition CRUD: create, duplicate/self/missing errors, list filters, update, direct delete.
+    tr_ab = engine.create_template_character_background_transition(
+        c1.id, bg_a.id, bg_b.id, "Discovers betrayal"
+    )
+    tr_bc = engine.create_template_character_background_transition(
+        c1.id, bg_b.id, bg_c.id, "Escapes with proof"
+    )
+    with pytest.raises(InvalidOperationError):
+        engine.create_template_character_background_transition(
+            c1.id, bg_a.id, bg_b.id, "Duplicate edge"
+        )
+    with pytest.raises(ValidationError):
+        engine.create_template_character_background_transition(
+            c1.id, bg_a.id, bg_a.id, "Self loop"
+        )
+    with pytest.raises(ResourceNotFoundError):
+        engine.create_template_character_background_transition(99999, bg_a.id, bg_b.id, "Bad char")
+    with pytest.raises(ResourceNotFoundError):
+        engine.create_template_character_background_transition(c1.id, 99999, bg_b.id, "Bad from")
+    with pytest.raises(ResourceNotFoundError):
+        engine.create_template_character_background_transition(c1.id, bg_a.id, 99999, "Bad to")
+
+    assert [tr.id for tr in engine.list_template_character_background_transitions(c1.id)] == [
+        tr_ab.id,
+        tr_bc.id,
+    ]
+    assert [
+        tr.id
+        for tr in engine.list_template_character_background_transitions(
+            c1.id, from_background_id=bg_a.id
+        )
+    ] == [tr_ab.id]
+    assert [
+        tr.id
+        for tr in engine.list_template_character_background_transitions(
+            c1.id, to_background_id=bg_c.id
+        )
+    ] == [tr_bc.id]
+    with pytest.raises(InvalidOperationError):
+        engine.list_template_character_background_transitions(
+            c1.id, from_background_id=c2.initial_background_id
+        )
+    with pytest.raises(InvalidOperationError):
+        engine.list_template_character_background_transitions(
+            c1.id, to_background_id=c2.initial_background_id
+        )
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_template_character_background_transitions(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_template_character_background_transitions(c1.id, from_background_id=99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_template_character_background_transitions(c1.id, to_background_id=99999)
+
+    assert (
+        engine.update_template_character_background_transition(tr_ab.id).condition
+        == "Discovers betrayal"
+    )
+    assert (
+        engine.update_template_character_background_transition(
+            tr_ab.id, condition="Witnesses smuggler deal"
+        ).condition
+        == "Witnesses smuggler deal"
+    )
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background_transition(tr_ab.id, condition=None)
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background_transition(tr_ab.id, extra="nope")
+    with pytest.raises(ResourceNotFoundError):
+        engine.update_template_character_background_transition(99999, condition="Missing")
+
+    # Snapshot to session before deleting template transition directly.
+    story = engine.create_session_narrative(template.id)
+    s_mira, s_doyoon = engine.list_session_characters(session_narrative_id=story.id)
+
+    # Deleting a transition directly removes only the transition and keeps both backgrounds intact.
+    engine.delete_template_character_background_transition(tr_bc.id)
+    with pytest.raises(ResourceNotFoundError):
+        engine.get_template_character_background_transition(tr_bc.id)
+    with pytest.raises(ResourceNotFoundError):
+        engine.delete_template_character_background_transition(tr_bc.id)
+    assert engine.get_template_character_background(bg_b.id).outgoing_transitions == []
+    assert engine.get_template_character_background(bg_c.id).id == bg_c.id
+
+    # Session character background & transition read-only queries.
+    mira_bgs = engine.list_session_character_backgrounds(session_character_id=s_mira.id)
+    assert len(mira_bgs) == 3
+    assert [
+        bg.background
+        for bg in engine.list_session_character_backgrounds(
+            session_character_id=s_mira.id,
+            search_term="Hunted",
+        )
+    ] == ["Hunted fugitive"]
+    mira_trs = engine.list_session_character_background_transitions(s_mira.id)
+    assert len(mira_trs) == 2
+
+    fetched_tr = engine.get_session_character_background_transition(mira_trs[0].id)
+    assert fetched_tr.id == mira_trs[0].id
+    assert fetched_tr.session_character_id == s_mira.id
+    assert [
+        tr.id
+        for tr in engine.list_session_character_background_transitions(
+            s_mira.id, from_background_id=mira_trs[0].from_background_id
+        )
+    ] == [mira_trs[0].id]
+    assert [
+        tr.id
+        for tr in engine.list_session_character_background_transitions(
+            s_mira.id, to_background_id=mira_trs[1].to_background_id
+        )
+    ] == [mira_trs[1].id]
+
+    with pytest.raises(ResourceNotFoundError):
+        engine.get_session_character_background(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.get_session_character_background_transition(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_session_character_background_transitions(99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_session_character_background_transitions(s_mira.id, from_background_id=99999)
+    with pytest.raises(ResourceNotFoundError):
+        engine.list_session_character_background_transitions(s_mira.id, to_background_id=99999)
+    with pytest.raises(InvalidOperationError):
+        engine.list_session_character_background_transitions(
+            s_mira.id, from_background_id=s_doyoon.background_id
+        )
+    with pytest.raises(InvalidOperationError):
+        engine.list_session_character_background_transitions(
+            s_mira.id, to_background_id=s_doyoon.background_id
+        )
+
+    # Direct session character creation with a full multi-state background graph.
+    rook = engine.create_session_character_with_background_graph(
+        story.id,
+        name="Rook",
+        status="Arrived at pier",
+        graph=(
+            TemplateCharacterBackgroundGraphSpec.builder()
+            .add_background("guide", "Harbor guide", is_initial=True)
+            .add_background("ally", "Sworn ally")
+            .add_transition("guide", "ally", "Survives ambush together")
+            .build()
+        ),
+    )
+    assert rook.background.background == "Harbor guide"
+    assert len(engine.list_session_character_backgrounds(session_character_id=rook.id)) == 2
+    assert len(engine.list_session_character_background_transitions(rook.id)) == 1
+
+
 def test_service_level_crud_error_paths(engine):
     t1 = engine.create_template_narrative_with_background("T1", "World 1", "Start 1")
     with pytest.raises(ValidationError):
         engine.update_template_narrative(t1.id, initial_background_id=None)
     with pytest.raises(ResourceNotFoundError):
         engine.update_template_narrative(t1.id, initial_background_id=99999)
+
+    tc1 = engine.create_template_character_with_background(t1.id, "TemplateChar", "BG", "Ready")
+    with pytest.raises(ValidationError):
+        engine.update_template_character(tc1.id, initial_background_id=None)
+    with pytest.raises(ResourceNotFoundError):
+        engine.update_template_character(tc1.id, initial_background_id=99999)
 
     s1 = engine.create_session_narrative(t1.id, title="S1")
     s2 = engine.create_session_narrative(t1.id, title="S2")
@@ -591,5 +829,6 @@ def test_service_level_crud_error_paths(engine):
     with pytest.raises(InvalidOperationError):
         engine.create_session_dialogue(turn1.id, "Hi", 0, DialogueType.Dialogue, eve.id)
     dlg = engine.create_session_dialogue(turn1.id, "Hi", 0, DialogueType.Dialogue, alice.id)
+    assert dlg.speaker_background_id == alice.background_id
     with pytest.raises(InvalidOperationError):
         engine.update_session_dialogue(dlg.id, speaker_id=eve.id)

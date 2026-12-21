@@ -275,10 +275,14 @@ class LLMService:
             )
             for opinion_record in session_character.opinions_to_others
         )
+        if session_character.background is None:
+            raise InvalidOperationError(
+                f"SessionCharacter id={session_character.id} is missing its active background."
+            )
         return CharacterPromptInput(
             id=session_character.id,
             name=session_character.name,
-            background_description=session_character.background_description,
+            background_description=session_character.background.background,
             status=session_character.status,
             available_emotions=tuple(session_character.available_emotions),
             current_emotion=session_character.current_emotion,
@@ -304,6 +308,7 @@ class LLMService:
                 options=[
                     joinedload(SessionNarrative.background).raiseload("*"),
                     selectinload(SessionNarrative.session_characters).options(
+                        joinedload(SessionCharacter.background).raiseload("*"),
                         selectinload(SessionCharacter.opinions_to_others).options(
                             selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
                             raiseload("*"),
@@ -348,6 +353,7 @@ class LLMService:
                 SessionCharacter,
                 session_character_id,
                 options=[
+                    joinedload(SessionCharacter.background).raiseload("*"),
                     selectinload(SessionCharacter.opinions_to_others).options(
                         selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
                         raiseload("*"),
@@ -473,12 +479,19 @@ class LLMService:
             session_character = session.get(
                 SessionCharacter,
                 session_character_id,
-                options=[raiseload("*")],
+                options=[
+                    joinedload(SessionCharacter.background).raiseload("*"),
+                    raiseload("*"),
+                ],
             )
             if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=session_character_id,
+                )
+            if session_character.background is None:
+                raise InvalidOperationError(
+                    f"SessionCharacter id={session_character.id} is missing its active background."
                 )
 
             rows = session.execute(
@@ -530,7 +543,7 @@ class LLMService:
             return CharacterMemorySummaryInput(
                 character_id=session_character.id,
                 character_name=session_character.name,
-                background_description=session_character.background_description,
+                background_description=session_character.background.background,
                 memory_cutoff_index=session_character.memory_cutoff_index,
                 pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
                 turn_pairs=turn_pairs,
@@ -725,8 +738,10 @@ class LLMService:
                 SessionNarrative,
                 session_narrative_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters),
-                    selectinload(SessionNarrative.background),
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
                 ],
             )
             if session_narrative is None:
@@ -755,7 +770,15 @@ class LLMService:
             summary_result: Validated character memory summary output from the LLM.
         """
         with self.database.session() as session:
-            session_character = session.get(SessionCharacter, session_character_id)
+            session_character = session.get(
+                SessionCharacter,
+                session_character_id,
+                options=[
+                    joinedload(SessionCharacter.background),
+                    selectinload(SessionCharacter.opinions_to_others),
+                    selectinload(SessionCharacter.opinions_from_others),
+                ],
+            )
             if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
@@ -826,18 +849,31 @@ class LLMService:
         session.flush()
 
         for index, content in enumerate(story_result.contents):
+            raw_speaker_id = (
+                content.speaker_id if isinstance(content, DialogueOutput) else None
+            )
+            speaker = SessionDialogueService.validate_speaker(
+                session,
+                session_turn,
+                raw_speaker_id,
+            )
+            speaker_background_id = (
+                SessionDialogueService.resolve_speaker_background_id(
+                    session,
+                    speaker,
+                    None,
+                )
+                if speaker is not None
+                else None
+            )
             dialogue_data = SessionDialogueCreate(
                 session_turn_id=session_turn.id,
                 content=content.content,
                 position=index,
                 kind=cast(DialogueType, cast(object, content.kind)),
-                speaker_id=content.speaker_id if isinstance(content, DialogueOutput) else None,
+                speaker_id=raw_speaker_id,
+                speaker_background_id=speaker_background_id,
                 emotion=content.emotion if isinstance(content, DialogueOutput) else None,
-            )
-            speaker = SessionDialogueService.validate_speaker(
-                session,
-                session_turn,
-                dialogue_data.speaker_id,
             )
             if isinstance(content, DialogueOutput) and speaker is not None:
                 if content.speaker_name != speaker.name:
@@ -972,9 +1008,11 @@ class LLMService:
             SessionCharacter,
             session_character_id,
             options=[
+                joinedload(SessionCharacter.background),
                 selectinload(SessionCharacter.opinions_to_others).selectinload(
                     SessionCharacterOpinion.to_character
-                )
+                ),
+                selectinload(SessionCharacter.opinions_from_others),
             ],
         )
         if session_character is None:

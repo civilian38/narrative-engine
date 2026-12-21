@@ -1024,7 +1024,7 @@ def test_main_observers_and_diagnostics_work_with_llama_server_client(
             )
 
             template = test_engine.create_template_narrative_with_background("항구", "세계관", "초기 상황")
-            test_engine.create_template_character(template.id, "미라", "지도 제작자", "대기 중")
+            test_engine.create_template_character_with_background(template.id, "미라", "지도 제작자", "대기 중")
             story = test_engine.create_session_narrative(template.id)
             mira = test_engine.list_session_characters(session_narrative_id=story.id)[0]
 

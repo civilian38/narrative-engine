@@ -12,11 +12,13 @@ from narrative_engine.config import (
 )
 from narrative_engine import (
     NarrativeEngine,
+    TemplateCharacterBackgroundGraphSpec,
     TemplateNarrativeBackgroundGraphSpec,
 )
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
+    SessionCharacterBackground,
     SessionCharacterMemory,
     SessionCharacterOpinion,
     SessionDialogue,
@@ -274,6 +276,12 @@ def print_database_results(
             SessionCharacter,
             character.id,
             f"업데이트된 캐릭터 상태 ({character.name}, character_id={character.id})",
+        )
+        print_database_record(
+            engine,
+            SessionCharacterBackground,
+            character.background_id,
+            f"캐릭터의 현재 활성 배경 ({character.name}, SessionCharacterBackground)",
         )
 
     if not updated_character_ids:
@@ -1041,10 +1049,9 @@ async def main(
             template.id,
             graph=background_graph,
         )
-        engine.create_template_character(
+        mira_template = engine.create_template_character(
             template_narrative_id=template.id,
             name="미라",
-            background_description="항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있다.",
             initial_status="등대 아래에서 젖은 발자국과 낡은 황동 열쇠를 발견했다.",
             available_emotions=[
                 "neutral",
@@ -1055,13 +1062,48 @@ async def main(
                 "determined",
             ],
         )
-        engine.create_template_character(
+        engine.create_template_character_background_graph(
+            mira_template.id,
+            graph=(
+                TemplateCharacterBackgroundGraphSpec.builder()
+                .add_background(
+                    "harbor_cartographer",
+                    (
+                        "항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있으며, "
+                        "왕실 경비대원 도윤을 밀수 사건을 함께 풀 믿음직한 동료로 여기고 있다."
+                    ),
+                    is_initial=True,
+                )
+                .add_background(
+                    "betrayed_fugitive",
+                    (
+                        "믿었던 도윤이 밀수 조직과 한패였음을 목격한 뒤 홀로 진실을 쫓게 된 지도 제작자. "
+                        "황동 열쇠를 지켜내며 지하 수로의 포위망을 뚫어야 한다는 절박한 각오로 움직인다."
+                    ),
+                )
+                .add_background(
+                    "truth_whistleblower",
+                    (
+                        "지하 수로의 포위망을 뚫고 황동 열쇠와 밀수 증거를 외부에 폭로한 항구의 증인. "
+                        "꺼져 있던 등대의 불빛을 되살리고 항구의 진실을 세상에 알린다."
+                    ),
+                )
+                .add_transition(
+                    "harbor_cartographer",
+                    "betrayed_fugitive",
+                    "도윤이 밀수 조직과 결탁해 있다는 사실을 알고 지하 수로에서 배신당했을 때",
+                )
+                .add_transition(
+                    "betrayed_fugitive",
+                    "truth_whistleblower",
+                    "황동 열쇠를 지켜낸 채 비상 수로로 탈출해 밀수 조직의 음모를 왕실에 알렸을 때",
+                )
+                .build()
+            ),
+        )
+        doyoon_template = engine.create_template_character(
             template_narrative_id=template.id,
             name="도윤",
-            background_description=(
-                "왕실에서 파견된 경비대원. 겉으로는 항구의 밀수 조직을 조사하지만, "
-                "실은 조직과 거래해 왕실의 추적을 피하고 있다."
-            ),
             initial_status=(
                 "정체불명의 배를 감시 중이다. 미라가 자신을 믿고 있다는 사실을 이용해 "
                 "그녀가 찾은 황동 열쇠를 손에 넣으려 한다."
@@ -1073,6 +1115,44 @@ async def main(
                 "threatening",
                 "smirk",
             ],
+        )
+        engine.create_template_character_background_graph(
+            doyoon_template.id,
+            graph=(
+                TemplateCharacterBackgroundGraphSpec.builder()
+                .add_background(
+                    "undercover_guard",
+                    (
+                        "왕실에서 파견된 경비대원. 겉으로는 항구의 밀수 조직을 조사하지만, "
+                        "실은 조직과 거래해 왕실의 추적을 피하고 있다."
+                    ),
+                    is_initial=True,
+                )
+                .add_background(
+                    "exposed_conspirator",
+                    (
+                        "가면을 벗어 던지고 밀수 조직의 공모자 본색을 드러낸 부패 경비대원. "
+                        "자신의 죄가 드러나기 전에 미라에게서 황동 열쇠를 빼앗고 입을 막으려 한다."
+                    ),
+                )
+                .add_background(
+                    "disgraced_traitor",
+                    (
+                        "미라의 탈출로 밀수 조직과의 결탁이 왕실에 폭로되어 지명수배된 전직 경비대원."
+                    ),
+                )
+                .add_transition(
+                    "undercover_guard",
+                    "exposed_conspirator",
+                    "지하 수로에서 밀수 조직 선원들과 합류하며 미라 앞에서 정체를 드러냈을 때",
+                )
+                .add_transition(
+                    "exposed_conspirator",
+                    "disgraced_traitor",
+                    "미라를 놓치고 밀수 조직과의 거래 증거가 왕실에 넘어가 정체가 탄로 났을 때",
+                )
+                .build()
+            ),
         )
 
         story = engine.create_session_narrative(
@@ -1104,6 +1184,30 @@ async def main(
         )
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
+        )
+        print_json_block(
+            "세션에 복제된 캐릭터 Dynamic Background 상태 그래프",
+            [
+                {
+                    "character_id": char.id,
+                    "name": char.name,
+                    "active_background_id": char.background_id,
+                    "active_background": char.background.background,
+                    "backgrounds": [
+                        bg.model_dump(mode="json")
+                        for bg in engine.list_session_character_backgrounds(
+                            session_character_id=char.id
+                        )
+                    ],
+                    "transitions": [
+                        tr.model_dump(mode="json")
+                        for tr in engine.list_session_character_background_transitions(
+                            session_character_id=char.id
+                        )
+                    ],
+                }
+                for char in (mira, doyoon)
+            ],
         )
         engine.update_session_character(mira.id, current_emotion="anxious")
         engine.update_session_character(doyoon.id, current_emotion="watchful")

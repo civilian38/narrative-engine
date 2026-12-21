@@ -10,6 +10,7 @@ from narrative_engine.config import (
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_EMOTION_LENGTH,
 )
+from .template_character_background import TemplateCharacterBackgroundList
 
 
 def _normalize_emotion_list(values: list[str]) -> list[str]:
@@ -29,7 +30,6 @@ def _normalize_emotion_list(values: list[str]) -> list[str]:
 
 class TemplateCharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    background_description: str
     initial_status: str = Field(max_length=MAX_CHARACTER_STATUS_LENGTH)
     available_emotions: list[str] = Field(default_factory=list)
 
@@ -51,18 +51,18 @@ class TemplateCharacterUpdate(BaseModel):
         min_length=1,
         max_length=100,
     )
-    background_description: str | None = None
     initial_status: str | None = Field(
         default=None,
         max_length=MAX_CHARACTER_STATUS_LENGTH,
     )
     available_emotions: list[str] | None = None
+    initial_background_id: int | None = Field(default=None, gt=0)
 
     @field_validator(
         "name",
-        "background_description",
         "initial_status",
         "available_emotions",
+        "initial_background_id",
     )
     @classmethod
     def reject_none(cls, value):
@@ -88,6 +88,11 @@ class TemplateCharacterRetrieve(TemplateCharacterBase):
 
     id: int
     template_narrative_id: int
+    initial_background_id: int | None = None
+    initial_background: TemplateCharacterBackgroundList | None = None
+    character_backgrounds: list[TemplateCharacterBackgroundList] = Field(
+        default_factory=list
+    )
 
 
 class TemplateCharacterList(BaseModel):
@@ -95,5 +100,6 @@ class TemplateCharacterList(BaseModel):
 
     id: int
     name: str
-    background_description: str
+    initial_background_id: int | None = None
+    initial_background: TemplateCharacterBackgroundList | None = None
     available_emotions: list[str] = Field(default_factory=list)

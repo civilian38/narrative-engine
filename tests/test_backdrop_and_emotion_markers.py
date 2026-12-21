@@ -59,7 +59,7 @@ def test_template_and_session_marker_crud_and_cloning(engine):
     # Defaults are empty lists / None.
     plain_template = engine.create_template_narrative_with_background("Plain", "World", "Start")
     assert plain_template.available_backdrops == []
-    plain_tchar = engine.create_template_character(
+    plain_tchar = engine.create_template_character_with_background(
         plain_template.id, "Solo", "Desc", "Calm"
     )
     assert plain_tchar.available_emotions == []
@@ -73,7 +73,7 @@ def test_template_and_session_marker_crud_and_cloning(engine):
     )
     assert template.available_backdrops == ["harbor_pier", "lighthouse_interior"]
 
-    tchar = engine.create_template_character(
+    tchar = engine.create_template_character_with_background(
         template.id,
         "Mira",
         "Cartographer",
@@ -525,14 +525,14 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
         "Storm incoming",
         available_backdrops=["harbor_pier", "lighthouse_interior"],
     )
-    engine.create_template_character(
+    engine.create_template_character_with_background(
         template.id,
         "Alice",
         "Scout",
         "Calm",
         available_emotions=["neutral", "worried", "relieved"],
     )
-    engine.create_template_character(
+    engine.create_template_character_with_background(
         template.id,
         "Bob",
         "Guard",

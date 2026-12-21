@@ -24,31 +24,35 @@ Narrative Engine separates static authoring data (**Templates**) from mutable ru
 TemplateNarrative (initial_background_id, initial_situation, available_backdrops)
  ├── TemplateNarrativeBackground (background)
  │    └── TemplateNarrativeBackgroundTransition (from_background_id -> to_background_id, condition)
- └── TemplateCharacter (background_description, initial_status, available_emotions)
+ └── TemplateCharacter (initial_background_id, initial_status, available_emotions)
+       ├── TemplateCharacterBackground (background)
+       │    └── TemplateCharacterBackgroundTransition (from_background_id -> to_background_id, condition)
        │
-       │  create_session_narrative() clones background graph & characters (including marker lists)
+       │  create_session_narrative() clones world & character background graphs + marker lists
        ▼
 SessionNarrative (title, background_id, situation, user_note, available_backdrops, current_backdrop, story_cutoff_index, pre_cutoff_story_summary)
  ├── SessionNarrativeBackground (read-only snapshot)
  │    └── SessionNarrativeBackgroundTransition (read-only snapshot)
- ├── SessionCharacter (name, background_description, status, available_emotions, current_emotion, memory_cutoff_index, pre_cutoff_memory_summary)
+ ├── SessionCharacter (name, background_id, status, available_emotions, current_emotion, memory_cutoff_index, pre_cutoff_memory_summary)
+ │    ├── SessionCharacterBackground (read-only snapshot)
+ │    │    └── SessionCharacterBackgroundTransition (read-only snapshot)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
  └── SessionTurn (turn_index, background_id, user_input, event_summary, backdrop)
-      └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id, emotion)
+      └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id, speaker_background_id, emotion)
 ```
 
 ### Important Domain Rules
 
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or prompt construction will fail (`InvalidOperationError`, delivered as an `error_fail` stream event).
-- **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateNarrativeBackground`, `TemplateNarrativeBackgroundTransition`, and `TemplateCharacter` records, while existing `SessionNarrative` records and their cloned background snapshots are preserved with `template_narrative_id = None`.
-- **Dynamic Background Authoring vs. Read-Only Session Snapshots**: World backgrounds and transition graphs are authored on `TemplateNarrative` (either atomically via `create_template_narrative_with_background()`, or by calling `create_template_narrative()` followed by `create_template_narrative_background_graph()` with `TemplateNarrativeBackgroundGraphSpec.builder()`). When `create_session_narrative()` runs, the template's entire background graph is deep-cloned into `SessionNarrativeBackground` / `SessionNarrativeBackgroundTransition` (read-only during sessions; `update_session_narrative()` forbids modifying backgrounds). Every `SessionTurn` records the active `background_id` at that turn.
+- **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateNarrativeBackground`, `TemplateNarrativeBackgroundTransition`, `TemplateCharacter`, `TemplateCharacterBackground`, and `TemplateCharacterBackgroundTransition` records, while existing `SessionNarrative` records and their cloned world/character background snapshots are preserved with `template_narrative_id = None`.
+- **Dynamic Background Authoring vs. Read-Only Session Snapshots**: Both world backgrounds (`TemplateNarrativeBackground*`) and character backgrounds (`TemplateCharacterBackground*`) are authored as state graphs on Templates (atomically via `create_template_narrative_with_background()` / `create_template_character_with_background()`, or via bare creation followed by `create_template_*_background_graph()` with `TemplateNarrativeBackgroundGraphSpec.builder()` / `TemplateCharacterBackgroundGraphSpec.builder()`). When `create_session_narrative()` runs, the entire world and character background graphs are deep-cloned into read-only `SessionNarrativeBackground*` and `SessionCharacterBackground*` snapshots (`update_session_narrative()` and `update_session_character()` forbid modifying backgrounds). Direct mid-session characters can be added with a single static snapshot (`create_session_character()`) or a full graph (`create_session_character_with_background_graph()`). Every `SessionTurn` records the active world `background_id`, and every `Dialogue` row in `SessionDialogue` records `speaker_background_id`.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
 - **Strict Character Name-to-ID Validation**: Both story dialogue (`speaker_name` / `speaker_id`) and character opinion updates (`target_character_name` / `target_character_id`) are verified against the session's database character mapping during Pydantic validation and again before persistence, preventing hallucinated characters from reusing existing IDs.
 - **Visual Marker Validation (`backdrop` & `emotion`)**: `available_backdrops` and `available_emotions` store short visual asset tags (each `<= 30` chars, default `[]`). When an allowed list is empty, the LLM must return `null` (and no `backdrop` stream event is emitted). When non-empty, the LLM must choose an exact marker verbatim from the session's `available_backdrops` or the speaker's `available_emotions`; invalid or missing markers fail validation immediately (triggering automatic retry) and are re-verified before DB persistence. `Narration` entries cannot carry an `emotion` (enforced by Pydantic and SQLite `CHECK` constraints). When a character speaks multiple times in one turn, each line keeps its own `SessionDialogue.emotion` while `SessionCharacter.current_emotion` stores the final emotion from that turn.
 - **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
   - Scene backdrop / character emotion markers (`available_backdrops` items, `current_backdrop`, `SessionTurn.backdrop`, `available_emotions` items, `current_emotion`, `SessionDialogue.emotion`): up to **30** chars (`MAX_BACKDROP_LENGTH` / `MAX_EMOTION_LENGTH`).
-  - World background (`TemplateNarrativeBackground.background` / `SessionNarrativeBackground.background`): **1–1,000** chars (`MAX_WORLD_BACKGROUND_LENGTH`), transition `condition`: **1–500** chars (`MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH`).
+  - World background (`TemplateNarrativeBackground.background` / `SessionNarrativeBackground.background`): **1–1,000** chars (`MAX_WORLD_BACKGROUND_LENGTH`); character background (`TemplateCharacterBackground.background` / `SessionCharacterBackground.background`): **1–1,000** chars (`MAX_CHARACTER_BACKGROUND_LENGTH`); transition `condition`: **1–500** chars (`MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH`).
   - World `situation` / `initial_situation`: up to **1,000** chars (`"en"` / DB hard bound), **600** chars (`"ko"` LLM output).
   - Character `status` / `initial_status`: up to **500** chars (`"en"` / DB hard bound), **300** chars (`"ko"` LLM output).
   - Character `memory`: **1–500** chars (`"en"` / DB hard bound), **1–250** chars (`"ko"` LLM output).
@@ -153,17 +157,17 @@ async def run() -> None:
             initial_situation="The lighthouse has been dark for three days.",
             available_backdrops=["harbor_pier", "lighthouse_door", "lighthouse_interior"],
         )
-        engine.create_template_character(
+        engine.create_template_character_with_background(
             template_narrative_id=template.id,
             name="Mira",
-            background_description="A local cartographer tracing lost sea routes.",
+            initial_background="A local cartographer tracing lost sea routes.",
             initial_status="Holding an old brass key found beneath the lighthouse.",
             available_emotions=["neutral", "worried", "surprised", "determined"],
         )
-        engine.create_template_character(
+        engine.create_template_character_with_background(
             template_narrative_id=template.id,
             name="Doyoon",
-            background_description="A royal guard investigating harbor smugglers.",
+            initial_background="A royal guard investigating harbor smugglers.",
             initial_status="Watching an unmarked ship moored at the pier.",
             available_emotions=["calm", "alert", "stern"],
         )

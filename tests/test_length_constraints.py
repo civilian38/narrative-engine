@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from narrative_engine.config import (
     MAX_BACKDROP_LENGTH,
     MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
+    MAX_CHARACTER_BACKGROUND_LENGTH,
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_EMOTION_LENGTH,
     MAX_MEMORY_LENGTH,
@@ -81,7 +82,7 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
         )
 
     # TemplateCharacter.initial_status (max 500)
-    template_char = engine.create_template_character(
+    template_char = engine.create_template_character_with_background(
         template.id,
         "Mira",
         "Cartographer",
@@ -90,11 +91,68 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
     assert len(template_char.initial_status) == MAX_CHARACTER_STATUS_LENGTH
 
     with pytest.raises(ValidationError):
-        engine.create_template_character(
+        engine.create_template_character_with_background(
             template.id,
             "Too Long",
             "Desc",
             "c" * (MAX_CHARACTER_STATUS_LENGTH + 1),
+        )
+    with pytest.raises(ValidationError):
+        engine.create_template_character_with_background(template.id, "Empty BG", "", "Calm")
+    with pytest.raises(ValidationError):
+        engine.create_template_character_with_background(
+            template.id,
+            "Long BG",
+            "b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
+            "Calm",
+        )
+    char_bg_max = engine.create_template_character_background(
+        template_char.id,
+        "b" * MAX_CHARACTER_BACKGROUND_LENGTH,
+    )
+    assert len(char_bg_max.background) == MAX_CHARACTER_BACKGROUND_LENGTH
+    with pytest.raises(ValidationError):
+        engine.create_template_character_background(template_char.id, "")
+    with pytest.raises(ValidationError):
+        engine.create_template_character_background(
+            template_char.id,
+            "b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
+        )
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background(char_bg_max.id, background="")
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background(
+            char_bg_max.id,
+            background="b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
+        )
+    assert template_char.initial_background_id is not None
+    char_tr_max = engine.create_template_character_background_transition(
+        template_char.id,
+        template_char.initial_background_id,
+        char_bg_max.id,
+        "c" * MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
+    )
+    assert len(char_tr_max.condition) == MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH
+    with pytest.raises(ValidationError):
+        engine.create_template_character_background_transition(
+            template_char.id,
+            char_bg_max.id,
+            template_char.initial_background_id,
+            "",
+        )
+    with pytest.raises(ValidationError):
+        engine.create_template_character_background_transition(
+            template_char.id,
+            char_bg_max.id,
+            template_char.initial_background_id,
+            "c" * (MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH + 1),
+        )
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background_transition(char_tr_max.id, condition="")
+    with pytest.raises(ValidationError):
+        engine.update_template_character_background_transition(
+            char_tr_max.id,
+            condition="c" * (MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH + 1),
         )
     with pytest.raises(ValidationError):
         engine.update_template_character(
@@ -839,7 +897,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
             session.add(
                 TemplateCharacter(
                     name="BadChar",
-                    background_description="Desc",
                     initial_status="x" * (MAX_CHARACTER_STATUS_LENGTH + 1),
                     template_narrative_id=template.id,
                 )
@@ -879,7 +936,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
             session.add(
                 SessionCharacter(
                     name="BadSessionChar",
-                    background_description="Desc",
                     status="x" * (MAX_CHARACTER_STATUS_LENGTH + 1),
                     session_narrative_id=story.id,
                 )
@@ -890,7 +946,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
             session.add(
                 SessionCharacter(
                     name="BadMemoryCutoff",
-                    background_description="Desc",
                     status="Ok",
                     memory_cutoff_index=-1,
                     session_narrative_id=story.id,
@@ -902,7 +957,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
             session.add(
                 SessionCharacter(
                     name="BadMemorySummary",
-                    background_description="Desc",
                     status="Ok",
                     pre_cutoff_memory_summary="x" * (MAX_MEMORY_SUMMARY_BLOCK_LENGTH + 1),
                     session_narrative_id=story.id,
@@ -957,7 +1011,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
             session.add(
                 SessionCharacter(
                     name="BadEmotionLen",
-                    background_description="Desc",
                     status="Ok",
                     current_emotion="e" * (MAX_EMOTION_LENGTH + 1),
                     session_narrative_id=story.id,
@@ -984,6 +1037,7 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     position=10,
                     kind=DialogueType.Dialogue,
                     speaker_id=alice.id,
+                    speaker_background_id=alice.background_id,
                     emotion="e" * (MAX_EMOTION_LENGTH + 1),
                     session_turn_id=turn.id,
                 )
@@ -1159,6 +1213,9 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             assert migrated_template.initial_background.background == "Old port"
             migrated_template_char = session.query(TemplateCharacter).one()
             assert migrated_template_char.available_emotions == []
+            assert migrated_template_char.initial_background_id is not None
+            assert migrated_template_char.initial_background is not None
+            assert migrated_template_char.initial_background.background == "Cartographer"
 
             # Confirm user_note, dynamic background, and story compaction columns were added properly.
             migrated_story = session.query(SessionNarrative).one()
@@ -1177,7 +1234,8 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             migrated_story.pre_cutoff_story_summary = "s" * MAX_STORY_SUMMARY_BLOCK_LENGTH
 
             # Confirm memory compaction columns were added with proper defaults.
-            migrated_characters = session.query(SessionCharacter).all()
+            migrated_characters = session.query(SessionCharacter).order_by(SessionCharacter.id).all()
+            assert [c.background.background for c in migrated_characters] == ["Scout", "Guard"]
             for migrated_character in migrated_characters:
                 assert migrated_character.memory_cutoff_index == 0
                 assert migrated_character.pre_cutoff_memory_summary is None
@@ -1199,6 +1257,7 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             migrated_turn.event_summary = "e" * MAX_TURN_EVENT_SUMMARY_LENGTH
 
             migrated_dialogue = session.query(SessionDialogue).one()
+            assert migrated_dialogue.speaker_background_id == migrated_characters[0].background_id
             assert migrated_dialogue.emotion is None
             migrated_dialogue.emotion = "calm"
 

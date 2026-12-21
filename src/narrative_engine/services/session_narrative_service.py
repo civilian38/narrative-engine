@@ -1,14 +1,17 @@
 import logging
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
     SessionCharacter,
+    SessionCharacterBackground,
+    SessionCharacterBackgroundTransition,
     SessionNarrative,
     SessionNarrativeBackground,
     SessionNarrativeBackgroundTransition,
+    TemplateCharacter,
     TemplateNarrative,
 )
 from narrative_engine.domain.schemas.session_narrative import (
@@ -58,7 +61,10 @@ class SessionNarrativeService:
                 TemplateNarrative,
                 template_narrative_id,
                 options=[
-                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.template_characters).options(
+                        selectinload(TemplateCharacter.character_backgrounds),
+                        selectinload(TemplateCharacter.character_background_transitions),
+                    ),
                     selectinload(TemplateNarrative.narrative_backgrounds),
                     selectinload(TemplateNarrative.narrative_background_transitions),
                 ],
@@ -77,6 +83,14 @@ class SessionNarrativeService:
                     "before creating a session."
                 )
 
+            for template_character in template_narrative.template_characters:
+                if template_character.initial_background_id is None:
+                    raise InvalidOperationError(
+                        f"TemplateCharacter id={template_character.id} ({template_character.name!r}) "
+                        "has no initial_background_id configured. Create a template character "
+                        "background and set initial_background_id before creating a session."
+                    )
+
             resolved_backdrops = (
                 list(template_narrative.available_backdrops)
                 if available_backdrops is None
@@ -91,16 +105,19 @@ class SessionNarrativeService:
                 current_backdrop=current_backdrop,
             )
 
+            character_pairs: list[tuple[TemplateCharacter, SessionCharacter]] = []
+            for template_character in template_narrative.template_characters:
+                session_character = SessionCharacter(
+                    name=template_character.name,
+                    status=template_character.initial_status,
+                    available_emotions=list(template_character.available_emotions),
+                )
+                character_pairs.append((template_character, session_character))
+
             session_narrative = SessionNarrative(
                 **data.model_dump(),
                 session_characters=[
-                    SessionCharacter(
-                        name=template_character.name,
-                        background_description=template_character.background_description,
-                        status=template_character.initial_status,
-                        available_emotions=list(template_character.available_emotions),
-                    )
-                    for template_character in template_narrative.template_characters
+                    session_character for _, session_character in character_pairs
                 ],
             )
 
@@ -115,6 +132,22 @@ class SessionNarrativeService:
                 )
                 session.add(session_bg)
                 cloned_backgrounds.append((template_bg.id, session_bg))
+
+            cloned_char_bg_records: list[
+                tuple[TemplateCharacter, SessionCharacter, list[tuple[int, SessionCharacterBackground]]]
+            ] = []
+            for template_character, session_character in character_pairs:
+                char_cloned_bgs: list[tuple[int, SessionCharacterBackground]] = []
+                for template_char_bg in template_character.character_backgrounds:
+                    session_char_bg = SessionCharacterBackground(
+                        session_character_id=session_character.id,
+                        background=template_char_bg.background,
+                    )
+                    session.add(session_char_bg)
+                    char_cloned_bgs.append((template_char_bg.id, session_char_bg))
+                cloned_char_bg_records.append(
+                    (template_character, session_character, char_cloned_bgs)
+                )
 
             session.flush()
 
@@ -141,15 +174,44 @@ class SessionNarrativeService:
             session_narrative.background_id = bg_id_map[
                 template_narrative.initial_background_id
             ]
+
+            for template_character, session_character, char_cloned_bgs in cloned_char_bg_records:
+                char_bg_id_map = {
+                    template_bg_id: session_char_bg.id
+                    for template_bg_id, session_char_bg in char_cloned_bgs
+                }
+                assert template_character.initial_background_id is not None
+                if template_character.initial_background_id not in char_bg_id_map:
+                    raise InvalidOperationError(
+                        f"TemplateCharacter id={template_character.id} initial_background_id="
+                        f"{template_character.initial_background_id} does not match any template character background."
+                    )
+
+                for template_char_tr in template_character.character_background_transitions:
+                    session.add(
+                        SessionCharacterBackgroundTransition(
+                            session_character_id=session_character.id,
+                            from_background_id=char_bg_id_map[template_char_tr.from_background_id],
+                            to_background_id=char_bg_id_map[template_char_tr.to_background_id],
+                            condition=template_char_tr.condition,
+                        )
+                    )
+
+                session_character.background_id = char_bg_id_map[
+                    template_character.initial_background_id
+                ]
+
             session.flush()
 
-            session.expire(session_narrative, ["background"])
+            session.expire(session_narrative, ["background", "session_characters"])
             loaded = session.get(
                 SessionNarrative,
                 session_narrative.id,
                 options=[
-                    selectinload(SessionNarrative.session_characters),
-                    selectinload(SessionNarrative.background),
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
                 ],
             )
             assert loaded is not None
@@ -168,8 +230,10 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters),
-                    selectinload(SessionNarrative.background),
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
                 ]
             )
 
@@ -230,8 +294,10 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters),
-                    selectinload(SessionNarrative.background),
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
                 ]
             )
 
@@ -274,8 +340,10 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters),
-                    selectinload(SessionNarrative.background),
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
                 ],
             )
 
