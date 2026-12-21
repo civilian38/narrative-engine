@@ -10,6 +10,7 @@ from narrative_engine.config import (
     MAX_WORLD_SITUATION_LENGTH,
 )
 from .template_character import TemplateCharacterList
+from .template_narrative_background import TemplateNarrativeBackgroundList
 from .session_narrative import SessionNarrativeListBase
 
 
@@ -31,7 +32,6 @@ def _normalize_backdrop_list(values: list[str]) -> list[str]:
 class TemplateNarrativeBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     template_description: str | None = None
-    world_description: str
     initial_situation: str = Field(max_length=MAX_WORLD_SITUATION_LENGTH)
     available_backdrops: list[str] = Field(default_factory=list)
 
@@ -53,19 +53,19 @@ class TemplateNarrativeUpdate(BaseModel):
         min_length=1,
         max_length=100,
     )
-    world_description: str | None = None
     initial_situation: str | None = Field(
         default=None,
         max_length=MAX_WORLD_SITUATION_LENGTH,
     )
     template_description: str | None = None
     available_backdrops: list[str] | None = None
+    initial_background_id: int | None = Field(default=None, gt=0)
 
     @field_validator(
         "name",
-        "world_description",
         "initial_situation",
         "available_backdrops",
+        "initial_background_id",
     )
     @classmethod
     def reject_none(cls, value):
@@ -90,6 +90,12 @@ class TemplateNarrativeRetrieve(TemplateNarrativeBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    initial_background_id: int | None = None
+    initial_background: TemplateNarrativeBackgroundList | None = None
+
+    narrative_backgrounds: list[TemplateNarrativeBackgroundList] = Field(
+        default_factory=list
+    )
 
     template_characters: list[TemplateCharacterList] = Field(
         default_factory=list
@@ -106,3 +112,4 @@ class TemplateNarrativeList(BaseModel):
     id: int
     name: str
     template_description: str | None = None
+    initial_background_id: int | None = None

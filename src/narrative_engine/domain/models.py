@@ -13,19 +13,283 @@ from sqlalchemy.orm import (
 
 from narrative_engine.config import (
     MAX_BACKDROP_LENGTH,
+    MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
     MAX_CHARACTER_STATUS_LENGTH,
     MAX_EMOTION_LENGTH,
     MAX_MEMORY_LENGTH,
     MAX_OPINION_LENGTH,
     MAX_TURN_EVENT_SUMMARY_LENGTH,
+    MAX_WORLD_BACKGROUND_LENGTH,
     MAX_WORLD_SITUATION_LENGTH,
     MAX_STORY_SUMMARY_BLOCK_LENGTH,
-    MAX_MEMORY_SUMMARY_BLOCK_LENGTH
+    MAX_MEMORY_SUMMARY_BLOCK_LENGTH,
 )
 
 
 class Base(DeclarativeBase):
     pass
+
+
+class TemplateNarrativeBackground(Base):
+    __tablename__ = "template_narrative_background"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "template_narrative_id",
+            "id",
+            name="uq_template_narrative_background_owner_id",
+        ),
+        CheckConstraint(
+            f"length(background) <= {MAX_WORLD_BACKGROUND_LENGTH}",
+            name="ck_template_narrative_background_length",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True
+    )
+
+    background: Mapped[str] = mapped_column(
+        String(MAX_WORLD_BACKGROUND_LENGTH),
+        nullable=False
+    )
+
+    template_narrative_id: Mapped[int] = mapped_column(
+        ForeignKey("template_narrative.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    template_narrative: Mapped["TemplateNarrative"] = relationship(
+        back_populates="narrative_backgrounds",
+        foreign_keys=[template_narrative_id],
+    )
+
+    outgoing_transitions: Mapped[list["TemplateNarrativeBackgroundTransition"]] = relationship(
+        back_populates="from_background",
+        foreign_keys="TemplateNarrativeBackgroundTransition.from_background_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="TemplateNarrativeBackgroundTransition.id",
+    )
+
+    incoming_transitions: Mapped[list["TemplateNarrativeBackgroundTransition"]] = relationship(
+        back_populates="to_background",
+        foreign_keys="TemplateNarrativeBackgroundTransition.to_background_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="TemplateNarrativeBackgroundTransition.id",
+    )
+
+
+class TemplateNarrativeBackgroundTransition(Base):
+    __tablename__ = "template_narrative_background_transition"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "from_background_id",
+            "to_background_id",
+            name="uq_template_narrative_bg_transition_pair",
+        ),
+        CheckConstraint(
+            "from_background_id != to_background_id",
+            name="ck_template_narrative_bg_transition_no_self",
+        ),
+        CheckConstraint(
+            f"length(condition) <= {MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH}",
+            name="ck_template_narrative_bg_transition_condition_length",
+        ),
+        ForeignKeyConstraint(
+            ["template_narrative_id", "from_background_id"],
+            [
+                "template_narrative_background.template_narrative_id",
+                "template_narrative_background.id",
+            ],
+            ondelete="CASCADE",
+            name="fk_template_bg_transition_from_owner",
+        ),
+        ForeignKeyConstraint(
+            ["template_narrative_id", "to_background_id"],
+            [
+                "template_narrative_background.template_narrative_id",
+                "template_narrative_background.id",
+            ],
+            ondelete="CASCADE",
+            name="fk_template_bg_transition_to_owner",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True
+    )
+
+    template_narrative_id: Mapped[int] = mapped_column(
+        ForeignKey("template_narrative.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    from_background_id: Mapped[int] = mapped_column(
+        ForeignKey("template_narrative_background.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    to_background_id: Mapped[int] = mapped_column(
+        ForeignKey("template_narrative_background.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    condition: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH),
+        nullable=False
+    )
+
+    template_narrative: Mapped["TemplateNarrative"] = relationship(
+        back_populates="narrative_background_transitions",
+        foreign_keys=[template_narrative_id],
+        overlaps="from_background,to_background,outgoing_transitions,incoming_transitions",
+    )
+
+    from_background: Mapped["TemplateNarrativeBackground"] = relationship(
+        back_populates="outgoing_transitions",
+        foreign_keys=[from_background_id],
+        overlaps="template_narrative,narrative_background_transitions,to_background,incoming_transitions",
+    )
+
+    to_background: Mapped["TemplateNarrativeBackground"] = relationship(
+        back_populates="incoming_transitions",
+        foreign_keys=[to_background_id],
+        overlaps="template_narrative,narrative_background_transitions,from_background,outgoing_transitions",
+    )
+
+
+class SessionNarrativeBackground(Base):
+    __tablename__ = "session_narrative_background"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session_narrative_id",
+            "id",
+            name="uq_session_narrative_background_owner_id",
+        ),
+        CheckConstraint(
+            f"length(background) <= {MAX_WORLD_BACKGROUND_LENGTH}",
+            name="ck_session_narrative_background_length",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True
+    )
+
+    background: Mapped[str] = mapped_column(
+        String(MAX_WORLD_BACKGROUND_LENGTH),
+        nullable=False
+    )
+
+    session_narrative_id: Mapped[int] = mapped_column(
+        ForeignKey("session_narrative.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    session_narrative: Mapped["SessionNarrative"] = relationship(
+        back_populates="narrative_backgrounds",
+        foreign_keys=[session_narrative_id],
+    )
+
+    outgoing_transitions: Mapped[list["SessionNarrativeBackgroundTransition"]] = relationship(
+        back_populates="from_background",
+        foreign_keys="SessionNarrativeBackgroundTransition.from_background_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="SessionNarrativeBackgroundTransition.id",
+    )
+
+    incoming_transitions: Mapped[list["SessionNarrativeBackgroundTransition"]] = relationship(
+        back_populates="to_background",
+        foreign_keys="SessionNarrativeBackgroundTransition.to_background_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="SessionNarrativeBackgroundTransition.id",
+    )
+
+
+class SessionNarrativeBackgroundTransition(Base):
+    __tablename__ = "session_narrative_background_transition"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "from_background_id",
+            "to_background_id",
+            name="uq_session_narrative_bg_transition_pair",
+        ),
+        CheckConstraint(
+            "from_background_id != to_background_id",
+            name="ck_session_narrative_bg_transition_no_self",
+        ),
+        CheckConstraint(
+            f"length(condition) <= {MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH}",
+            name="ck_session_narrative_bg_transition_condition_length",
+        ),
+        ForeignKeyConstraint(
+            ["session_narrative_id", "from_background_id"],
+            [
+                "session_narrative_background.session_narrative_id",
+                "session_narrative_background.id",
+            ],
+            ondelete="CASCADE",
+            name="fk_session_bg_transition_from_owner",
+        ),
+        ForeignKeyConstraint(
+            ["session_narrative_id", "to_background_id"],
+            [
+                "session_narrative_background.session_narrative_id",
+                "session_narrative_background.id",
+            ],
+            ondelete="CASCADE",
+            name="fk_session_bg_transition_to_owner",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        primary_key=True
+    )
+
+    session_narrative_id: Mapped[int] = mapped_column(
+        ForeignKey("session_narrative.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    from_background_id: Mapped[int] = mapped_column(
+        ForeignKey("session_narrative_background.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    to_background_id: Mapped[int] = mapped_column(
+        ForeignKey("session_narrative_background.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    condition: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH),
+        nullable=False
+    )
+
+    session_narrative: Mapped["SessionNarrative"] = relationship(
+        back_populates="narrative_background_transitions",
+        foreign_keys=[session_narrative_id],
+        overlaps="from_background,to_background,outgoing_transitions,incoming_transitions",
+    )
+
+    from_background: Mapped["SessionNarrativeBackground"] = relationship(
+        back_populates="outgoing_transitions",
+        foreign_keys=[from_background_id],
+        overlaps="session_narrative,narrative_background_transitions,to_background,incoming_transitions",
+    )
+
+    to_background: Mapped["SessionNarrativeBackground"] = relationship(
+        back_populates="incoming_transitions",
+        foreign_keys=[to_background_id],
+        overlaps="session_narrative,narrative_background_transitions,from_background,outgoing_transitions",
+    )
 
 
 class TemplateNarrative(Base):
@@ -36,10 +300,22 @@ class TemplateNarrative(Base):
             f"length(initial_situation) <= {MAX_WORLD_SITUATION_LENGTH}",
             name="ck_template_narrative_initial_situation_length",
         ),
+        ForeignKeyConstraint(
+            ["id", "initial_background_id"],
+            [
+                "template_narrative_background.template_narrative_id",
+                "template_narrative_background.id",
+            ],
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_template_narrative_initial_background",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
-        primary_key=True
+        primary_key=True,
+        autoincrement=True,
     )
 
     name: Mapped[str] = mapped_column(
@@ -50,11 +326,6 @@ class TemplateNarrative(Base):
     template_description: Mapped[str | None] = mapped_column(
         Text,
         nullable=True
-    )
-
-    world_description: Mapped[str] = mapped_column(
-        Text,
-        nullable=False
     )
 
     initial_situation: Mapped[str] = mapped_column(
@@ -69,6 +340,12 @@ class TemplateNarrative(Base):
         server_default="[]",
     )
 
+    initial_background_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+
     template_characters: Mapped[List["TemplateCharacter"]] = relationship(
         back_populates="template_narrative",
         cascade="all, delete-orphan",
@@ -78,6 +355,29 @@ class TemplateNarrative(Base):
     session_narratives: Mapped[List["SessionNarrative"]] = relationship(
         back_populates="template_narrative",
         passive_deletes=True,
+    )
+
+    narrative_backgrounds: Mapped[List["TemplateNarrativeBackground"]] = relationship(
+        back_populates="template_narrative",
+        foreign_keys="TemplateNarrativeBackground.template_narrative_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="TemplateNarrativeBackground.id",
+    )
+
+    narrative_background_transitions: Mapped[List["TemplateNarrativeBackgroundTransition"]] = relationship(
+        back_populates="template_narrative",
+        foreign_keys="TemplateNarrativeBackgroundTransition.template_narrative_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="TemplateNarrativeBackgroundTransition.id",
+    )
+
+    initial_background: Mapped["TemplateNarrativeBackground | None"] = relationship(
+        primaryjoin="TemplateNarrative.initial_background_id == TemplateNarrativeBackground.id",
+        foreign_keys=[initial_background_id],
+        viewonly=True,
+        uselist=False,
     )
 
 
@@ -147,10 +447,22 @@ class SessionNarrative(Base):
             f"current_backdrop IS NULL OR length(current_backdrop) <= {MAX_BACKDROP_LENGTH}",
             name="ck_session_narrative_current_backdrop_length",
         ),
+        ForeignKeyConstraint(
+            ["id", "background_id"],
+            [
+                "session_narrative_background.session_narrative_id",
+                "session_narrative_background.id",
+            ],
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_session_narrative_current_background",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
-        primary_key=True
+        primary_key=True,
+        autoincrement=True,
     )
 
     title: Mapped[str] = mapped_column(
@@ -158,9 +470,33 @@ class SessionNarrative(Base):
         nullable=False
     )
 
-    world_description: Mapped[str] = mapped_column(
-        Text,
-        nullable=False
+    background_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+
+    narrative_backgrounds: Mapped[List["SessionNarrativeBackground"]] = relationship(
+        back_populates="session_narrative",
+        foreign_keys="SessionNarrativeBackground.session_narrative_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="SessionNarrativeBackground.id",
+    )
+
+    narrative_background_transitions: Mapped[List["SessionNarrativeBackgroundTransition"]] = relationship(
+        back_populates="session_narrative",
+        foreign_keys="SessionNarrativeBackgroundTransition.session_narrative_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="SessionNarrativeBackgroundTransition.id",
+    )
+
+    background: Mapped["SessionNarrativeBackground | None"] = relationship(
+        primaryjoin="SessionNarrative.background_id == SessionNarrativeBackground.id",
+        foreign_keys=[background_id],
+        viewonly=True,
+        uselist=False,
     )
 
     situation: Mapped[str] = mapped_column(
@@ -481,6 +817,17 @@ class SessionTurn(Base):
             f"backdrop IS NULL OR length(backdrop) <= {MAX_BACKDROP_LENGTH}",
             name="ck_session_turn_backdrop_length",
         ),
+        ForeignKeyConstraint(
+            ["session_narrative_id", "background_id"],
+            [
+                "session_narrative_background.session_narrative_id",
+                "session_narrative_background.id",
+            ],
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_session_turn_background_session",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -510,6 +857,22 @@ class SessionTurn(Base):
         default=None,
     )
 
+    background_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "session_narrative_background.id",
+            name="fk_session_turn_background_id",
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        nullable=False,
+    )
+
+    background: Mapped["SessionNarrativeBackground"] = relationship(
+        foreign_keys=[background_id],
+        overlaps="session_narrative,session_turns",
+    )
+
     session_narrative_id: Mapped[int] = mapped_column(
         ForeignKey('session_narrative.id', ondelete='CASCADE'),
         nullable=False
@@ -517,6 +880,8 @@ class SessionTurn(Base):
 
     session_narrative: Mapped["SessionNarrative"] = relationship(
         back_populates="session_turns",
+        foreign_keys=[session_narrative_id],
+        overlaps="background",
     )
 
     session_character_memories: Mapped[List["SessionCharacterMemory"]] = relationship(

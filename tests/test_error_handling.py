@@ -169,7 +169,7 @@ def test_generate_structured_output_raises_exceed_max_retries_error(monkeypatch)
 
 
 def test_local_model_discards_partial_character_updates_when_later_update_fails(engine, monkeypatch):
-    template = engine.create_template_narrative("Quest", "World", "Before")
+    template = engine.create_template_narrative_with_background("Quest", "World", "Before")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")

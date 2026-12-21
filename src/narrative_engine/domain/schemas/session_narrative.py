@@ -11,6 +11,7 @@ from narrative_engine.config import (
     MAX_WORLD_SITUATION_LENGTH,
 )
 from .session_character import SessionCharacterList
+from .session_narrative_background import SessionNarrativeBackgroundList
 
 
 def _normalize_backdrop_list(values: list[str]) -> list[str]:
@@ -44,7 +45,6 @@ def _normalize_optional_backdrop(value: str | None) -> str | None:
 
 class SessionNarrativeBase(BaseModel):
     title: str = Field(min_length=1, max_length=100)
-    world_description: str
     situation: str = Field(max_length=MAX_WORLD_SITUATION_LENGTH)
     user_note: str | None = None
     available_backdrops: list[str] = Field(default_factory=list)
@@ -75,7 +75,6 @@ class SessionNarrativeUpdate(BaseModel):
         min_length=1,
         max_length=100,
     )
-    world_description: str | None = None
     situation: str | None = Field(
         default=None,
         max_length=MAX_WORLD_SITUATION_LENGTH,
@@ -86,7 +85,6 @@ class SessionNarrativeUpdate(BaseModel):
 
     @field_validator(
         "title",
-        "world_description",
         "situation",
         "available_backdrops",
     )
@@ -137,6 +135,8 @@ class SessionNarrativeRetrieve(SessionNarrativeBase):
 
     id: int
     template_narrative_id: int | None
+    background_id: int
+    background: SessionNarrativeBackgroundList
     story_cutoff_index: int = Field(default=0, ge=0)
     pre_cutoff_story_summary: str | None = Field(
         default=None,

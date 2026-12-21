@@ -57,7 +57,7 @@ def test_story_and_dialogue_json_schema_require_markers_in_declaration_order():
 
 def test_template_and_session_marker_crud_and_cloning(engine):
     # Defaults are empty lists / None.
-    plain_template = engine.create_template_narrative("Plain", "World", "Start")
+    plain_template = engine.create_template_narrative_with_background("Plain", "World", "Start")
     assert plain_template.available_backdrops == []
     plain_tchar = engine.create_template_character(
         plain_template.id, "Solo", "Desc", "Calm"
@@ -65,7 +65,7 @@ def test_template_and_session_marker_crud_and_cloning(engine):
     assert plain_tchar.available_emotions == []
 
     # Create with marker lists (normalization: strip & deduplicate preserving order).
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Harbor",
         "Foggy port",
         "Storm incoming",
@@ -180,7 +180,7 @@ def test_template_and_session_marker_crud_and_cloning(engine):
 
 
 def test_session_turn_backdrop_and_dialogue_emotion_crud(engine):
-    template = engine.create_template_narrative("Harbor", "World", "Start")
+    template = engine.create_template_narrative_with_background("Harbor", "World", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -384,7 +384,7 @@ def test_llm_io_validates_backdrop_and_per_character_emotions():
 
 @pytest.mark.parametrize("pack", [EN_PROMPT_PACK, KO_PROMPT_PACK])
 def test_story_prompt_includes_backdrop_and_emotion_markers_and_guidance(engine, pack):
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Harbor",
         "Foggy port",
         "Storm incoming",
@@ -519,7 +519,7 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Harbor",
         "Foggy port",
         "Storm incoming",
@@ -706,7 +706,7 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
 
 
 def test_push_story_creation_result_rejects_unconfigured_markers_at_db_boundary(engine):
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Harbor",
         "World",
         "Before",

@@ -21,28 +21,34 @@ Developers define reusable world and character templates, instantiate playable s
 Narrative Engine separates static authoring data (**Templates**) from mutable runtime state (**Sessions**):
 
 ```text
-TemplateNarrative (world_description, initial_situation, available_backdrops)
+TemplateNarrative (initial_background_id, initial_situation, available_backdrops)
+ ├── TemplateNarrativeBackground (background)
+ │    └── TemplateNarrativeBackgroundTransition (from_background_id -> to_background_id, condition)
  └── TemplateCharacter (background_description, initial_status, available_emotions)
        │
-       │  create_session_narrative() snapshots world & clones characters (including marker lists)
+       │  create_session_narrative() clones background graph & characters (including marker lists)
        ▼
-SessionNarrative (title, world_description, situation, user_note, available_backdrops, current_backdrop, story_cutoff_index, pre_cutoff_story_summary)
+SessionNarrative (title, background_id, situation, user_note, available_backdrops, current_backdrop, story_cutoff_index, pre_cutoff_story_summary)
+ ├── SessionNarrativeBackground (read-only snapshot)
+ │    └── SessionNarrativeBackgroundTransition (read-only snapshot)
  ├── SessionCharacter (name, background_description, status, available_emotions, current_emotion, memory_cutoff_index, pre_cutoff_memory_summary)
  │    ├── SessionCharacterOpinion (directed: from_character -> to_character)
  │    └── SessionCharacterMemory  (per-character memory of a SessionTurn)
- └── SessionTurn (turn_index, user_input, event_summary, backdrop)
+ └── SessionTurn (turn_index, background_id, user_input, event_summary, backdrop)
       └── SessionDialogue (position, kind: Narration | Dialogue, speaker_id, emotion)
 ```
 
 ### Important Domain Rules
 
 - **Pairwise Opinions Required Before Generation**: When building story prompts, every `SessionCharacter` in a session expects an outgoing `SessionCharacterOpinion` toward every other character in that same session. Create initial pairwise opinions before calling `stream_story_creation()`, or prompt construction will fail (`InvalidOperationError`, delivered as an `error_fail` stream event).
-- **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateCharacter` records, while existing `SessionNarrative` records are preserved with `template_narrative_id = None`.
+- **Independent Sessions**: Deleting a `TemplateNarrative` cascades to its `TemplateNarrativeBackground`, `TemplateNarrativeBackgroundTransition`, and `TemplateCharacter` records, while existing `SessionNarrative` records and their cloned background snapshots are preserved with `template_narrative_id = None`.
+- **Dynamic Background Authoring vs. Read-Only Session Snapshots**: World backgrounds and transition graphs are authored on `TemplateNarrative` (either atomically via `create_template_narrative_with_background()`, or by calling `create_template_narrative()` followed by `create_template_narrative_background_graph()` with `TemplateNarrativeBackgroundGraphSpec.builder()`). When `create_session_narrative()` runs, the template's entire background graph is deep-cloned into `SessionNarrativeBackground` / `SessionNarrativeBackgroundTransition` (read-only during sessions; `update_session_narrative()` forbids modifying backgrounds). Every `SessionTurn` records the active `background_id` at that turn.
 - **History Preservation on Character Deletion**: A `SessionCharacter` referenced as the `speaker_id` of any `SessionDialogue` cannot be deleted directly (`InvalidOperationError`). Delete the referencing dialogues first, or delete the entire `SessionNarrative` (which cascades cleanly to all characters, turns, dialogues, opinions, and memories).
 - **Strict Character Name-to-ID Validation**: Both story dialogue (`speaker_name` / `speaker_id`) and character opinion updates (`target_character_name` / `target_character_id`) are verified against the session's database character mapping during Pydantic validation and again before persistence, preventing hallucinated characters from reusing existing IDs.
 - **Visual Marker Validation (`backdrop` & `emotion`)**: `available_backdrops` and `available_emotions` store short visual asset tags (each `<= 30` chars, default `[]`). When an allowed list is empty, the LLM must return `null` (and no `backdrop` stream event is emitted). When non-empty, the LLM must choose an exact marker verbatim from the session's `available_backdrops` or the speaker's `available_emotions`; invalid or missing markers fail validation immediately (triggering automatic retry) and are re-verified before DB persistence. `Narration` entries cannot carry an `emotion` (enforced by Pydantic and SQLite `CHECK` constraints). When a character speaks multiple times in one turn, each line keeps its own `SessionDialogue.emotion` while `SessionCharacter.current_emotion` stores the final emotion from that turn.
 - **Text Length Constraints**: SQLite `CHECK` constraints and Pydantic CRUD schemas enforce global hard upper bounds (aligned with `"en"`), while LLM prompt instructions and structured-output validation enforce per-language limits configured on the active `PromptPack` (with tighter character limits for `"ko"` to balance token density; custom `PromptPack` values are validated against the global DB hard bounds at initialization):
   - Scene backdrop / character emotion markers (`available_backdrops` items, `current_backdrop`, `SessionTurn.backdrop`, `available_emotions` items, `current_emotion`, `SessionDialogue.emotion`): up to **30** chars (`MAX_BACKDROP_LENGTH` / `MAX_EMOTION_LENGTH`).
+  - World background (`TemplateNarrativeBackground.background` / `SessionNarrativeBackground.background`): **1–1,000** chars (`MAX_WORLD_BACKGROUND_LENGTH`), transition `condition`: **1–500** chars (`MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH`).
   - World `situation` / `initial_situation`: up to **1,000** chars (`"en"` / DB hard bound), **600** chars (`"ko"` LLM output).
   - Character `status` / `initial_status`: up to **500** chars (`"en"` / DB hard bound), **300** chars (`"ko"` LLM output).
   - Character `memory`: **1–500** chars (`"en"` / DB hard bound), **1–250** chars (`"ko"` LLM output).
@@ -141,9 +147,9 @@ async def run() -> None:
         await engine.initialize()
 
         # 1. Author reusable templates (optional visual markers: <=30 chars each).
-        template = engine.create_template_narrative(
+        template = engine.create_template_narrative_with_background(
             name="Mist Harbor",
-            world_description="A northern port city where magic is fading.",
+            initial_background="A northern port city where magic is fading.",
             initial_situation="The lighthouse has been dark for three days.",
             available_backdrops=["harbor_pier", "lighthouse_door", "lighthouse_interior"],
         )

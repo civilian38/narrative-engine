@@ -11,7 +11,7 @@ from narrative_engine.services.llm_service import LLMService
 
 
 def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
-    template = engine.create_template_narrative("Quest", "A mountain town", "A storm is coming")
+    template = engine.create_template_narrative_with_background("Quest", "A mountain town", "A storm is coming")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "A scout", "Worried")
     bob = engine.create_session_character(story.id, "Bob", "A keeper", "Calm")
@@ -41,7 +41,7 @@ def test_create_story_prompt_includes_state_history_and_allowed_ids(engine):
 
 
 def test_push_story_and_character_updates_persists_complete_turn(engine):
-    template = engine.create_template_narrative("Quest", "World", "Before")
+    template = engine.create_template_narrative_with_background("Quest", "World", "Before")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -99,7 +99,7 @@ def test_push_story_and_character_updates_persists_complete_turn(engine):
 
 
 def test_push_story_and_character_updates_rolls_back_on_invalid_opinion_target(engine):
-    template = engine.create_template_narrative("Quest", "World", "Before")
+    template = engine.create_template_narrative_with_background("Quest", "World", "Before")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     other_story = engine.create_session_narrative(template.id, title="Other")
@@ -143,7 +143,7 @@ def test_push_story_and_character_updates_rolls_back_on_invalid_opinion_target(e
 
 
 def test_llm_service_prompt_loaders_avoid_n_plus_one_queries(engine):
-    template = engine.create_template_narrative("Harbor", "Foggy port", "Storm incoming")
+    template = engine.create_template_narrative_with_background("Harbor", "Foggy port", "Storm incoming")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -341,7 +341,7 @@ def test_story_and_opinion_schema_validate_character_name_against_db_mapping():
 
 
 def test_create_prompts_with_validation_context_include_db_character_names(engine):
-    template = engine.create_template_narrative("항구", "안개 낀 항구", "초기 상황")
+    template = engine.create_template_narrative_with_background("항구", "안개 낀 항구", "초기 상황")
     story = engine.create_session_narrative(template.id)
     mira = engine.create_session_character(story.id, "미라", "지도 제작자", "긴장")
     doyun = engine.create_session_character(story.id, "도윤", "경비대원", "침착")
@@ -377,7 +377,7 @@ def test_create_prompts_with_validation_context_include_db_character_names(engin
 
 
 def test_push_story_and_character_updates_rejects_mismatched_db_character_names(engine):
-    template = engine.create_template_narrative("항구", "세계관", "초기 상황")
+    template = engine.create_template_narrative_with_background("항구", "세계관", "초기 상황")
     story = engine.create_session_narrative(template.id)
     mira = engine.create_session_character(story.id, "미라", "지도 제작자", "긴장")
     doyun = engine.create_session_character(story.id, "도윤", "경비대원", "침착")

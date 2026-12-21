@@ -78,7 +78,7 @@ def test_pending_user_inputs_do_not_corrupt_turn_order_or_character_update_promp
 
             await test_engine.initialize()
             try:
-                template = test_engine.create_template_narrative("Harbor", "Foggy port", "SITUATION_0")
+                template = test_engine.create_template_narrative_with_background("Harbor", "Foggy port", "SITUATION_0")
                 story = test_engine.create_session_narrative(template.id)
                 alice = test_engine.create_session_character(story.id, "Alice", "Scout", "ALICE_STATUS_0")
                 bob = test_engine.create_session_character(story.id, "Bob", "Guard", "BOB_STATUS_0")
@@ -413,7 +413,7 @@ def test_character_memory_summary_runs_only_after_all_character_updates_finish(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Citadel", "Ancient keep", "Calm evening.")
+    template = engine.create_template_narrative_with_background("Citadel", "Ancient keep", "Calm evening.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Steady")
@@ -646,7 +646,7 @@ def test_character_updates_preempt_already_queued_memory_summary_task(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Keep", "Stone fortress", "Before.")
+    template = engine.create_template_narrative_with_background("Keep", "Stone fortress", "Before.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -768,7 +768,7 @@ def test_multiple_pending_user_inputs_preserve_fifo_order_after_character_update
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Plaza", "Busy square", "Quiet morning.")
+    template = engine.create_template_narrative_with_background("Plaza", "Busy square", "Quiet morning.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -1023,7 +1023,7 @@ def test_main_observers_and_diagnostics_work_with_llama_server_client(
                 test_engine, trigger_ratio=0.01, target_ratio=0.005
             )
 
-            template = test_engine.create_template_narrative("항구", "세계관", "초기 상황")
+            template = test_engine.create_template_narrative_with_background("항구", "세계관", "초기 상황")
             test_engine.create_template_character(template.id, "미라", "지도 제작자", "대기 중")
             story = test_engine.create_session_narrative(template.id)
             mira = test_engine.list_session_characters(session_narrative_id=story.id)[0]
@@ -1134,7 +1134,7 @@ def test_stream_story_creation_retries_on_mismatched_speaker_name_for_allowed_id
             language="ko",
         ) as test_engine:
             await test_engine.initialize()
-            template = test_engine.create_template_narrative("항구", "지하 수로", "긴박한 대치")
+            template = test_engine.create_template_narrative_with_background("항구", "지하 수로", "긴박한 대치")
             story = test_engine.create_session_narrative(template.id)
             mira = test_engine.create_session_character(story.id, "미라", "지도 제작자", "분노")
             doyun = test_engine.create_session_character(story.id, "도윤", "경비대원", "냉정")
@@ -1350,7 +1350,7 @@ def test_stream_story_creation_emits_error_fail_after_exhausting_speaker_name_re
             language="ko",
         ) as test_engine:
             await test_engine.initialize()
-            template = test_engine.create_template_narrative("항구", "지하 수로", "초기 상황")
+            template = test_engine.create_template_narrative_with_background("항구", "지하 수로", "초기 상황")
             story = test_engine.create_session_narrative(template.id)
             mira = test_engine.create_session_character(story.id, "미라", "지도 제작자", "분노")
             doyun = test_engine.create_session_character(story.id, "도윤", "경비대원", "냉정")
@@ -1418,7 +1418,7 @@ def test_character_updates_run_concurrently_and_respect_max_concurrency_limit(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Arena", "Grand hall", "Before.")
+    template = engine.create_template_narrative_with_background("Arena", "Grand hall", "Before.")
     story = engine.create_session_narrative(template.id)
     characters = [
         engine.create_session_character(story.id, f"Char{i}", f"Role {i}", "Calm")
@@ -1515,7 +1515,7 @@ def test_character_update_batch_cancels_siblings_and_rolls_back_on_failure(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Vault", "Deep vault", "Sealed.")
+    template = engine.create_template_narrative_with_background("Vault", "Deep vault", "Sealed.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -1637,7 +1637,7 @@ def test_db_validation_error_after_story_creation_does_not_retry_story_generatio
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Tower", "High spire", "Quiet.")
+    template = engine.create_template_narrative_with_background("Tower", "High spire", "Quiet.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -1713,7 +1713,7 @@ def test_summary_batch_runs_concurrently_and_respects_max_concurrency_limit(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Citadel", "Ancient keep", "Calm evening.")
+    template = engine.create_template_narrative_with_background("Citadel", "Ancient keep", "Calm evening.")
     story = engine.create_session_narrative(template.id)
     characters = [
         engine.create_session_character(story.id, f"Char{i}", f"Role {i}", "Calm")
@@ -1815,7 +1815,7 @@ def test_summary_batch_partial_failure_persists_successful_summaries_and_respect
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    template = engine.create_template_narrative_with_background("Harbor", "Foggy docks", "Quiet.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -1912,7 +1912,7 @@ def test_story_creation_thinking_budget_adapts_to_spare_unified_context(
     engine,
     monkeypatch,
 ):
-    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    template = engine.create_template_narrative_with_background("Harbor", "Foggy docks", "Quiet.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -2048,7 +2048,7 @@ def test_story_creation_retries_when_stream_contains_only_reasoning_chunks(
 ):
     from types import SimpleNamespace
 
-    template = engine.create_template_narrative("Harbor", "Foggy docks", "Quiet.")
+    template = engine.create_template_narrative_with_background("Harbor", "Foggy docks", "Quiet.")
     story = engine.create_session_narrative(template.id)
 
     patch_llama_server(monkeypatch)

@@ -10,6 +10,10 @@ from narrative_engine.config import (
     SUMMARY_TARGET_CONTEXT_RATIO,
     SUMMARY_TRIGGER_CONTEXT_RATIO,
 )
+from narrative_engine import (
+    NarrativeEngine,
+    TemplateNarrativeBackgroundGraphSpec,
+)
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
@@ -18,12 +22,12 @@ from narrative_engine.domain.models import (
     SessionDialogue,
     SessionDialogue as SessionDialogueModel,
     SessionNarrative,
+    SessionNarrativeBackground,
     SessionTurn,
 )
 from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItemType,
 )
-from narrative_engine.engine import NarrativeEngine
 from narrative_engine.exceptions import ResourceNotFoundError
 from narrative_engine.prompts import (
     CharacterMemorySummaryInput,
@@ -200,12 +204,19 @@ def print_database_results(
 ) -> None:
     """Print the generated turn and character-update rows read back from DB."""
     turn = engine.get_session_turn(turn_id)
+    session_narrative = engine.get_session_narrative(session_narrative_id)
     print(f"\n========== DB 재조회: 생성된 이야기 턴 id={turn_id} ==========")
     print_database_record(
         engine,
         SessionNarrative,
         session_narrative_id,
         "세션 이야기의 현재 설정 및 상황",
+    )
+    print_database_record(
+        engine,
+        SessionNarrativeBackground,
+        session_narrative.background_id,
+        "세션 이야기의 현재 활성 세계관 배경 (SessionNarrativeBackground)",
     )
     print_database_record(
         engine,
@@ -935,7 +946,6 @@ async def main(
         # uncomment to see all formatted raw model outputs
         # attach_raw_output_printer(engine)
 
-        # 요약 실행 과정을 확인할 수 있도록 데모 트리거 비율과 요약 옵저버를 연결합니다.
         enable_demo_summary_trigger(engine)
         attach_summary_observer(engine)
         print_json_block(
@@ -954,10 +964,6 @@ async def main(
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
-            world_description=(
-                "마법이 사라져가는 왕국의 북쪽 항구 도시. "
-                "도시에는 오래된 등대와 봉인된 지하 수로가 있다."
-            ),
             initial_situation=(
                 "등대의 불빛이 사흘째 꺼져 있고, 항구에 정체불명의 배가 들어왔다. "
                 "미라는 도윤이 밀수 조직의 거래를 막으려 한다고 믿고 함께 움직인다."
@@ -969,6 +975,71 @@ async def main(
                 "underground_canal",
                 "canal_ambush",
             ],
+        )
+        background_graph = (
+            TemplateNarrativeBackgroundGraphSpec.builder()
+            .add_background(
+                "harbor_investigation",
+                (
+                    "마법이 사라져가는 왕국의 북쪽 항구 도시. "
+                    "도시에는 오래된 등대와 봉인된 지하 수로가 있으며, "
+                    "사흘 전 등대 불빛이 꺼진 뒤 항구에 정체불명의 밀수 조직이 암약하고 있다."
+                ),
+                is_initial=True,
+            )
+            .add_background(
+                "canal_betrayal",
+                (
+                    "왕실 경비대원 도윤이 밀수 조직과 결탁해 있었음이 드러났다. "
+                    "등대 아래 봉인된 지하 수로는 이제 밀수 조직의 비밀 접선 거점이자 "
+                    "무장한 선원들이 포위한 막다른 전장으로 변모했다."
+                ),
+            )
+            .add_background(
+                "ending_truth_exposed",
+                (
+                    "미라가 황동 열쇠와 밀수 증거를 지켜낸 채 비상 수로로 탈출하는 데 성공했다. "
+                    "도윤과 밀수 조직의 결탁이 왕실에 폭로되고, 등대의 불빛이 다시 켜지며 "
+                    "북쪽 항구 도시에 서서히 질서가 돌아오기 시작한다."
+                ),
+            )
+            .add_background(
+                "ending_smuggler_shadow",
+                (
+                    "황동 열쇠가 도윤과 밀수 조직의 손에 넘어가 지하 수로의 봉인이 완전히 열렸다. "
+                    "등대는 끝내 꺼진 채로 남고, 북쪽 항구 도시는 밀수 조직과 부패한 경비대의 "
+                    "그림자 아래 완전히 잠식된다."
+                ),
+            )
+            .add_transition(
+                "harbor_investigation",
+                "canal_betrayal",
+                (
+                    "도윤이 밀수 조직과 한패라는 사실이 드러나고, "
+                    "지하 수로에서 무장한 선원들과 함께 미라를 포위해 황동 열쇠를 요구할 때"
+                ),
+            )
+            .add_transition(
+                "canal_betrayal",
+                "ending_truth_exposed",
+                (
+                    "미라가 황동 열쇠를 끝까지 지켜내며 지하 수로의 포위망을 돌파해 탈출하고 "
+                    "밀수 거래의 진실을 외부에 알릴 때"
+                ),
+            )
+            .add_transition(
+                "canal_betrayal",
+                "ending_smuggler_shadow",
+                (
+                    "미라가 황동 열쇠를 도윤과 밀수 조직에게 빼앗기거나 "
+                    "지하 수로 포위망에서 붙잡혀 탈출에 실패할 때"
+                ),
+            )
+            .build()
+        )
+        engine.create_template_narrative_background_graph(
+            template.id,
+            graph=background_graph,
         )
         engine.create_template_character(
             template_narrative_id=template.id,
@@ -1011,6 +1082,25 @@ async def main(
                 "항구의 안개와 파도 소리 같은 감각적 묘사를 적절히 활용하라."
             ),
             current_backdrop="underground_canal",
+        )
+        print_json_block(
+            "세션에 복제된 Dynamic Background 상태 그래프",
+            {
+                "active_background_id": story.background_id,
+                "active_background": story.background.background,
+                "backgrounds": [
+                    bg.model_dump(mode="json")
+                    for bg in engine.list_session_narrative_backgrounds(
+                        session_narrative_id=story.id
+                    )
+                ],
+                "transitions": [
+                    tr.model_dump(mode="json")
+                    for tr in engine.list_session_narrative_background_transitions(
+                        session_narrative_id=story.id
+                    )
+                ],
+            },
         )
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id

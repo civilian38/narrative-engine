@@ -4,7 +4,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from narrative_engine.domain.database import Database
-from narrative_engine.domain.models import TemplateNarrative, SessionNarrative, SessionCharacter
+from narrative_engine.domain.models import (
+    SessionCharacter,
+    SessionNarrative,
+    SessionNarrativeBackground,
+    SessionNarrativeBackgroundTransition,
+    TemplateNarrative,
+)
 from narrative_engine.domain.schemas.session_narrative import (
     SessionNarrativeCreate,
     SessionNarrativeList,
@@ -12,7 +18,7 @@ from narrative_engine.domain.schemas.session_narrative import (
     SessionNarrativeStoryCompactionUpdate,
     SessionNarrativeUpdate,
 )
-from narrative_engine.exceptions import ResourceNotFoundError
+from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
 
 
 logger = logging.getLogger(__name__)
@@ -52,9 +58,9 @@ class SessionNarrativeService:
                 TemplateNarrative,
                 template_narrative_id,
                 options=[
-                    selectinload(
-                        TemplateNarrative.template_characters
-                    )
+                    selectinload(TemplateNarrative.template_characters),
+                    selectinload(TemplateNarrative.narrative_backgrounds),
+                    selectinload(TemplateNarrative.narrative_background_transitions),
                 ],
             )
 
@@ -62,6 +68,13 @@ class SessionNarrativeService:
                 raise ResourceNotFoundError(
                     resource="TemplateNarrative",
                     resource_id=template_narrative_id,
+                )
+
+            if template_narrative.initial_background_id is None:
+                raise InvalidOperationError(
+                    f"TemplateNarrative id={template_narrative_id} has no initial_background_id "
+                    "configured. Create a template background and set initial_background_id "
+                    "before creating a session."
                 )
 
             resolved_backdrops = (
@@ -72,7 +85,6 @@ class SessionNarrativeService:
             data = SessionNarrativeCreate(
                 template_narrative_id=template_narrative_id,
                 title=title if title is not None else template_narrative.name,
-                world_description=template_narrative.world_description,
                 situation=template_narrative.initial_situation,
                 user_note=user_note,
                 available_backdrops=resolved_backdrops,
@@ -95,14 +107,58 @@ class SessionNarrativeService:
             session.add(session_narrative)
             session.flush()
 
-            result = SessionNarrativeRetrieve.model_validate(
-                session_narrative
+            cloned_backgrounds: list[tuple[int, SessionNarrativeBackground]] = []
+            for template_bg in template_narrative.narrative_backgrounds:
+                session_bg = SessionNarrativeBackground(
+                    session_narrative_id=session_narrative.id,
+                    background=template_bg.background,
+                )
+                session.add(session_bg)
+                cloned_backgrounds.append((template_bg.id, session_bg))
+
+            session.flush()
+
+            bg_id_map = {
+                template_bg_id: session_bg.id
+                for template_bg_id, session_bg in cloned_backgrounds
+            }
+            if template_narrative.initial_background_id not in bg_id_map:
+                raise InvalidOperationError(
+                    f"TemplateNarrative id={template_narrative_id} initial_background_id="
+                    f"{template_narrative.initial_background_id} does not match any template background."
+                )
+
+            for template_tr in template_narrative.narrative_background_transitions:
+                session.add(
+                    SessionNarrativeBackgroundTransition(
+                        session_narrative_id=session_narrative.id,
+                        from_background_id=bg_id_map[template_tr.from_background_id],
+                        to_background_id=bg_id_map[template_tr.to_background_id],
+                        condition=template_tr.condition,
+                    )
+                )
+
+            session_narrative.background_id = bg_id_map[
+                template_narrative.initial_background_id
+            ]
+            session.flush()
+
+            session.expire(session_narrative, ["background"])
+            loaded = session.get(
+                SessionNarrative,
+                session_narrative.id,
+                options=[
+                    selectinload(SessionNarrative.session_characters),
+                    selectinload(SessionNarrative.background),
+                ],
             )
+            assert loaded is not None
+            result = SessionNarrativeRetrieve.model_validate(loaded)
 
         return result
 
     def get(self, resource_id: int) -> SessionNarrativeRetrieve:
-        """Fetch a session narrative by ID with its characters.
+        """Fetch a session narrative by ID with its characters and current background.
 
         Args:
             resource_id: Primary key of the ``SessionNarrative``.
@@ -112,7 +168,8 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters)
+                    selectinload(SessionNarrative.session_characters),
+                    selectinload(SessionNarrative.background),
                 ]
             )
 
@@ -173,7 +230,8 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters)
+                    selectinload(SessionNarrative.session_characters),
+                    selectinload(SessionNarrative.background),
                 ]
             )
 
@@ -216,7 +274,8 @@ class SessionNarrativeService:
                 SessionNarrative,
                 resource_id,
                 options=[
-                    selectinload(SessionNarrative.session_characters)
+                    selectinload(SessionNarrative.session_characters),
+                    selectinload(SessionNarrative.background),
                 ],
             )
 

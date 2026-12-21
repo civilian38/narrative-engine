@@ -35,6 +35,12 @@ from narrative_engine.domain.schemas.session_narrative import (
     SessionNarrativeList,
     SessionNarrativeRetrieve,
 )
+from narrative_engine.domain.schemas.session_narrative_background import (
+    SessionNarrativeBackgroundList,
+    SessionNarrativeBackgroundRetrieve,
+    SessionNarrativeBackgroundTransitionList,
+    SessionNarrativeBackgroundTransitionRetrieve,
+)
 from narrative_engine.domain.schemas.session_turn import (
     SessionTurnList,
     SessionTurnRetrieve,
@@ -46,6 +52,17 @@ from narrative_engine.domain.schemas.template_character import (
 from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeList,
     TemplateNarrativeRetrieve,
+)
+from narrative_engine.domain.schemas.template_narrative_background import (
+    TemplateNarrativeBackgroundGraphBuilder,
+    TemplateNarrativeBackgroundGraphResult,
+    TemplateNarrativeBackgroundGraphSpec,
+    TemplateNarrativeBackgroundList,
+    TemplateNarrativeBackgroundNodeSpec,
+    TemplateNarrativeBackgroundRetrieve,
+    TemplateNarrativeBackgroundTransitionList,
+    TemplateNarrativeBackgroundTransitionRetrieve,
+    TemplateNarrativeBackgroundTransitionSpec,
 )
 
 __all__ = [
@@ -65,6 +82,10 @@ __all__ = [
     "SessionCharacterRetrieve",
     "SessionDialogueList",
     "SessionDialogueRetrieve",
+    "SessionNarrativeBackgroundList",
+    "SessionNarrativeBackgroundRetrieve",
+    "SessionNarrativeBackgroundTransitionList",
+    "SessionNarrativeBackgroundTransitionRetrieve",
     "SessionNarrativeList",
     "SessionNarrativeRetrieve",
     "SessionTurnList",
@@ -76,6 +97,15 @@ __all__ = [
     "StreamQueueItemType",
     "TemplateCharacterList",
     "TemplateCharacterRetrieve",
+    "TemplateNarrativeBackgroundGraphBuilder",
+    "TemplateNarrativeBackgroundGraphResult",
+    "TemplateNarrativeBackgroundGraphSpec",
+    "TemplateNarrativeBackgroundList",
+    "TemplateNarrativeBackgroundNodeSpec",
+    "TemplateNarrativeBackgroundRetrieve",
+    "TemplateNarrativeBackgroundTransitionList",
+    "TemplateNarrativeBackgroundTransitionRetrieve",
+    "TemplateNarrativeBackgroundTransitionSpec",
     "TemplateNarrativeList",
     "TemplateNarrativeRetrieve",
 ]

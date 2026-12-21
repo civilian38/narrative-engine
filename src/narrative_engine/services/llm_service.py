@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import raiseload, selectinload
+from sqlalchemy.orm import joinedload, raiseload, selectinload
 
 from narrative_engine.config import (
     CHARACTER_UPDATE_MAX_TOKENS_CAP,
@@ -222,11 +222,15 @@ class LLMService:
         """Convert a :class:`SessionNarrative` ORM row into a :class:`NarrativeContextInput` DTO.
 
         Args:
-            session_narrative: Loaded ``SessionNarrative`` instance with eager-loaded turns.
+            session_narrative: Loaded ``SessionNarrative`` instance with eager-loaded background and turns.
         """
+        if session_narrative.background is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} is missing its active background."
+            )
         return NarrativeContextInput(
             title=session_narrative.title,
-            world_description=session_narrative.world_description,
+            world_description=session_narrative.background.background,
             situation=session_narrative.situation,
             user_note=session_narrative.user_note,
             available_backdrops=tuple(session_narrative.available_backdrops),
@@ -298,6 +302,7 @@ class LLMService:
                 SessionNarrative,
                 session_narrative_id,
                 options=[
+                    joinedload(SessionNarrative.background).raiseload("*"),
                     selectinload(SessionNarrative.session_characters).options(
                         selectinload(SessionCharacter.opinions_to_others).options(
                             selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
@@ -352,6 +357,7 @@ class LLMService:
                         raiseload("*"),
                     ),
                     selectinload(SessionCharacter.session_narrative).options(
+                        joinedload(SessionNarrative.background).raiseload("*"),
                         selectinload(SessionNarrative.session_characters).raiseload("*"),
                         selectinload(SessionNarrative.session_turns).options(
                             selectinload(SessionTurn.session_dialogues).options(
@@ -405,12 +411,19 @@ class LLMService:
             session_narrative = session.get(
                 SessionNarrative,
                 session_narrative_id,
-                options=[raiseload("*")],
+                options=[
+                    joinedload(SessionNarrative.background).raiseload("*"),
+                    raiseload("*"),
+                ],
             )
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
+                )
+            if session_narrative.background is None:
+                raise InvalidOperationError(
+                    f"SessionNarrative id={session_narrative.id} is missing its active background."
                 )
 
             turn_rows = session.scalars(
@@ -432,7 +445,7 @@ class LLMService:
             return StorySummaryInput(
                 narrative_id=session_narrative.id,
                 title=session_narrative.title,
-                world_description=session_narrative.world_description,
+                world_description=session_narrative.background.background,
                 story_cutoff_index=session_narrative.story_cutoff_index,
                 pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
                 turns=tuple(self._to_turn_input(session_turn) for session_turn in turn_rows),
@@ -708,7 +721,14 @@ class LLMService:
             summary_result: Validated story summary output from the LLM.
         """
         with self.database.session() as session:
-            session_narrative = session.get(SessionNarrative, session_narrative_id)
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+                options=[
+                    selectinload(SessionNarrative.session_characters),
+                    selectinload(SessionNarrative.background),
+                ],
+            )
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
@@ -783,6 +803,11 @@ class LLMService:
                 f"SessionNarrative id={session_narrative.id} has no available_backdrops configured."
             )
 
+        if session_narrative.background_id is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} has no active background_id."
+            )
+
         next_turn_index = session.scalar(
             select(func.max(SessionTurn.turn_index)).where(
                 SessionTurn.session_narrative_id == session_narrative_id
@@ -794,6 +819,7 @@ class LLMService:
             event_summary=story_result.event_summary,
             backdrop=story_result.backdrop,
             session_narrative_id=session_narrative_id,
+            background_id=session_narrative.background_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
         session.add(session_turn)

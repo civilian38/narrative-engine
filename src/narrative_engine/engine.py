@@ -1,6 +1,7 @@
 """High-level public interface (:class:`NarrativeEngine`) for narrative templates, sessions, and local LLM story generation."""
 
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 from types import TracebackType
 from pydantic import BaseModel
@@ -31,6 +32,16 @@ from narrative_engine.domain.schemas.template_narrative import (
     TemplateNarrativeRetrieve,
     TemplateNarrativeList,
 )
+from narrative_engine.domain.schemas.template_narrative_background import (
+    TemplateNarrativeBackgroundGraphResult,
+    TemplateNarrativeBackgroundGraphSpec,
+    TemplateNarrativeBackgroundList,
+    TemplateNarrativeBackgroundNodeSpec,
+    TemplateNarrativeBackgroundRetrieve,
+    TemplateNarrativeBackgroundTransitionList,
+    TemplateNarrativeBackgroundTransitionRetrieve,
+    TemplateNarrativeBackgroundTransitionSpec,
+)
 from narrative_engine.domain.schemas.template_character import (
     TemplateCharacterRetrieve,
     TemplateCharacterList,
@@ -39,14 +50,26 @@ from narrative_engine.domain.schemas.session_narrative import (
     SessionNarrativeRetrieve,
     SessionNarrativeList,
 )
+from narrative_engine.domain.schemas.session_narrative_background import (
+    SessionNarrativeBackgroundList,
+    SessionNarrativeBackgroundRetrieve,
+    SessionNarrativeBackgroundTransitionList,
+    SessionNarrativeBackgroundTransitionRetrieve,
+)
 from narrative_engine.services.template_narrative_service import (
     TemplateNarrativeService,
+)
+from narrative_engine.services.template_narrative_background_service import (
+    TemplateNarrativeBackgroundService,
 )
 from narrative_engine.services.template_character_service import (
     TemplateCharacterService,
 )
 from narrative_engine.services.session_narrative_service import (
     SessionNarrativeService,
+)
+from narrative_engine.services.session_narrative_background_service import (
+    SessionNarrativeBackgroundService,
 )
 from narrative_engine.services.session_dialogue_service import (
     SessionDialogueService
@@ -164,8 +187,10 @@ class NarrativeEngine:
 
         self.database = Database(db_path)
         self.template_narrative_service = TemplateNarrativeService(self.database)
+        self.template_narrative_background_service = TemplateNarrativeBackgroundService(self.database)
         self.template_character_service = TemplateCharacterService(self.database)
         self.session_narrative_service = SessionNarrativeService(self.database)
+        self.session_narrative_background_service = SessionNarrativeBackgroundService(self.database)
         self.session_character_service = SessionCharacterService(self.database)
         self.session_character_opinion_service = SessionCharacterOpinionService(self.database)
         self.session_character_memory_service = SessionCharacterMemoryService(self.database)
@@ -234,16 +259,19 @@ class NarrativeEngine:
     def create_template_narrative(
         self,
         name: str,
-        world_description: str,
         initial_situation: str,
         template_description: str | None = None,
         available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
-        """Create a reusable narrative template.
+        """Create a reusable narrative template without initial backgrounds.
+
+        Attach backgrounds and transitions via :meth:`create_template_narrative_background_graph`
+        or :meth:`create_template_narrative_background` (setting ``initial_background_id``) before
+        creating sessions from this template. For single-background templates, see
+        :meth:`create_template_narrative_with_background`.
 
         Args:
             name: Template display name (1-100 chars).
-            world_description: World setting and lore description.
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
             available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
@@ -253,7 +281,34 @@ class NarrativeEngine:
         """
         return self.template_narrative_service.create(
             name=name,
-            world_description=world_description,
+            initial_situation=initial_situation,
+            template_description=template_description,
+            available_backdrops=available_backdrops,
+        )
+
+    def create_template_narrative_with_background(
+        self,
+        name: str,
+        initial_background: str,
+        initial_situation: str,
+        template_description: str | None = None,
+        available_backdrops: list[str] | None = None,
+    ) -> TemplateNarrativeRetrieve:
+        """Atomically create a narrative template together with its initial background state.
+
+        Args:
+            name: Template display name (1-100 chars).
+            initial_background: Initial world background description (1-1000 chars).
+            initial_situation: Starting world situation (<=1000 chars).
+            template_description: Optional authoring notes for the template.
+            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
+        """
+        return self.template_narrative_service.create_with_background(
+            name=name,
+            initial_background=initial_background,
             initial_situation=initial_situation,
             template_description=template_description,
             available_backdrops=available_backdrops,
@@ -263,7 +318,7 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateNarrativeRetrieve:
-        """Return a narrative template with its template characters and derived sessions.
+        """Return a narrative template with its backgrounds, template characters, and derived sessions.
 
         Args:
             resource_id: Primary key of the ``TemplateNarrative``.
@@ -293,12 +348,13 @@ class NarrativeEngine:
 
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to update.
-            **kwargs: Updatable fields: ``name`` (1-100 chars), ``world_description``,
-                ``initial_situation`` (<=1000 chars), ``template_description`` (nullable),
-                ``available_backdrops`` (``list[str]``, each <=30 chars).
+            **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_situation`` (<=1000 chars),
+                ``template_description`` (nullable), ``available_backdrops`` (``list[str]``, each <=30 chars),
+                ``initial_background_id`` (positive int belonging to this template).
 
         Raises:
-            ResourceNotFoundError: If ``resource_id`` does not exist.
+            ResourceNotFoundError: If the template or ``initial_background_id`` does not exist.
+            InvalidOperationError: If ``initial_background_id`` belongs to another template.
             pydantic.ValidationError: On unknown keys or invalid values.
         """
         return self.template_narrative_service.update(
@@ -309,7 +365,7 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a narrative template, cascading to template characters while preserving sessions (``template_narrative_id = None``).
+        """Delete a narrative template, cascading to template backgrounds, transitions, and characters while preserving sessions (``template_narrative_id = None``).
 
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to delete.
@@ -318,6 +374,153 @@ class NarrativeEngine:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.template_narrative_service.delete(resource_id)
+
+    # Template narrative backgrounds & transitions
+
+    def create_template_narrative_background_graph(
+        self,
+        template_narrative_id: int,
+        graph: TemplateNarrativeBackgroundGraphSpec | None = None,
+        *,
+        backgrounds: Sequence[TemplateNarrativeBackgroundNodeSpec | dict[str, Any]] | None = None,
+        transitions: Sequence[TemplateNarrativeBackgroundTransitionSpec | dict[str, Any]] | None = None,
+        initial_key: str | None = None,
+    ) -> TemplateNarrativeBackgroundGraphResult:
+        """Atomically create multiple background states and directed transitions for a template.
+
+        Pass either a :class:`TemplateNarrativeBackgroundGraphSpec` (e.g. built via
+        ``TemplateNarrativeBackgroundGraphSpec.builder()``) or ``backgrounds`` / ``transitions`` /
+        ``initial_key`` keyword arguments.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            graph: Pre-built :class:`TemplateNarrativeBackgroundGraphSpec`.
+            backgrounds: Sequence of :class:`TemplateNarrativeBackgroundNodeSpec` or matching dicts.
+            transitions: Optional sequence of :class:`TemplateNarrativeBackgroundTransitionSpec` or matching dicts.
+            initial_key: Optional node key to set as ``TemplateNarrative.initial_background_id``.
+
+        Raises:
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If arguments are missing or ambiguous.
+            pydantic.ValidationError: If any node, key, condition, or transition fails validation.
+        """
+        return self.template_narrative_background_service.create_graph(
+            template_narrative_id=template_narrative_id,
+            graph=graph,
+            backgrounds=backgrounds,
+            transitions=transitions,
+            initial_key=initial_key,
+        )
+
+    def create_template_narrative_background(
+        self,
+        template_narrative_id: int,
+        background: str,
+        *,
+        set_as_initial: bool = False,
+    ) -> TemplateNarrativeBackgroundRetrieve:
+        """Create a single background state under a narrative template.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            background: World background description (1-1000 chars).
+            set_as_initial: When ``True``, assigns this background as the template's
+                ``initial_background_id``.
+        """
+        return self.template_narrative_background_service.create(
+            template_narrative_id=template_narrative_id,
+            background=background,
+            set_as_initial=set_as_initial,
+        )
+
+    def get_template_narrative_background(
+        self,
+        resource_id: int,
+    ) -> TemplateNarrativeBackgroundRetrieve:
+        """Return a template narrative background with its outgoing and incoming transitions."""
+        return self.template_narrative_background_service.get(resource_id)
+
+    def list_template_narrative_backgrounds(
+        self,
+        template_narrative_id: int | None = None,
+        search_term: str | None = None,
+    ) -> list[TemplateNarrativeBackgroundList]:
+        """List template narrative backgrounds ordered by ID."""
+        return self.template_narrative_background_service.list(
+            template_narrative_id=template_narrative_id,
+            search_term=search_term,
+        )
+
+    def update_template_narrative_background(
+        self,
+        resource_id: int,
+        **kwargs,
+    ) -> TemplateNarrativeBackgroundRetrieve:
+        """Partially update a template narrative background (does not mutate existing session snapshots)."""
+        return self.template_narrative_background_service.update(resource_id, **kwargs)
+
+    def delete_template_narrative_background(
+        self,
+        resource_id: int,
+    ) -> None:
+        """Delete a template narrative background and cascade its transitions.
+
+        Blocked if currently referenced as ``TemplateNarrative.initial_background_id``.
+        """
+        self.template_narrative_background_service.delete(resource_id)
+
+    def create_template_narrative_background_transition(
+        self,
+        template_narrative_id: int,
+        from_background_id: int,
+        to_background_id: int,
+        condition: str,
+    ) -> TemplateNarrativeBackgroundTransitionRetrieve:
+        """Create a directed transition between two backgrounds within the same template."""
+        return self.template_narrative_background_service.create_transition(
+            template_narrative_id=template_narrative_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+            condition=condition,
+        )
+
+    def get_template_narrative_background_transition(
+        self,
+        resource_id: int,
+    ) -> TemplateNarrativeBackgroundTransitionRetrieve:
+        """Return a template narrative background transition by ID."""
+        return self.template_narrative_background_service.get_transition(resource_id)
+
+    def list_template_narrative_background_transitions(
+        self,
+        template_narrative_id: int,
+        from_background_id: int | None = None,
+        to_background_id: int | None = None,
+    ) -> list[TemplateNarrativeBackgroundTransitionList]:
+        """List background transitions for a template narrative ordered by ID."""
+        return self.template_narrative_background_service.list_transitions(
+            template_narrative_id=template_narrative_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+        )
+
+    def update_template_narrative_background_transition(
+        self,
+        resource_id: int,
+        **kwargs,
+    ) -> TemplateNarrativeBackgroundTransitionRetrieve:
+        """Partially update a template narrative background transition condition."""
+        return self.template_narrative_background_service.update_transition(
+            resource_id,
+            **kwargs,
+        )
+
+    def delete_template_narrative_background_transition(
+        self,
+        resource_id: int,
+    ) -> None:
+        """Delete a template narrative background transition by ID."""
+        self.template_narrative_background_service.delete_transition(resource_id)
 
     # Character templates
 
@@ -474,10 +677,12 @@ class NarrativeEngine:
         """Partially update a session narrative.
 
         Use :meth:`update_session_narrative_story_compaction` for compaction fields.
+        Session world backgrounds are immutable snapshots cloned from the template and
+        cannot be modified via this method.
 
         Args:
             resource_id: Primary key of the ``SessionNarrative`` to update.
-            **kwargs: Updatable fields: ``title`` (1-100 chars), ``world_description``,
+            **kwargs: Updatable fields: ``title`` (1-100 chars),
                 ``situation`` (<=1000 chars), ``user_note`` (nullable),
                 ``available_backdrops`` (``list[str]``, each <=30 chars), ``current_backdrop`` (<=30 chars, nullable).
 
@@ -520,7 +725,7 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a session narrative, cascading to all characters, opinions, turns, dialogues, and memories.
+        """Delete a session narrative, cascading to all cloned backgrounds, transitions, characters, opinions, turns, dialogues, and memories.
 
         Args:
             resource_id: Primary key of the ``SessionNarrative`` to delete.
@@ -529,6 +734,46 @@ class NarrativeEngine:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         self.session_narrative_service.delete(resource_id)
+
+    # Session narrative backgrounds & transitions (read-only snapshots)
+
+    def get_session_narrative_background(
+        self,
+        resource_id: int,
+    ) -> SessionNarrativeBackgroundRetrieve:
+        """Return a cloned session narrative background snapshot with its transitions."""
+        return self.session_narrative_background_service.get(resource_id)
+
+    def list_session_narrative_backgrounds(
+        self,
+        session_narrative_id: int | None = None,
+        search_term: str | None = None,
+    ) -> list[SessionNarrativeBackgroundList]:
+        """List cloned session narrative background snapshots ordered by ID."""
+        return self.session_narrative_background_service.list(
+            session_narrative_id=session_narrative_id,
+            search_term=search_term,
+        )
+
+    def get_session_narrative_background_transition(
+        self,
+        resource_id: int,
+    ) -> SessionNarrativeBackgroundTransitionRetrieve:
+        """Return a cloned session narrative background transition by ID."""
+        return self.session_narrative_background_service.get_transition(resource_id)
+
+    def list_session_narrative_background_transitions(
+        self,
+        session_narrative_id: int,
+        from_background_id: int | None = None,
+        to_background_id: int | None = None,
+    ) -> list[SessionNarrativeBackgroundTransitionList]:
+        """List cloned background transitions for a session narrative ordered by ID."""
+        return self.session_narrative_background_service.list_transitions(
+            session_narrative_id=session_narrative_id,
+            from_background_id=from_background_id,
+            to_background_id=to_background_id,
+        )
 
     # Session characters
 
@@ -867,6 +1112,7 @@ class NarrativeEngine:
             session_dialogues: list[SessionDialogue],
             event_summary: str = "",
             backdrop: str | None = None,
+            background_id: int | None = None,
     ) -> SessionTurnRetrieve:
         """Append a turn with the next sequential zero-based ``turn_index``.
 
@@ -876,9 +1122,12 @@ class NarrativeEngine:
             session_dialogues: Attached ``SessionDialogue`` ORM instances for this turn.
             event_summary: Objective factual summary of the turn (<=400 chars).
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
+            background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
+                defaults to the session narrative's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
+            InvalidOperationError: If ``background_id`` belongs to another session.
             pydantic.ValidationError: If turn fields fail validation.
             sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
@@ -888,6 +1137,7 @@ class NarrativeEngine:
             session_dialogues=session_dialogues,
             event_summary=event_summary,
             backdrop=backdrop,
+            background_id=background_id,
         )
 
     def get_session_turn(
