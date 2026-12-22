@@ -6,7 +6,6 @@ from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
-    SessionCharacterBackground,
     SessionDialogue,
     SessionTurn,
 )
@@ -68,38 +67,6 @@ class SessionDialogueService:
 
         return speaker
 
-    @staticmethod
-    def resolve_speaker_background_id(
-        session: Session,
-        speaker: SessionCharacter | None,
-        speaker_background_id: int | None,
-    ) -> int | None:
-        """Resolve and validate ``speaker_background_id`` for a dialogue or narration entry."""
-        if speaker is None:
-            if speaker_background_id is not None:
-                raise InvalidOperationError("Narration cannot have a speaker_background_id.")
-            return None
-
-        if speaker_background_id is None:
-            if speaker.background_id is None:
-                raise InvalidOperationError(
-                    f"SessionCharacter id={speaker.id} has no active background_id."
-                )
-            return speaker.background_id
-
-        bg_row = session.get(SessionCharacterBackground, speaker_background_id)
-        if bg_row is None:
-            raise ResourceNotFoundError(
-                resource="SessionCharacterBackground",
-                resource_id=speaker_background_id,
-            )
-        if bg_row.session_character_id != speaker.id:
-            raise InvalidOperationError(
-                f"SessionCharacterBackground id={speaker_background_id} does not belong to "
-                f"SessionCharacter id={speaker.id}."
-            )
-        return speaker_background_id
-
     def create(
         self,
         session_turn_id: int,
@@ -108,7 +75,6 @@ class SessionDialogueService:
         kind: DialogueType,
         speaker_id: int | None = None,
         emotion: str | None = None,
-        speaker_background_id: int | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a narration or dialogue entry within a turn.
 
@@ -119,9 +85,6 @@ class SessionDialogueService:
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
             emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
-            speaker_background_id: Optional ``SessionCharacterBackground`` ID recorded for dialogue;
-                defaults to the speaker's current ``background_id`` when ``kind`` is ``Dialogue``,
-                and must be ``None`` when ``kind`` is ``Narration``.
         """
         data = SessionDialogueCreate(
             session_turn_id=session_turn_id,
@@ -130,7 +93,6 @@ class SessionDialogueService:
             kind=kind,
             speaker_id=speaker_id,
             emotion=emotion,
-            speaker_background_id=speaker_background_id,
         )
 
         with self.database.session() as session:
@@ -142,20 +104,13 @@ class SessionDialogueService:
                     resource_id=session_turn_id,
                 )
 
-            speaker = self.validate_speaker(
+            self.validate_speaker(
                 session,
                 session_turn,
                 data.speaker_id,
             )
-            resolved_speaker_bg_id = self.resolve_speaker_background_id(
-                session,
-                speaker,
-                data.speaker_background_id,
-            )
 
-            payload = data.model_dump()
-            payload["speaker_background_id"] = resolved_speaker_bg_id
-            session_dialogue = SessionDialogue(**payload)
+            session_dialogue = SessionDialogue(**data.model_dump())
 
             session.add(session_dialogue)
             session.flush()
@@ -319,27 +274,14 @@ class SessionDialogueService:
                     resource_id=session_dialogue.session_turn_id,
                 )
 
-            speaker = self.validate_speaker(
+            self.validate_speaker(
                 session,
                 session_turn,
                 validated.speaker_id,
             )
 
-            previous_speaker_id = session_dialogue.speaker_id
             for field, value in update_data.items():
                 setattr(session_dialogue, field, value)
-
-            if validated.kind == DialogueType.Narration:
-                session_dialogue.speaker_background_id = None
-            elif (
-                validated.speaker_id != previous_speaker_id
-                or session_dialogue.speaker_background_id is None
-            ):
-                session_dialogue.speaker_background_id = self.resolve_speaker_background_id(
-                    session,
-                    speaker,
-                    None,
-                )
 
             session.flush()
 

@@ -3,11 +3,8 @@ from sqlalchemy.orm import selectinload
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
-    DialogueType,
-    SessionCharacter,
     SessionDialogue,
     SessionNarrative,
-    SessionNarrativeBackground,
     SessionTurn,
 )
 from narrative_engine.domain.schemas.session_turn import (
@@ -16,7 +13,7 @@ from narrative_engine.domain.schemas.session_turn import (
     SessionTurnList,
     SessionTurnUpdate,
 )
-from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
+from narrative_engine.exceptions import ResourceNotFoundError
 
 class SessionTurnService:
     """CRUD service for :class:`SessionTurn` records."""
@@ -36,7 +33,6 @@ class SessionTurnService:
         session_dialogues: list[SessionDialogue],
         event_summary: str = "",
         backdrop: str | None = None,
-        background_id: int | None = None,
     ) -> SessionTurnRetrieve:
         """Append a new story turn with the next sequential ``turn_index``.
 
@@ -46,8 +42,6 @@ class SessionTurnService:
             session_dialogues: Attached ``SessionDialogue`` ORM instances.
             event_summary: Objective factual summary of the turn (<=400 chars).
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
-            background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
-                defaults to the session narrative's current ``background_id``.
         """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
@@ -56,26 +50,6 @@ class SessionTurnService:
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
                 )
-
-            if background_id is None:
-                if session_narrative.background_id is None:
-                    raise InvalidOperationError(
-                        f"SessionNarrative id={session_narrative_id} has no active background_id."
-                    )
-                resolved_background_id = session_narrative.background_id
-            else:
-                target_bg = session.get(SessionNarrativeBackground, background_id)
-                if target_bg is None:
-                    raise ResourceNotFoundError(
-                        resource="SessionNarrativeBackground",
-                        resource_id=background_id,
-                    )
-                if target_bg.session_narrative_id != session_narrative_id:
-                    raise InvalidOperationError(
-                        f"SessionNarrativeBackground id={background_id} does not belong to "
-                        f"SessionNarrative id={session_narrative_id}."
-                    )
-                resolved_background_id = background_id
 
             next_turn_index = session.scalar(
                 select(func.max(SessionTurn.turn_index))
@@ -96,18 +70,7 @@ class SessionTurnService:
                 event_summary=event_summary,
                 backdrop=backdrop,
                 session_narrative_id=session_narrative_id,
-                background_id=resolved_background_id,
             )
-
-            for dialogue in session_dialogues:
-                if (
-                    dialogue.kind == DialogueType.Dialogue
-                    and dialogue.speaker_id is not None
-                    and dialogue.speaker_background_id is None
-                ):
-                    speaker = session.get(SessionCharacter, dialogue.speaker_id)
-                    if speaker is not None and speaker.background_id is not None:
-                        dialogue.speaker_background_id = speaker.background_id
 
             session_turn = SessionTurn(
                 **data.model_dump(),

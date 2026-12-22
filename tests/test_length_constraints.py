@@ -971,7 +971,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     user_input="Bad turn",
                     event_summary="x" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
                     session_narrative_id=story.id,
-                    background_id=story.background_id,
                 )
             )
 
@@ -1025,7 +1024,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     user_input="Bad backdrop",
                     backdrop="b" * (MAX_BACKDROP_LENGTH + 1),
                     session_narrative_id=story.id,
-                    background_id=story.background_id,
                 )
             )
 
@@ -1037,7 +1035,6 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     position=10,
                     kind=DialogueType.Dialogue,
                     speaker_id=alice.id,
-                    speaker_background_id=alice.background_id,
                     emotion="e" * (MAX_EMOTION_LENGTH + 1),
                     session_turn_id=turn.id,
                 )
@@ -1248,16 +1245,14 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
                 "m" * MAX_MEMORY_SUMMARY_BLOCK_LENGTH
             )
 
-            # Confirm event_summary, backdrop, and background_id columns were added properly.
+            # Confirm event_summary and backdrop columns were added properly.
             migrated_turn = session.query(SessionTurn).one()
-            assert migrated_turn.background_id == migrated_story.background_id
             assert migrated_turn.event_summary == ""
             assert migrated_turn.backdrop is None
             migrated_turn.backdrop = "harbor_night"
             migrated_turn.event_summary = "e" * MAX_TURN_EVENT_SUMMARY_LENGTH
 
             migrated_dialogue = session.query(SessionDialogue).one()
-            assert migrated_dialogue.speaker_background_id == migrated_characters[0].background_id
             assert migrated_dialogue.emotion is None
             migrated_dialogue.emotion = "calm"
 

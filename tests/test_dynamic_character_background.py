@@ -266,7 +266,7 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
     engine.delete_template_character_background(tc.initial_background_id)
 
 
-def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_background(engine):
+def test_llm_service_reads_active_character_background_without_recording_per_dialogue(engine):
     template = engine.create_template_narrative_with_background("Harbor", "Foggy port", "Dusk")
     t_mira = engine.create_template_character(template.id, "Mira", "Alert")
     engine.create_template_character_background_graph(
@@ -287,7 +287,6 @@ def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_bac
     mira_bg1 = mira.background_id
     mira_bg2 = next(bg.id for bg in mira_bgs if bg.id != mira_bg1)
 
-    # 1. Pre-built SessionDialogue passed into create_session_turn auto-fills speaker_background_id.
     turn0 = engine.create_session_turn(
         story.id,
         "Meet at the pier",
@@ -302,62 +301,11 @@ def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_bac
         ],
         event_summary="Mira suggested checking the lighthouse.",
     )
-    assert turn0.session_dialogues[0].speaker_background_id is None
-    assert turn0.session_dialogues[1].speaker_background_id == mira_bg1
+    assert not hasattr(turn0, "background_id")
+    assert not hasattr(turn0.session_dialogues[0], "speaker_background_id")
+    assert not hasattr(turn0.session_dialogues[1], "speaker_background_id")
 
-    # 2. Manual create_session_dialogue defaults & explicit validation, plus update sync.
-    dlg_explicit = engine.create_session_dialogue(
-        turn0.id,
-        "I know the secret.",
-        2,
-        DialogueType.Dialogue,
-        speaker_id=mira.id,
-        speaker_background_id=mira_bg2,
-    )
-    assert dlg_explicit.speaker_background_id == mira_bg2
-
-    with pytest.raises(ValidationError):
-        engine.create_session_dialogue(
-            turn0.id,
-            "Invalid narration bg",
-            3,
-            DialogueType.Narration,
-            speaker_background_id=mira_bg1,
-        )
-    with pytest.raises(InvalidOperationError):
-        engine.create_session_dialogue(
-            turn0.id,
-            "Wrong owner bg",
-            3,
-            DialogueType.Dialogue,
-            speaker_id=mira.id,
-            speaker_background_id=doyoon.background_id,
-        )
-    with pytest.raises(ResourceNotFoundError):
-        engine.create_session_dialogue(
-            turn0.id,
-            "Missing bg",
-            3,
-            DialogueType.Dialogue,
-            speaker_id=mira.id,
-            speaker_background_id=99999,
-        )
-    with pytest.raises(ValidationError):
-        engine.update_session_dialogue(dlg_explicit.id, speaker_background_id=mira_bg1)
-
-    # Switching speaker updates speaker_background_id to new speaker's active background; converting to Narration clears it.
-    switched = engine.update_session_dialogue(dlg_explicit.id, speaker_id=doyoon.id)
-    assert switched.speaker_background_id == doyoon.background_id
-    narrated = engine.update_session_dialogue(
-        dlg_explicit.id, kind=DialogueType.Narration, speaker_id=None
-    )
-    assert narrated.speaker_background_id is None
-    restored = engine.update_session_dialogue(
-        dlg_explicit.id, kind=DialogueType.Dialogue, speaker_id=mira.id
-    )
-    assert restored.speaker_background_id == mira_bg1
-
-    # 3. LLMService prompt loaders read active character background text without lazy loads.
+    # LLMService prompt loaders read active character background text without lazy loads.
     llm_service = LLMService(engine.database)
     story_prompt = llm_service.create_story_prompt(story.id, "Look inside")
     assert "MIRA_BG_STAGE_ONE" in story_prompt
@@ -370,7 +318,7 @@ def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_bac
     char_update_input = llm_service.load_character_update_prompt_input(mira.id)
     assert char_update_input.character.background_description == "MIRA_BG_STAGE_ONE"
 
-    # 4. Switching Mira's active background_id updates subsequent prompts AND LLM-persisted dialogues.
+    # Switching Mira's active background_id updates subsequent prompts and persists turns cleanly.
     with engine.database.session() as session:
         mira_row = session.get(SessionCharacter, mira.id)
         assert mira_row is not None
@@ -403,8 +351,7 @@ def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_bac
     persisted_turn = llm_service.push_story_creation_result(
         story.id, "Confront Doyoon", story_result
     )
-    assert persisted_turn.session_dialogues[0].speaker_background_id is None
-    assert persisted_turn.session_dialogues[1].speaker_background_id == mira_bg2
+    assert len(persisted_turn.session_dialogues) == 2
 
     # Deleting Mira while dialogues reference her is still blocked, preserving her backgrounds.
     with pytest.raises(InvalidOperationError, match="cannot be deleted"):
@@ -507,8 +454,36 @@ def test_alembic_upgrade_and_downgrade_from_f2a3b4c5d6e7_preserves_character_bac
             assert tc.initial_background.background == "Legacy template char lore"
             assert sc.background is not None
             assert sc.background.background == "Legacy session char lore"
-            assert dialogues[0].speaker_background_id is None
-            assert dialogues[1].speaker_background_id == sc.background_id
+            assert [d.content for d in dialogues] == ["Narration line", "Spoken line"]
+            turn_cols = {
+                row[1]
+                for row in session.execute(text("PRAGMA table_info(session_turn)")).fetchall()
+            }
+            dlg_cols = {
+                row[1]
+                for row in session.execute(text("PRAGMA table_info(session_dialogue)")).fetchall()
+            }
+            assert "background_id" not in turn_cols
+            assert "speaker_background_id" not in dlg_cols
+
+        # Downgrade one step to a4b5c6d7e8f9 restores background_id & speaker_background_id.
+        with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                alembic_cfg.attributes["connection"] = conn
+                command.downgrade(alembic_cfg, "a4b5c6d7e8f9")
+            finally:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+        with database.session() as session:
+            turn_bg = session.execute(text("SELECT background_id FROM session_turn")).scalar_one()
+            sess_bg = session.execute(text("SELECT background_id FROM session_narrative")).scalar_one()
+            dlg_bgs = session.execute(
+                text("SELECT speaker_background_id FROM session_dialogue ORDER BY position")
+            ).scalars().all()
+            char_bg = session.execute(text("SELECT background_id FROM session_character")).scalar_one()
+            assert turn_bg == sess_bg
+            assert dlg_bgs == [None, char_bg]
 
         with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")

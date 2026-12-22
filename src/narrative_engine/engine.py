@@ -1420,7 +1420,6 @@ class NarrativeEngine:
             session_dialogues: list[SessionDialogue],
             event_summary: str = "",
             backdrop: str | None = None,
-            background_id: int | None = None,
     ) -> SessionTurnRetrieve:
         """Append a turn with the next sequential zero-based ``turn_index``.
 
@@ -1430,12 +1429,9 @@ class NarrativeEngine:
             session_dialogues: Attached ``SessionDialogue`` ORM instances for this turn.
             event_summary: Objective factual summary of the turn (<=400 chars).
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
-            background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
-                defaults to the session narrative's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
-            InvalidOperationError: If ``background_id`` belongs to another session.
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
             pydantic.ValidationError: If turn fields fail validation.
             sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
@@ -1445,7 +1441,6 @@ class NarrativeEngine:
             session_dialogues=session_dialogues,
             event_summary=event_summary,
             backdrop=backdrop,
-            background_id=background_id,
         )
 
     def get_session_turn(
@@ -1522,13 +1517,11 @@ class NarrativeEngine:
         kind: DialogueType,
         speaker_id: int | None = None,
         emotion: str | None = None,
-        speaker_background_id: int | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a dialogue or narration entry at a unique non-negative ``position`` within a turn.
 
-        ``Dialogue`` requires a ``speaker_id`` in the same session and records ``speaker_background_id``
-        (defaulting to the speaker's active ``background_id``); ``Narration`` requires ``speaker_id=None``,
-        ``emotion=None``, and ``speaker_background_id=None``.
+        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires
+        ``speaker_id=None`` and ``emotion=None``.
 
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
@@ -1537,14 +1530,11 @@ class NarrativeEngine:
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
             emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
-            speaker_background_id: Optional ``SessionCharacterBackground`` ID for dialogue; defaults to
-                the speaker's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If the turn, speaker, or ``speaker_background_id`` does not exist.
-            InvalidOperationError: If the speaker belongs to another session or ``speaker_background_id``
-                does not belong to ``speaker_id``.
-            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion``/``speaker_background_id`` mismatch.
+            ResourceNotFoundError: If the turn or speaker does not exist.
+            InvalidOperationError: If the speaker belongs to another session.
+            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion`` mismatch.
             sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         return self.session_dialogue_service.create(
@@ -1554,7 +1544,6 @@ class NarrativeEngine:
             kind=kind,
             speaker_id=speaker_id,
             emotion=emotion,
-            speaker_background_id=speaker_background_id,
         )
 
     def get_session_dialogue(

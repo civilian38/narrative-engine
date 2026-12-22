@@ -443,26 +443,8 @@ def test_sqlite_constraints_on_dynamic_backgrounds_and_turns(engine):
             assert row is not None
             row.background_id = s2.background_id
 
-    # SessionTurn.background_id deferred composite FK rejects cross-session background.
-    with pytest.raises(IntegrityError):
-        with engine.database.session() as session:
-            session.add(
-                SessionTurn(
-                    session_narrative_id=s1.id,
-                    background_id=s2.background_id,
-                    turn_index=0,
-                    user_input="Cross session bg",
-                )
-            )
 
-    # SessionTurn defaults to session's current background_id and rejects cross-session background_id in service.
-    turn = engine.create_session_turn(s1.id, "Look around", [])
-    assert turn.background_id == s1.background_id
-    with pytest.raises(InvalidOperationError):
-        engine.create_session_turn(s1.id, "Bad bg", [], background_id=s2.background_id)
-
-
-def test_llm_service_reads_current_session_background_text_and_records_turn_background(engine):
+def test_llm_service_reads_current_session_background_text(engine):
     template = engine.create_template_narrative("Harbor", "Foggy dawn.")
     graph = engine.create_template_narrative_background_graph(
         template.id,
@@ -484,8 +466,7 @@ def test_llm_service_reads_current_session_background_text_and_records_turn_back
     assert "STAGE_ONE_WORLD_TEXT" in story_prompt
     assert "STAGE_TWO_WORLD_TEXT" not in story_prompt
 
-    turn = engine.create_session_turn(story.id, "Inspect the harbor", [], event_summary="Mira checked the dock.")
-    assert turn.background_id == story.background_id
+    engine.create_session_turn(story.id, "Inspect the harbor", [], event_summary="Mira checked the dock.")
 
     summary_input = llm_service.load_story_summary_input(story.id, target_turn_index=0)
     assert summary_input.world_description == "STAGE_ONE_WORLD_TEXT"
@@ -504,9 +485,6 @@ def test_llm_service_reads_current_session_background_text_and_records_turn_back
     next_prompt = llm_service.create_story_prompt(story.id, "Confront the captain")
     assert "STAGE_TWO_WORLD_TEXT" in next_prompt
     assert "STAGE_ONE_WORLD_TEXT" not in next_prompt
-
-    turn2 = engine.create_session_turn(story.id, "Confront the captain", [])
-    assert turn2.background_id == stage2_bg.id
 
 
 def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descriptions(tmp_path):
@@ -563,7 +541,12 @@ def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descrip
             assert tmpl.initial_background.background == "Legacy template lore"
             assert sess.background is not None
             assert sess.background.background == "Legacy session lore"
-            assert turn.background_id == sess.background_id
+            assert turn.user_input == "Hello"
+            turn_cols = {
+                row[1]
+                for row in session.execute(text("PRAGMA table_info(session_turn)")).fetchall()
+            }
+            assert "background_id" not in turn_cols
 
         with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")

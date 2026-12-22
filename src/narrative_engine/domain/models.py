@@ -1152,17 +1152,6 @@ class SessionTurn(Base):
             f"backdrop IS NULL OR length(backdrop) <= {MAX_BACKDROP_LENGTH}",
             name="ck_session_turn_backdrop_length",
         ),
-        ForeignKeyConstraint(
-            ["session_narrative_id", "background_id"],
-            [
-                "session_narrative_background.session_narrative_id",
-                "session_narrative_background.id",
-            ],
-            ondelete="NO ACTION",
-            deferrable=True,
-            initially="DEFERRED",
-            name="fk_session_turn_background_session",
-        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -1192,22 +1181,6 @@ class SessionTurn(Base):
         default=None,
     )
 
-    background_id: Mapped[int] = mapped_column(
-        ForeignKey(
-            "session_narrative_background.id",
-            name="fk_session_turn_background_id",
-            ondelete="NO ACTION",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
-        nullable=False,
-    )
-
-    background: Mapped["SessionNarrativeBackground"] = relationship(
-        foreign_keys=[background_id],
-        overlaps="session_narrative,session_turns",
-    )
-
     session_narrative_id: Mapped[int] = mapped_column(
         ForeignKey('session_narrative.id', ondelete='CASCADE'),
         nullable=False
@@ -1215,8 +1188,6 @@ class SessionTurn(Base):
 
     session_narrative: Mapped["SessionNarrative"] = relationship(
         back_populates="session_turns",
-        foreign_keys=[session_narrative_id],
-        overlaps="background",
     )
 
     session_character_memories: Mapped[List["SessionCharacterMemory"]] = relationship(
@@ -1266,25 +1237,6 @@ class SessionDialogue(Base):
         CheckConstraint(
             f"emotion IS NULL OR length(emotion) <= {MAX_EMOTION_LENGTH}",
             name="ck_session_dialogue_emotion_length",
-        ),
-        CheckConstraint(
-            """
-            (kind = 'Dialogue' AND speaker_background_id IS NOT NULL)
-            OR
-            (kind = 'Narration' AND speaker_background_id IS NULL)
-            """,
-            name="ck_session_dialogue_speaker_background",
-        ),
-        ForeignKeyConstraint(
-            ["speaker_id", "speaker_background_id"],
-            [
-                "session_character_background.session_character_id",
-                "session_character_background.id",
-            ],
-            ondelete="NO ACTION",
-            deferrable=True,
-            initially="DEFERRED",
-            name="fk_session_dialogue_speaker_background_owner",
         ),
     )
 
@@ -1337,25 +1289,6 @@ class SessionDialogue(Base):
 
     speaker: Mapped["SessionCharacter | None"] = relationship(
         back_populates="dialogues",
-        foreign_keys=[speaker_id],
-        overlaps="speaker_background",
-    )
-
-    speaker_background_id: Mapped[int | None] = mapped_column(
-        ForeignKey(
-            "session_character_background.id",
-            name="fk_session_dialogue_speaker_background_id",
-            ondelete="NO ACTION",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
-        nullable=True,
-        default=None,
-    )
-
-    speaker_background: Mapped["SessionCharacterBackground | None"] = relationship(
-        foreign_keys=[speaker_background_id],
-        overlaps="speaker,dialogues",
     )
 
     session_turn_id: Mapped[int] = mapped_column(

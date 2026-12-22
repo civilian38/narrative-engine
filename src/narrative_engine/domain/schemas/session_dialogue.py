@@ -41,11 +41,10 @@ class SessionDialogueBase(BaseModel):
 class SessionDialogueCreate(SessionDialogueBase):
     session_turn_id: int
     speaker_id: int | None = None
-    speaker_background_id: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_speaker(self):
-        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves speaker, emotion, and speaker_background_id ``None``."""
+        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves speaker and emotion ``None``."""
         if self.kind == DialogueType.Dialogue:
             if self.speaker_id is None:
                 raise ValueError("A dialogue must have a speaker.")
@@ -55,8 +54,6 @@ class SessionDialogueCreate(SessionDialogueBase):
                 raise ValueError("Narration cannot have a speaker.")
             if self.emotion is not None:
                 raise ValueError("Narration cannot have an emotion.")
-            if self.speaker_background_id is not None:
-                raise ValueError("Narration cannot have a speaker_background_id.")
 
         return self
 
@@ -126,7 +123,6 @@ class SessionDialogueRetrieve(SessionDialogueBase):
     id: int
     session_turn_id: int
     speaker_id: int | None
-    speaker_background_id: int | None = None
 
 
 class SessionDialogueList(BaseModel):
@@ -138,5 +134,4 @@ class SessionDialogueList(BaseModel):
     position: int
     kind: DialogueType
     speaker_id: int | None
-    speaker_background_id: int | None = None
     emotion: str | None = None

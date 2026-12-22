@@ -826,11 +826,6 @@ class LLMService:
                 f"SessionNarrative id={session_narrative.id} has no available_backdrops configured."
             )
 
-        if session_narrative.background_id is None:
-            raise InvalidOperationError(
-                f"SessionNarrative id={session_narrative.id} has no active background_id."
-            )
-
         next_turn_index = session.scalar(
             select(func.max(SessionTurn.turn_index)).where(
                 SessionTurn.session_narrative_id == session_narrative_id
@@ -842,7 +837,6 @@ class LLMService:
             event_summary=story_result.event_summary,
             backdrop=story_result.backdrop,
             session_narrative_id=session_narrative_id,
-            background_id=session_narrative.background_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
         session.add(session_turn)
@@ -857,22 +851,12 @@ class LLMService:
                 session_turn,
                 raw_speaker_id,
             )
-            speaker_background_id = (
-                SessionDialogueService.resolve_speaker_background_id(
-                    session,
-                    speaker,
-                    None,
-                )
-                if speaker is not None
-                else None
-            )
             dialogue_data = SessionDialogueCreate(
                 session_turn_id=session_turn.id,
                 content=content.content,
                 position=index,
                 kind=cast(DialogueType, cast(object, content.kind)),
                 speaker_id=raw_speaker_id,
-                speaker_background_id=speaker_background_id,
                 emotion=content.emotion if isinstance(content, DialogueOutput) else None,
             )
             if isinstance(content, DialogueOutput) and speaker is not None:

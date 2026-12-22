@@ -45,7 +45,6 @@ class SessionTurnBase(BaseModel):
 
 class SessionTurnCreate(SessionTurnBase):
     session_narrative_id: int
-    background_id: int = Field(gt=0)
 
 
 class SessionTurnUpdate(BaseModel):
@@ -84,7 +83,6 @@ class SessionTurnRetrieve(SessionTurnBase):
 
     id: int
     session_narrative_id: int
-    background_id: int
 
     session_dialogues: list[SessionDialogueList] = Field(
         default_factory=list
@@ -99,4 +97,3 @@ class SessionTurnList(BaseModel):
     user_input: str
     event_summary: str
     backdrop: str | None = None
-    background_id: int

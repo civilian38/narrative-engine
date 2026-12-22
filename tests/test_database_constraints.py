@@ -44,8 +44,8 @@ def test_sqlite_foreign_keys_are_enabled(engine):
 
 
 @pytest.mark.parametrize("invalid", [
-    lambda data: SessionTurn(session_narrative_id=data[1].id, background_id=data[1].background_id, turn_index=-1, user_input="x"),
-    lambda data: SessionTurn(session_narrative_id=data[1].id, background_id=data[1].background_id, turn_index=0, user_input="duplicate"),
+    lambda data: SessionTurn(session_narrative_id=data[1].id, turn_index=-1, user_input="x"),
+    lambda data: SessionTurn(session_narrative_id=data[1].id, turn_index=0, user_input="duplicate"),
 ])
 def test_turn_index_constraints(engine, invalid):
     data = story_data(engine)
@@ -166,7 +166,6 @@ def test_session_character_memories_are_ordered_by_turn_index(engine):
         turns = [
             SessionTurn(
                 session_narrative_id=story.id,
-                background_id=background.id,
                 turn_index=i,
                 user_input=f"Turn {i}",
             )
@@ -460,36 +459,3 @@ def test_dynamic_character_background_transition_and_dialogue_db_constraints(eng
             row = session.get(SessionCharacter, alice.id)
             assert row is not None
             row.background_id = bob.background_id
-
-    # SessionDialogue.speaker_background_id DB constraints.
-    invalid_dialogues = [
-        SessionDialogue(
-            session_turn_id=turn.id,
-            position=0,
-            kind=DialogueType.Dialogue,
-            speaker_id=alice.id,
-            speaker_background_id=None,
-            content="Missing speaker bg",
-        ),
-        SessionDialogue(
-            session_turn_id=turn.id,
-            position=1,
-            kind=DialogueType.Narration,
-            speaker_id=None,
-            speaker_background_id=alice.background_id,
-            content="Narration with speaker bg",
-        ),
-        SessionDialogue(
-            session_turn_id=turn.id,
-            position=2,
-            kind=DialogueType.Dialogue,
-            speaker_id=alice.id,
-            speaker_background_id=bob.background_id,
-            content="Wrong speaker bg owner",
-        ),
-    ]
-    for bad in invalid_dialogues:
-        with pytest.raises(IntegrityError):
-            with engine.database.session() as session:
-                session.add(bad)
-                session.flush()

@@ -140,18 +140,8 @@ def test_directly_add_session_character_alongside_template_character(engine):
 
 
 def test_turn_dialogue_crud_order_and_cascades(engine):
-    template = engine.create_template_narrative("Quest", "Start")
-    engine.create_template_narrative_background_graph(
-        template.id,
-        TemplateNarrativeBackgroundGraphSpec.builder()
-        .add_background("start", "World Start", is_initial=True)
-        .add_background("alt", "World Alt")
-        .add_transition("start", "alt", "Portal opens")
-        .build(),
-    )
+    template = engine.create_template_narrative_with_background("Quest", "World", "Start")
     story = engine.create_session_narrative(template.id)
-    session_bgs = engine.list_session_narrative_backgrounds(session_narrative_id=story.id)
-    alt_bg = next(bg for bg in session_bgs if bg.background == "World Alt")
     character = engine.create_session_character(story.id, "Mira", "Scout", "Well")
     turn = engine.create_session_turn(
         story.id,
@@ -160,29 +150,24 @@ def test_turn_dialogue_crud_order_and_cascades(engine):
         event_summary="The castle gate opened and Mira invited entry.",
     )
     assert turn.turn_index == 0
-    assert turn.background_id == story.background_id
+    assert not hasattr(turn, "background_id")
     assert turn.event_summary == "The castle gate opened and Mira invited entry."
     assert engine.update_session_turn(
         turn.id,
         event_summary="Mira opened the castle gate.",
     ).event_summary == "Mira opened the castle gate."
-    with pytest.raises(ValidationError):
-        engine.update_session_turn(turn.id, background_id=alt_bg.id)
     narration = engine.create_session_dialogue(turn.id, "The gate opens.", 0, DialogueType.Narration)
     speech = engine.create_session_dialogue(turn.id, "Come in.", 1, DialogueType.Dialogue, character.id)
+    assert not hasattr(speech, "speaker_background_id")
     assert [d.id for d in engine.get_session_turn(turn.id).session_dialogues] == [narration.id, speech.id]
     assert engine.get_session_dialogue(speech.id).speaker_id == character.id
     assert [d.id for d in engine.list_session_dialogues_for_session_narrative(story.id)] == [narration.id, speech.id]
     assert engine.update_session_dialogue(speech.id, content="Welcome.").content == "Welcome."
-    turn2 = engine.create_session_turn(story.id, "Continue", [], background_id=alt_bg.id)
+    turn2 = engine.create_session_turn(story.id, "Continue", [])
     assert turn2.turn_index == 1
-    assert turn2.background_id == alt_bg.id
     assert turn2.event_summary == ""
     listed_turns = engine.list_session_turns(session_narrative_id=story.id)
     assert [t.id for t in listed_turns] == [turn.id, turn2.id]
-    assert [t.background_id for t in listed_turns] == [story.background_id, alt_bg.id]
-    with pytest.raises(ResourceNotFoundError):
-        engine.create_session_turn(story.id, "Missing bg", [], background_id=99999)
     engine.delete_session_turn(turn.id)
     assert engine.list_session_dialogues_for_turn(turn.id) == []
     assert engine.get_session_character(character.id).id == character.id
@@ -829,6 +814,5 @@ def test_service_level_crud_error_paths(engine):
     with pytest.raises(InvalidOperationError):
         engine.create_session_dialogue(turn1.id, "Hi", 0, DialogueType.Dialogue, eve.id)
     dlg = engine.create_session_dialogue(turn1.id, "Hi", 0, DialogueType.Dialogue, alice.id)
-    assert dlg.speaker_background_id == alice.background_id
     with pytest.raises(InvalidOperationError):
         engine.update_session_dialogue(dlg.id, speaker_id=eve.id)
