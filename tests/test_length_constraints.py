@@ -108,14 +108,16 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
         )
     char_bg_max = engine.create_template_character_background(
         template_char.id,
+        "max_bg",
         "b" * MAX_CHARACTER_BACKGROUND_LENGTH,
     )
     assert len(char_bg_max.background) == MAX_CHARACTER_BACKGROUND_LENGTH
     with pytest.raises(ValidationError):
-        engine.create_template_character_background(template_char.id, "")
+        engine.create_template_character_background(template_char.id, "empty_bg", "")
     with pytest.raises(ValidationError):
         engine.create_template_character_background(
             template_char.id,
+            "too_long_bg",
             "b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
         )
     with pytest.raises(ValidationError):
@@ -258,6 +260,7 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
     # TemplateNarrativeBackground.background (1 to 1000) & Transition.condition (1 to 500)
     bg_max = engine.create_template_narrative_background(
         template.id,
+        "max_world_bg",
         "b" * MAX_WORLD_BACKGROUND_LENGTH,
     )
     assert len(bg_max.background) == MAX_WORLD_BACKGROUND_LENGTH
@@ -270,10 +273,11 @@ def test_crud_length_constraints_for_situation_status_opinion_and_memory(engine)
             "Start",
         )
     with pytest.raises(ValidationError):
-        engine.create_template_narrative_background(template.id, "")
+        engine.create_template_narrative_background(template.id, "empty_world_bg", "")
     with pytest.raises(ValidationError):
         engine.create_template_narrative_background(
             template.id,
+            "too_long_world_bg",
             "b" * (MAX_WORLD_BACKGROUND_LENGTH + 1),
         )
     with pytest.raises(ValidationError):
@@ -971,6 +975,7 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     user_input="Bad turn",
                     event_summary="x" * (MAX_TURN_EVENT_SUMMARY_LENGTH + 1),
                     session_narrative_id=story.id,
+                    background_id=story.background_id,
                 )
             )
 
@@ -1024,6 +1029,7 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     user_input="Bad backdrop",
                     backdrop="b" * (MAX_BACKDROP_LENGTH + 1),
                     session_narrative_id=story.id,
+                    background_id=story.background_id,
                 )
             )
 
@@ -1035,6 +1041,7 @@ def test_sqlite_check_constraints_enforce_text_lengths(engine):
                     position=10,
                     kind=DialogueType.Dialogue,
                     speaker_id=alice.id,
+                    speaker_background_id=alice.background_id,
                     emotion="e" * (MAX_EMOTION_LENGTH + 1),
                     session_turn_id=turn.id,
                 )
@@ -1204,25 +1211,28 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
 
             # Confirm backdrop, emotion marker, and dynamic background columns were added properly.
             migrated_template = session.query(TemplateNarrative).one()
-            assert migrated_template.available_backdrops == []
             assert migrated_template.initial_background_id is not None
             assert migrated_template.initial_background is not None
+            assert migrated_template.initial_background.name == "default"
             assert migrated_template.initial_background.background == "Old port"
+            assert migrated_template.initial_background.available_backdrops == []
             migrated_template_char = session.query(TemplateCharacter).one()
-            assert migrated_template_char.available_emotions == []
             assert migrated_template_char.initial_background_id is not None
             assert migrated_template_char.initial_background is not None
+            assert migrated_template_char.initial_background.name == "default"
             assert migrated_template_char.initial_background.background == "Cartographer"
+            assert migrated_template_char.initial_background.available_emotions == []
 
             # Confirm user_note, dynamic background, and story compaction columns were added properly.
             migrated_story = session.query(SessionNarrative).one()
             assert migrated_story.background_id is not None
             assert migrated_story.background is not None
+            assert migrated_story.background.name == "default"
             assert migrated_story.background.background == "Old port"
+            assert migrated_story.background.available_backdrops == []
             assert migrated_story.user_note is None
-            assert migrated_story.available_backdrops == []
             assert migrated_story.current_backdrop is None
-            migrated_story.available_backdrops = ["harbor_night"]
+            migrated_story.background.available_backdrops = ["harbor_night"]
             migrated_story.current_backdrop = "harbor_night"
             migrated_story.user_note = "Keep the tone tense and atmospheric."
             assert migrated_story.story_cutoff_index == 0
@@ -1236,23 +1246,26 @@ def test_alembic_migration_preserves_existing_data_and_supports_downgrade(tmp_pa
             for migrated_character in migrated_characters:
                 assert migrated_character.memory_cutoff_index == 0
                 assert migrated_character.pre_cutoff_memory_summary is None
-                assert migrated_character.available_emotions == []
+                assert migrated_character.background.name == "default"
+                assert migrated_character.background.available_emotions == []
                 assert migrated_character.current_emotion is None
-            migrated_characters[0].available_emotions = ["calm", "alert"]
+            migrated_characters[0].background.available_emotions = ["calm", "alert"]
             migrated_characters[0].current_emotion = "alert"
             migrated_characters[0].memory_cutoff_index = 1
             migrated_characters[0].pre_cutoff_memory_summary = (
                 "m" * MAX_MEMORY_SUMMARY_BLOCK_LENGTH
             )
 
-            # Confirm event_summary and backdrop columns were added properly.
+            # Confirm event_summary, backdrop, and background_id columns were added properly.
             migrated_turn = session.query(SessionTurn).one()
+            assert migrated_turn.background_id == migrated_story.background_id
             assert migrated_turn.event_summary == ""
             assert migrated_turn.backdrop is None
             migrated_turn.backdrop = "harbor_night"
             migrated_turn.event_summary = "e" * MAX_TURN_EVENT_SUMMARY_LENGTH
 
             migrated_dialogue = session.query(SessionDialogue).one()
+            assert migrated_dialogue.speaker_background_id == migrated_characters[0].background_id
             assert migrated_dialogue.emotion is None
             migrated_dialogue.emotion = "calm"
 

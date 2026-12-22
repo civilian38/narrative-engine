@@ -20,7 +20,9 @@ class SessionNarrativeBackgroundList(BaseModel):
 
     id: int
     session_narrative_id: int
+    name: str
     background: str
+    available_backdrops: list[str] = Field(default_factory=list)
 
 
 class SessionNarrativeBackgroundRetrieve(SessionNarrativeBackgroundList):

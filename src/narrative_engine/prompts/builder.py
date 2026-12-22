@@ -20,6 +20,8 @@ from narrative_engine.config import (
 )
 from narrative_engine.domain.schemas.llm_io import (
     DialogueOutput,
+    LLMDialogueOutput,
+    LLMStoryContentItem,
     NarrationOutput,
     StoryContentItem,
     StoryCreationResponse,
@@ -323,16 +325,16 @@ class PromptBuilder:
             content=dialogue.content,
         )
 
-    def format_story_content_item(self, item: StoryContentItem) -> str:
+    def format_story_content_item(self, item: StoryContentItem | LLMStoryContentItem) -> str:
         """Render an unpersisted streamed narration or dialogue output item.
 
         Args:
-            item: Unpersisted LLM story output item (``DialogueOutput`` or
-                ``NarrationOutput``). Raises ``InvalidOperationError`` for
-                unsupported types.
+            item: Unpersisted LLM story output item (``DialogueOutput``,
+                ``LLMDialogueOutput``, or ``NarrationOutput``). Raises
+                ``InvalidOperationError`` for unsupported types.
         """
         pack = self.prompt_pack
-        if isinstance(item, DialogueOutput):
+        if isinstance(item, LLMDialogueOutput):
             name_id = self.format_name_id(item.speaker_name, item.speaker_id)
             return pack.dialogue_entry_template.format(
                 name_id=name_id,

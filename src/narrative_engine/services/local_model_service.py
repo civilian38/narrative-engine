@@ -22,6 +22,9 @@ from narrative_engine.exceptions import (
 from narrative_engine.domain.schemas.llm_io import (
     BackdropOutput,
     BackdropValidationPayload,
+    DialogueOutput,
+    LLMDialogueOutput,
+    LLMStoryContentItem,
     StoryContentItem,
     StoryCreationResponse,
     CharacterUpdateResponse,
@@ -32,7 +35,7 @@ from narrative_engine.domain.schemas.llm_io import (
 )
 from narrative_engine.domain.database import Database
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
-from narrative_engine.services.llm_service import LLMService
+from narrative_engine.services.llm_service import LLMService, StoryStreamBackgroundMetadata
 
 from narrative_engine.llama_server_manager import ensure_llama_server
 
@@ -61,12 +64,15 @@ class StreamJsonParser:
     def __init__(
         self,
         validation_context: Any | None = None,
+        background_metadata: StoryStreamBackgroundMetadata | None = None,
     ):
         """Initialize the parser with an optional Pydantic validation context.
 
         Args:
             validation_context: Context dictionary forwarded to Pydantic validators
                 (e.g., ``allowed_ids``, ``allowed_character_names``, and length limits).
+            background_metadata: Optional active narrative/character background snapshot
+                used to enrich yielded ``BackdropOutput`` and ``DialogueOutput`` objects.
         """
         self.stack: list[str] = []
         self.raw_response: list[str] = []
@@ -74,8 +80,9 @@ class StreamJsonParser:
         self.escaped = False
         self._backdrop_emitted = False
 
-        self.content_adapter = TypeAdapter(StoryContentItem)
+        self.content_adapter = TypeAdapter(LLMStoryContentItem)
         self.validation_context = validation_context
+        self.background_metadata = background_metadata
 
     def _try_extract_backdrop(self, candidate_json: str) -> BackdropOutput | None:
         """Parse and validate the top-level ``backdrop`` marker once it completes."""
@@ -106,7 +113,19 @@ class StreamJsonParser:
 
         if validated.backdrop is None:
             return None
-        return BackdropOutput(backdrop=validated.backdrop)
+        return BackdropOutput(
+            backdrop=validated.backdrop,
+            background_id=(
+                self.background_metadata.narrative_background_id
+                if self.background_metadata is not None
+                else None
+            ),
+            background_name=(
+                self.background_metadata.narrative_background_name
+                if self.background_metadata is not None
+                else None
+            ),
+        )
 
     def stream_in(
         self,
@@ -201,7 +220,7 @@ class StreamJsonParser:
 
                         if kind in {"Narration", "Dialogue"}:
                             try:
-                                yield self.content_adapter.validate_python(
+                                parsed_item = self.content_adapter.validate_python(
                                     data,
                                     context=self.validation_context,
                                 )
@@ -213,6 +232,30 @@ class StreamJsonParser:
                                 raise InvalidModelResponseError(
                                     f"The model returned invalid story content: {error_summary}"
                                 ) from exc
+
+                            if isinstance(parsed_item, LLMDialogueOutput):
+                                speaker_bg = (
+                                    self.background_metadata.character_backgrounds.get(
+                                        parsed_item.speaker_id
+                                    )
+                                    if self.background_metadata is not None
+                                    else None
+                                )
+                                yield DialogueOutput.model_construct(
+                                    kind=parsed_item.kind,
+                                    speaker_name=parsed_item.speaker_name,
+                                    speaker_id=parsed_item.speaker_id,
+                                    emotion=parsed_item.emotion,
+                                    content=parsed_item.content,
+                                    speaker_background_id=(
+                                        speaker_bg[0] if speaker_bg is not None else None
+                                    ),
+                                    speaker_background_name=(
+                                        speaker_bg[1] if speaker_bg is not None else None
+                                    ),
+                                )
+                            else:
+                                yield parsed_item
 
                 continue
 
@@ -295,6 +338,7 @@ class StoryCreationTask(LLMTask):
     session_narrative_id: int
     prompt: str | None
     stream_queue: asyncio.Queue[StreamQueueItem]
+    background_metadata: StoryStreamBackgroundMetadata | None = None
 
     async def fail(self, exc: Exception) -> None:
         """Emit a terminal ``error_fail`` event to the consumer stream queue.
@@ -992,8 +1036,8 @@ class LocalModelService:
         if isinstance(task, StoryCreationTask):
             session_narrative_id = task.session_narrative_id
             if task.prompt is None:
-                prompt, validation_context = await asyncio.to_thread(
-                    lambda: self.llm_service.create_story_prompt_and_validation_context(
+                prompt, validation_context, background_metadata = await asyncio.to_thread(
+                    lambda: self.llm_service.create_story_prompt_and_stream_context(
                         session_narrative_id,
                         task.user_input,
                     )
@@ -1001,9 +1045,13 @@ class LocalModelService:
 
                 task.prompt = prompt
                 task.validation_context = validation_context
+                task.background_metadata = background_metadata
 
             try:
-                parser = StreamJsonParser(task.validation_context)
+                parser = StreamJsonParser(
+                    task.validation_context,
+                    background_metadata=task.background_metadata,
+                )
                 full_prompt = task.prompt + task.error_history
                 # Enable bounded thinking only when the unified KV cache has spare
                 # room beyond the prompt, safety margin, and JSON output allowance.
@@ -1050,7 +1098,7 @@ class LocalModelService:
                             await task.stream_queue.put(
                                 StreamQueueItem(
                                     type=item_type,
-                                    content=item
+                                    content=item,
                                 )
                             )
                 finally:
@@ -1096,6 +1144,7 @@ class LocalModelService:
                             error_history=task.error_history + "\n" + feedback,
                             stream_queue=task.stream_queue,
                             validation_context=task.validation_context,
+                            background_metadata=task.background_metadata,
                             retry_count=task.retry_count + 1,
                             max_retries=task.max_retries,
                             user_input=task.user_input
@@ -1114,6 +1163,10 @@ class LocalModelService:
 
             session_character_ids = list(story_result.involved_character_ids)
 
+            # Persistence ordering invariant for future dynamic background transitions:
+            # Always commit the turn, dialogues, and character updates against the pre-transition
+            # active background IDs captured for this turn BEFORE evaluating or applying any
+            # post-turn narrative/character background transitions for subsequent turns.
             if session_character_ids:
                 character_update_inputs: list[tuple[int, str, dict[str, object] | None]] = []
                 for session_character_id in session_character_ids:

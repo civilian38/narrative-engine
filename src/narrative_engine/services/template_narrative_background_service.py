@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from narrative_engine.domain.database import Database
@@ -47,27 +47,28 @@ class TemplateNarrativeBackgroundService:
         *,
         backgrounds: Sequence[TemplateNarrativeBackgroundNodeSpec | dict[str, Any]] | None = None,
         transitions: Sequence[TemplateNarrativeBackgroundTransitionSpec | dict[str, Any]] | None = None,
-        initial_key: str | None = None,
+        initial_name: str | None = None,
     ) -> TemplateNarrativeBackgroundGraphResult:
         """Atomically create multiple template backgrounds and transitions in one transaction.
 
         Supply either a pre-built ``graph`` (:class:`TemplateNarrativeBackgroundGraphSpec`,
         e.g. from ``TemplateNarrativeBackgroundGraphSpec.builder()``) or keyword arguments
-        ``backgrounds`` (and optional ``transitions`` / ``initial_key``).
+        ``backgrounds`` (and optional ``transitions`` / ``initial_name``).
 
         Args:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             graph: Pre-validated :class:`TemplateNarrativeBackgroundGraphSpec`.
-            backgrounds: Sequence of node specs or dicts with ``key`` and ``background``.
-            transitions: Optional sequence of transition specs or dicts with ``from_key``,
-                ``to_key``, and ``condition``.
-            initial_key: Optional node key to assign as ``TemplateNarrative.initial_background_id``.
+            backgrounds: Sequence of node specs or dicts with ``name``, ``background``,
+                and optional ``available_backdrops``.
+            transitions: Optional sequence of transition specs or dicts with ``from_name``,
+                ``to_name``, and ``condition``.
+            initial_name: Optional node name to assign as ``TemplateNarrative.initial_background_id``.
         """
         if graph is not None and (
-            backgrounds is not None or transitions is not None or initial_key is not None
+            backgrounds is not None or transitions is not None or initial_name is not None
         ):
             raise InvalidOperationError(
-                "Pass either 'graph' or ('backgrounds', 'transitions', 'initial_key'), not both."
+                "Pass either 'graph' or ('backgrounds', 'transitions', 'initial_name'), not both."
             )
 
         if graph is None:
@@ -79,7 +80,7 @@ class TemplateNarrativeBackgroundService:
                 {
                     "backgrounds": list(backgrounds),
                     "transitions": [] if transitions is None else list(transitions),
-                    "initial_key": initial_key,
+                    "initial_name": initial_name,
                 }
             )
         else:
@@ -93,35 +94,51 @@ class TemplateNarrativeBackgroundService:
                     resource_id=template_narrative_id,
                 )
 
+            existing_names = set(
+                session.scalars(
+                    select(TemplateNarrativeBackground.name).where(
+                        TemplateNarrativeBackground.template_narrative_id == template_narrative_id
+                    )
+                ).all()
+            )
+            for node in spec.backgrounds:
+                if node.name in existing_names:
+                    raise InvalidOperationError(
+                        f"TemplateNarrative id={template_narrative_id} already has a background "
+                        f"named {node.name!r}."
+                    )
+
             created_backgrounds: list[tuple[str, TemplateNarrativeBackground]] = []
             for node in spec.backgrounds:
                 bg_row = TemplateNarrativeBackground(
                     template_narrative_id=template_narrative_id,
+                    name=node.name,
                     background=node.background,
+                    available_backdrops=list(node.available_backdrops),
                 )
                 session.add(bg_row)
-                created_backgrounds.append((node.key, bg_row))
+                created_backgrounds.append((node.name, bg_row))
 
             session.flush()
 
-            background_ids_by_key = {
-                key: bg_row.id for key, bg_row in created_backgrounds
+            background_ids_by_name = {
+                name: bg_row.id for name, bg_row in created_backgrounds
             }
 
             created_transitions: list[TemplateNarrativeBackgroundTransition] = []
             for transition in spec.transitions:
                 tr_row = TemplateNarrativeBackgroundTransition(
                     template_narrative_id=template_narrative_id,
-                    from_background_id=background_ids_by_key[transition.from_key],
-                    to_background_id=background_ids_by_key[transition.to_key],
+                    from_background_id=background_ids_by_name[transition.from_name],
+                    to_background_id=background_ids_by_name[transition.to_name],
                     condition=transition.condition,
                 )
                 session.add(tr_row)
                 created_transitions.append(tr_row)
 
-            if spec.initial_key is not None:
-                template_narrative.initial_background_id = background_ids_by_key[
-                    spec.initial_key
+            if spec.initial_name is not None:
+                template_narrative.initial_background_id = background_ids_by_name[
+                    spec.initial_name
                 ]
 
             session.flush()
@@ -140,7 +157,7 @@ class TemplateNarrativeBackgroundService:
             return TemplateNarrativeBackgroundGraphResult(
                 template_narrative_id=template_narrative_id,
                 initial_background_id=template_narrative.initial_background_id,
-                background_ids_by_key=background_ids_by_key,
+                background_ids_by_name=background_ids_by_name,
                 backgrounds=[
                     TemplateNarrativeBackgroundRetrieve.model_validate(bg)
                     for bg in loaded_backgrounds
@@ -154,21 +171,29 @@ class TemplateNarrativeBackgroundService:
     def create(
         self,
         template_narrative_id: int,
+        name: str,
         background: str,
         *,
+        available_backdrops: list[str] | None = None,
         set_as_initial: bool = False,
     ) -> TemplateNarrativeBackgroundRetrieve:
         """Create a single background state under a narrative template.
 
         Args:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
+            name: Unique background state name within this template (1-100 chars).
             background: World background text (1-1000 chars).
+            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
             set_as_initial: When ``True``, updates ``TemplateNarrative.initial_background_id``
                 to the newly created background ID.
         """
         data = TemplateNarrativeBackgroundCreate(
             template_narrative_id=template_narrative_id,
+            name=name,
             background=background,
+            available_backdrops=(
+                [] if available_backdrops is None else list(available_backdrops)
+            ),
         )
 
         with self.database.session() as session:
@@ -177,6 +202,18 @@ class TemplateNarrativeBackgroundService:
                 raise ResourceNotFoundError(
                     resource="TemplateNarrative",
                     resource_id=template_narrative_id,
+                )
+
+            existing = session.scalar(
+                select(TemplateNarrativeBackground.id).where(
+                    TemplateNarrativeBackground.template_narrative_id == template_narrative_id,
+                    TemplateNarrativeBackground.name == data.name,
+                )
+            )
+            if existing is not None:
+                raise InvalidOperationError(
+                    f"TemplateNarrative id={template_narrative_id} already has a background "
+                    f"named {data.name!r}."
                 )
 
             bg_row = TemplateNarrativeBackground(**data.model_dump())
@@ -231,8 +268,12 @@ class TemplateNarrativeBackgroundService:
             )
 
         if search_term and search_term.strip():
+            term = search_term.strip()
             statement = statement.where(
-                TemplateNarrativeBackground.background.contains(search_term.strip())
+                or_(
+                    TemplateNarrativeBackground.name.contains(term),
+                    TemplateNarrativeBackground.background.contains(term),
+                )
             )
 
         statement = statement.order_by(TemplateNarrativeBackground.id)
@@ -267,6 +308,20 @@ class TemplateNarrativeBackgroundService:
                     resource="TemplateNarrativeBackground",
                     resource_id=resource_id,
                 )
+
+            if "name" in update_data and update_data["name"] != bg_row.name:
+                existing = session.scalar(
+                    select(TemplateNarrativeBackground.id).where(
+                        TemplateNarrativeBackground.template_narrative_id
+                        == bg_row.template_narrative_id,
+                        TemplateNarrativeBackground.name == update_data["name"],
+                    )
+                )
+                if existing is not None:
+                    raise InvalidOperationError(
+                        f"TemplateNarrative id={bg_row.template_narrative_id} already has a "
+                        f"background named {update_data['name']!r}."
+                    )
 
             for field, value in update_data.items():
                 setattr(bg_row, field, value)

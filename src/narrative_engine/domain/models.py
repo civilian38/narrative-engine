@@ -13,6 +13,7 @@ from sqlalchemy.orm import (
 
 from narrative_engine.config import (
     MAX_BACKDROP_LENGTH,
+    MAX_BACKGROUND_NAME_LENGTH,
     MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
     MAX_CHARACTER_BACKGROUND_LENGTH,
     MAX_CHARACTER_STATUS_LENGTH,
@@ -40,6 +41,15 @@ class TemplateNarrativeBackground(Base):
             "id",
             name="uq_template_narrative_background_owner_id",
         ),
+        UniqueConstraint(
+            "template_narrative_id",
+            "name",
+            name="uq_template_narrative_background_owner_name",
+        ),
+        CheckConstraint(
+            f"length(name) >= 1 AND length(name) <= {MAX_BACKGROUND_NAME_LENGTH}",
+            name="ck_template_narrative_background_name_length",
+        ),
         CheckConstraint(
             f"length(background) <= {MAX_WORLD_BACKGROUND_LENGTH}",
             name="ck_template_narrative_background_length",
@@ -50,9 +60,21 @@ class TemplateNarrativeBackground(Base):
         primary_key=True
     )
 
+    name: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_NAME_LENGTH),
+        nullable=False
+    )
+
     background: Mapped[str] = mapped_column(
         String(MAX_WORLD_BACKGROUND_LENGTH),
         nullable=False
+    )
+
+    available_backdrops: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
     )
 
     template_narrative_id: Mapped[int] = mapped_column(
@@ -171,6 +193,15 @@ class SessionNarrativeBackground(Base):
             "id",
             name="uq_session_narrative_background_owner_id",
         ),
+        UniqueConstraint(
+            "session_narrative_id",
+            "name",
+            name="uq_session_narrative_background_owner_name",
+        ),
+        CheckConstraint(
+            f"length(name) >= 1 AND length(name) <= {MAX_BACKGROUND_NAME_LENGTH}",
+            name="ck_session_narrative_background_name_length",
+        ),
         CheckConstraint(
             f"length(background) <= {MAX_WORLD_BACKGROUND_LENGTH}",
             name="ck_session_narrative_background_length",
@@ -181,9 +212,21 @@ class SessionNarrativeBackground(Base):
         primary_key=True
     )
 
+    name: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_NAME_LENGTH),
+        nullable=False
+    )
+
     background: Mapped[str] = mapped_column(
         String(MAX_WORLD_BACKGROUND_LENGTH),
         nullable=False
+    )
+
+    available_backdrops: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
     )
 
     session_narrative_id: Mapped[int] = mapped_column(
@@ -334,13 +377,6 @@ class TemplateNarrative(Base):
         nullable=False
     )
 
-    available_backdrops: Mapped[list[str]] = mapped_column(
-        JSON,
-        nullable=False,
-        default=list,
-        server_default="[]",
-    )
-
     initial_background_id: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
@@ -391,6 +427,15 @@ class TemplateCharacterBackground(Base):
             "id",
             name="uq_template_character_background_owner_id",
         ),
+        UniqueConstraint(
+            "template_character_id",
+            "name",
+            name="uq_template_character_background_owner_name",
+        ),
+        CheckConstraint(
+            f"length(name) >= 1 AND length(name) <= {MAX_BACKGROUND_NAME_LENGTH}",
+            name="ck_template_character_background_name_length",
+        ),
         CheckConstraint(
             f"length(background) <= {MAX_CHARACTER_BACKGROUND_LENGTH}",
             name="ck_template_character_background_length",
@@ -401,9 +446,21 @@ class TemplateCharacterBackground(Base):
         primary_key=True
     )
 
+    name: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_NAME_LENGTH),
+        nullable=False
+    )
+
     background: Mapped[str] = mapped_column(
         String(MAX_CHARACTER_BACKGROUND_LENGTH),
         nullable=False
+    )
+
+    available_emotions: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
     )
 
     template_character_id: Mapped[int] = mapped_column(
@@ -522,6 +579,15 @@ class SessionCharacterBackground(Base):
             "id",
             name="uq_session_character_background_owner_id",
         ),
+        UniqueConstraint(
+            "session_character_id",
+            "name",
+            name="uq_session_character_background_owner_name",
+        ),
+        CheckConstraint(
+            f"length(name) >= 1 AND length(name) <= {MAX_BACKGROUND_NAME_LENGTH}",
+            name="ck_session_character_background_name_length",
+        ),
         CheckConstraint(
             f"length(background) <= {MAX_CHARACTER_BACKGROUND_LENGTH}",
             name="ck_session_character_background_length",
@@ -532,9 +598,21 @@ class SessionCharacterBackground(Base):
         primary_key=True
     )
 
+    name: Mapped[str] = mapped_column(
+        String(MAX_BACKGROUND_NAME_LENGTH),
+        nullable=False
+    )
+
     background: Mapped[str] = mapped_column(
         String(MAX_CHARACTER_BACKGROUND_LENGTH),
         nullable=False
+    )
+
+    available_emotions: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
     )
 
     session_character_id: Mapped[int] = mapped_column(
@@ -686,13 +764,6 @@ class TemplateCharacter(Base):
         nullable=False
     )
 
-    available_emotions: Mapped[list[str]] = mapped_column(
-        JSON,
-        nullable=False,
-        default=list,
-        server_default="[]",
-    )
-
     template_narrative_id: Mapped[int] = mapped_column(
         ForeignKey('template_narrative.id', ondelete='CASCADE'),
         nullable=False
@@ -806,13 +877,6 @@ class SessionNarrative(Base):
     user_note: Mapped[str | None] = mapped_column(
         Text,
         nullable=True
-    )
-
-    available_backdrops: Mapped[list[str]] = mapped_column(
-        JSON,
-        nullable=False,
-        default=list,
-        server_default="[]",
     )
 
     current_backdrop: Mapped[str | None] = mapped_column(
@@ -945,13 +1009,6 @@ class SessionCharacter(Base):
     status: Mapped[str] = mapped_column(
         String(MAX_CHARACTER_STATUS_LENGTH),
         nullable=False
-    )
-
-    available_emotions: Mapped[list[str]] = mapped_column(
-        JSON,
-        nullable=False,
-        default=list,
-        server_default="[]",
     )
 
     current_emotion: Mapped[str | None] = mapped_column(
@@ -1152,6 +1209,17 @@ class SessionTurn(Base):
             f"backdrop IS NULL OR length(backdrop) <= {MAX_BACKDROP_LENGTH}",
             name="ck_session_turn_backdrop_length",
         ),
+        ForeignKeyConstraint(
+            ["session_narrative_id", "background_id"],
+            [
+                "session_narrative_background.session_narrative_id",
+                "session_narrative_background.id",
+            ],
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_session_turn_background_session",
+        ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -1181,6 +1249,26 @@ class SessionTurn(Base):
         default=None,
     )
 
+    background_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "session_narrative_background.id",
+            name="fk_session_turn_background_id",
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        nullable=False,
+    )
+
+    background: Mapped["SessionNarrativeBackground"] = relationship(
+        foreign_keys=[background_id],
+        overlaps="session_narrative,session_turns",
+    )
+
+    @property
+    def background_name(self) -> str:
+        return self.background.name
+
     session_narrative_id: Mapped[int] = mapped_column(
         ForeignKey('session_narrative.id', ondelete='CASCADE'),
         nullable=False
@@ -1188,6 +1276,8 @@ class SessionTurn(Base):
 
     session_narrative: Mapped["SessionNarrative"] = relationship(
         back_populates="session_turns",
+        foreign_keys=[session_narrative_id],
+        overlaps="background",
     )
 
     session_character_memories: Mapped[List["SessionCharacterMemory"]] = relationship(
@@ -1237,6 +1327,25 @@ class SessionDialogue(Base):
         CheckConstraint(
             f"emotion IS NULL OR length(emotion) <= {MAX_EMOTION_LENGTH}",
             name="ck_session_dialogue_emotion_length",
+        ),
+        CheckConstraint(
+            """
+            (kind = 'Dialogue' AND speaker_background_id IS NOT NULL)
+            OR
+            (kind = 'Narration' AND speaker_background_id IS NULL)
+            """,
+            name="ck_session_dialogue_speaker_background",
+        ),
+        ForeignKeyConstraint(
+            ["speaker_id", "speaker_background_id"],
+            [
+                "session_character_background.session_character_id",
+                "session_character_background.id",
+            ],
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_session_dialogue_speaker_background_owner",
         ),
     )
 
@@ -1289,7 +1398,30 @@ class SessionDialogue(Base):
 
     speaker: Mapped["SessionCharacter | None"] = relationship(
         back_populates="dialogues",
+        foreign_keys=[speaker_id],
+        overlaps="speaker_background",
     )
+
+    speaker_background_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "session_character_background.id",
+            name="fk_session_dialogue_speaker_background_id",
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        nullable=True,
+        default=None,
+    )
+
+    speaker_background: Mapped["SessionCharacterBackground | None"] = relationship(
+        foreign_keys=[speaker_background_id],
+        overlaps="speaker,dialogues",
+    )
+
+    @property
+    def speaker_background_name(self) -> str | None:
+        return self.speaker_background.name if self.speaker_background is not None else None
 
     session_turn_id: Mapped[int] = mapped_column(
         ForeignKey('session_turn.id', ondelete='CASCADE'),

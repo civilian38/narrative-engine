@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from narrative_engine.domain.database import Database
@@ -61,8 +61,12 @@ class SessionNarrativeBackgroundService:
             )
 
         if search_term and search_term.strip():
+            term = search_term.strip()
             statement = statement.where(
-                SessionNarrativeBackground.background.contains(search_term.strip())
+                or_(
+                    SessionNarrativeBackground.name.contains(term),
+                    SessionNarrativeBackground.background.contains(term),
+                )
             )
 
         statement = statement.order_by(SessionNarrativeBackground.id)

@@ -9,25 +9,60 @@ from pydantic import (
 )
 
 from narrative_engine.config import (
+    MAX_BACKGROUND_NAME_LENGTH,
     MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
     MAX_CHARACTER_BACKGROUND_LENGTH,
+    MAX_EMOTION_LENGTH,
 )
 
 
-def _normalize_key(value: str, *, field_label: str) -> str:
+def _normalize_name(value: str, *, field_label: str) -> str:
     stripped = value.strip()
     if not stripped:
         raise ValueError(f"{field_label} must not be empty or blank.")
-    if len(stripped) > 100:
-        raise ValueError(f"{field_label} must be at most 100 characters; received {len(stripped)}.")
+    if len(stripped) > MAX_BACKGROUND_NAME_LENGTH:
+        raise ValueError(
+            f"{field_label} must be at most {MAX_BACKGROUND_NAME_LENGTH} characters; "
+            f"received {len(stripped)}."
+        )
     return stripped
 
 
+def _normalize_emotion_list(values: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for item in values:
+        stripped = item.strip()
+        if not stripped:
+            raise ValueError("Emotion markers must not be empty or blank.")
+        if len(stripped) > MAX_EMOTION_LENGTH:
+            raise ValueError(
+                f"Emotion marker must be at most {MAX_EMOTION_LENGTH} characters; "
+                f"received {len(stripped)}."
+            )
+        normalized.append(stripped)
+    return list(dict.fromkeys(normalized))
+
+
 class TemplateCharacterBackgroundBase(BaseModel):
+    name: str = Field(
+        min_length=1,
+        max_length=MAX_BACKGROUND_NAME_LENGTH,
+    )
     background: str = Field(
         min_length=1,
         max_length=MAX_CHARACTER_BACKGROUND_LENGTH,
     )
+    available_emotions: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _normalize_name(value, field_label="name")
+
+    @field_validator("available_emotions")
+    @classmethod
+    def validate_available_emotions(cls, value: list[str]) -> list[str]:
+        return _normalize_emotion_list(value)
 
 
 class TemplateCharacterBackgroundCreate(TemplateCharacterBackgroundBase):
@@ -37,18 +72,38 @@ class TemplateCharacterBackgroundCreate(TemplateCharacterBackgroundBase):
 class TemplateCharacterBackgroundUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_BACKGROUND_NAME_LENGTH,
+    )
     background: str | None = Field(
         default=None,
         min_length=1,
         max_length=MAX_CHARACTER_BACKGROUND_LENGTH,
     )
+    available_emotions: list[str] | None = None
 
-    @field_validator("background")
+    @field_validator("name", "background", "available_emotions")
     @classmethod
     def reject_none(cls, value):
         if value is None:
             raise ValueError("Fields in a template character background update cannot be null.")
         return value
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_name(value, field_label="name")
+
+    @field_validator("available_emotions")
+    @classmethod
+    def validate_available_emotions(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _normalize_emotion_list(value)
 
 
 class TemplateCharacterBackgroundTransitionBase(BaseModel):
@@ -110,7 +165,9 @@ class TemplateCharacterBackgroundList(BaseModel):
 
     id: int
     template_character_id: int
+    name: str
     background: str
+    available_emotions: list[str] = Field(default_factory=list)
 
 
 class TemplateCharacterBackgroundRetrieve(TemplateCharacterBackgroundList):
@@ -127,44 +184,50 @@ class TemplateCharacterBackgroundNodeSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    key: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=MAX_BACKGROUND_NAME_LENGTH)
     background: str = Field(
         min_length=1,
         max_length=MAX_CHARACTER_BACKGROUND_LENGTH,
     )
+    available_emotions: list[str] = Field(default_factory=list)
 
-    @field_validator("key")
+    @field_validator("name")
     @classmethod
-    def validate_key(cls, value: str) -> str:
-        return _normalize_key(value, field_label="key")
+    def validate_name(cls, value: str) -> str:
+        return _normalize_name(value, field_label="name")
+
+    @field_validator("available_emotions")
+    @classmethod
+    def validate_available_emotions(cls, value: list[str]) -> list[str]:
+        return _normalize_emotion_list(value)
 
 
 class TemplateCharacterBackgroundTransitionSpec(BaseModel):
-    """Typed directed transition input referencing node keys in a batch character graph."""
+    """Typed directed transition input referencing node names in a batch character graph."""
 
     model_config = ConfigDict(extra="forbid")
 
-    from_key: str = Field(min_length=1, max_length=100)
-    to_key: str = Field(min_length=1, max_length=100)
+    from_name: str = Field(min_length=1, max_length=MAX_BACKGROUND_NAME_LENGTH)
+    to_name: str = Field(min_length=1, max_length=MAX_BACKGROUND_NAME_LENGTH)
     condition: str = Field(
         min_length=1,
         max_length=MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
     )
 
-    @field_validator("from_key")
+    @field_validator("from_name")
     @classmethod
-    def validate_from_key(cls, value: str) -> str:
-        return _normalize_key(value, field_label="from_key")
+    def validate_from_name(cls, value: str) -> str:
+        return _normalize_name(value, field_label="from_name")
 
-    @field_validator("to_key")
+    @field_validator("to_name")
     @classmethod
-    def validate_to_key(cls, value: str) -> str:
-        return _normalize_key(value, field_label="to_key")
+    def validate_to_name(cls, value: str) -> str:
+        return _normalize_name(value, field_label="to_name")
 
     @model_validator(mode="after")
-    def validate_distinct_keys(self) -> TemplateCharacterBackgroundTransitionSpec:
-        if self.from_key == self.to_key:
-            raise ValueError("from_key and to_key must refer to different backgrounds.")
+    def validate_distinct_names(self) -> TemplateCharacterBackgroundTransitionSpec:
+        if self.from_name == self.to_name:
+            raise ValueError("from_name and to_name must refer to different backgrounds.")
         return self
 
 
@@ -174,46 +237,51 @@ class TemplateCharacterBackgroundGraphBuilder:
     def __init__(self) -> None:
         self._backgrounds: list[TemplateCharacterBackgroundNodeSpec] = []
         self._transitions: list[TemplateCharacterBackgroundTransitionSpec] = []
-        self._initial_key: str | None = None
+        self._initial_name: str | None = None
 
     def add_background(
         self,
-        key: str,
+        name: str,
         background: str,
         *,
+        available_emotions: list[str] | None = None,
         is_initial: bool = False,
     ) -> TemplateCharacterBackgroundGraphBuilder:
-        """Append a character background node and optionally mark its key as the initial key."""
-        node = TemplateCharacterBackgroundNodeSpec(key=key, background=background)
+        """Append a character background node and optionally mark its name as the initial background."""
+        node = TemplateCharacterBackgroundNodeSpec(
+            name=name,
+            background=background,
+            available_emotions=[] if available_emotions is None else list(available_emotions),
+        )
         self._backgrounds.append(node)
         if is_initial:
-            if self._initial_key is not None and self._initial_key != node.key:
+            if self._initial_name is not None and self._initial_name != node.name:
                 raise ValueError(
-                    f"Initial background key is already set to {self._initial_key!r}; "
-                    f"cannot also mark {node.key!r} as initial."
+                    f"Initial background name is already set to {self._initial_name!r}; "
+                    f"cannot also mark {node.name!r} as initial."
                 )
-            self._initial_key = node.key
+            self._initial_name = node.name
         return self
 
     def add_transition(
         self,
-        from_key: str,
-        to_key: str,
+        from_name: str,
+        to_name: str,
         condition: str,
     ) -> TemplateCharacterBackgroundGraphBuilder:
-        """Append a directed transition between two character background node keys."""
+        """Append a directed transition between two character background node names."""
         self._transitions.append(
             TemplateCharacterBackgroundTransitionSpec(
-                from_key=from_key,
-                to_key=to_key,
+                from_name=from_name,
+                to_name=to_name,
                 condition=condition,
             )
         )
         return self
 
-    def set_initial(self, key: str) -> TemplateCharacterBackgroundGraphBuilder:
-        """Designate which node key should become the character's initial background."""
-        self._initial_key = _normalize_key(key, field_label="initial_key")
+    def set_initial(self, name: str) -> TemplateCharacterBackgroundGraphBuilder:
+        """Designate which node name should become the character's initial background."""
+        self._initial_name = _normalize_name(name, field_label="initial_name")
         return self
 
     def build(self) -> TemplateCharacterBackgroundGraphSpec:
@@ -221,7 +289,7 @@ class TemplateCharacterBackgroundGraphBuilder:
         return TemplateCharacterBackgroundGraphSpec(
             backgrounds=list(self._backgrounds),
             transitions=list(self._transitions),
-            initial_key=self._initial_key,
+            initial_name=self._initial_name,
         )
 
 
@@ -234,47 +302,51 @@ class TemplateCharacterBackgroundGraphSpec(BaseModel):
     transitions: list[TemplateCharacterBackgroundTransitionSpec] = Field(
         default_factory=list
     )
-    initial_key: str | None = Field(default=None, min_length=1, max_length=100)
+    initial_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_BACKGROUND_NAME_LENGTH,
+    )
 
     @classmethod
     def builder(cls) -> TemplateCharacterBackgroundGraphBuilder:
         """Return a fluent :class:`TemplateCharacterBackgroundGraphBuilder`."""
         return TemplateCharacterBackgroundGraphBuilder()
 
-    @field_validator("initial_key")
+    @field_validator("initial_name")
     @classmethod
-    def validate_initial_key(cls, value: str | None) -> str | None:
+    def validate_initial_name(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return _normalize_key(value, field_label="initial_key")
+        return _normalize_name(value, field_label="initial_name")
 
     @model_validator(mode="after")
     def validate_graph_integrity(self) -> TemplateCharacterBackgroundGraphSpec:
-        seen_keys: set[str] = set()
+        seen_names: set[str] = set()
         for node in self.backgrounds:
-            if node.key in seen_keys:
-                raise ValueError(f"Duplicate background key {node.key!r}.")
-            seen_keys.add(node.key)
+            if node.name in seen_names:
+                raise ValueError(f"Duplicate background name {node.name!r}.")
+            seen_names.add(node.name)
 
-        if self.initial_key is not None and self.initial_key not in seen_keys:
+        if self.initial_name is not None and self.initial_name not in seen_names:
             raise ValueError(
-                f"initial_key {self.initial_key!r} does not match any background key."
+                f"initial_name {self.initial_name!r} does not match any background name."
             )
 
         seen_pairs: set[tuple[str, str]] = set()
         for transition in self.transitions:
-            if transition.from_key not in seen_keys:
+            if transition.from_name not in seen_names:
                 raise ValueError(
-                    f"Transition from_key {transition.from_key!r} does not match any background key."
+                    f"Transition from_name {transition.from_name!r} does not match any background name."
                 )
-            if transition.to_key not in seen_keys:
+            if transition.to_name not in seen_names:
                 raise ValueError(
-                    f"Transition to_key {transition.to_key!r} does not match any background key."
+                    f"Transition to_name {transition.to_name!r} does not match any background name."
                 )
-            pair = (transition.from_key, transition.to_key)
+            pair = (transition.from_name, transition.to_name)
             if pair in seen_pairs:
                 raise ValueError(
-                    f"Duplicate transition from {transition.from_key!r} to {transition.to_key!r}."
+                    f"Duplicate transition from {transition.from_name!r} to {transition.to_name!r}."
                 )
             seen_pairs.add(pair)
 
@@ -286,6 +358,6 @@ class TemplateCharacterBackgroundGraphResult(BaseModel):
 
     template_character_id: int
     initial_background_id: int | None = None
-    background_ids_by_key: dict[str, int] = Field(default_factory=dict)
+    background_ids_by_name: dict[str, int] = Field(default_factory=dict)
     backgrounds: list[TemplateCharacterBackgroundRetrieve] = Field(default_factory=list)
     transitions: list[TemplateCharacterBackgroundTransitionList] = Field(default_factory=list)

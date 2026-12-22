@@ -35,7 +35,6 @@ class TemplateNarrativeService:
         name: str,
         initial_situation: str,
         template_description: str | None = None,
-        available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Create and persist a narrative template without initial backgrounds.
 
@@ -46,15 +45,11 @@ class TemplateNarrativeService:
             name: Template display name (1-100 chars).
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
-            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
         """
         data = TemplateNarrativeCreate(
             name=name,
             initial_situation=initial_situation,
             template_description=template_description,
-            available_backdrops=(
-                [] if available_backdrops is None else list(available_backdrops)
-            ),
         )
 
         template_narrative = TemplateNarrative(**data.model_dump())
@@ -86,6 +81,7 @@ class TemplateNarrativeService:
         initial_background: str,
         initial_situation: str,
         template_description: str | None = None,
+        initial_background_name: str = "default",
         available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Atomically create a narrative template along with its initial background state.
@@ -95,17 +91,23 @@ class TemplateNarrativeService:
             initial_background: Initial world background text (1-1000 chars).
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
-            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
+            initial_background_name: Unique name for the initial background state (1-100 chars;
+                defaults to ``"default"``).
+            available_backdrops: Optional list of allowed scene backdrop markers for the initial
+                background (each <=30 chars).
         """
         data = TemplateNarrativeCreate(
             name=name,
             initial_situation=initial_situation,
             template_description=template_description,
+        )
+        background_data = TemplateNarrativeBackgroundBase(
+            name=initial_background_name,
+            background=initial_background,
             available_backdrops=(
                 [] if available_backdrops is None else list(available_backdrops)
             ),
         )
-        background_data = TemplateNarrativeBackgroundBase(background=initial_background)
 
         with self.database.session() as session:
             template_narrative = TemplateNarrative(**data.model_dump())
@@ -114,7 +116,9 @@ class TemplateNarrativeService:
 
             background_row = TemplateNarrativeBackground(
                 template_narrative_id=template_narrative.id,
+                name=background_data.name,
                 background=background_data.background,
+                available_backdrops=list(background_data.available_backdrops),
             )
             session.add(background_row)
             session.flush()

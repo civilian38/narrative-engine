@@ -44,7 +44,7 @@ def test_story_and_dialogue_json_schema_require_markers_in_declaration_order():
     ]
     assert "default" not in story_schema["properties"]["backdrop"]
 
-    dialogue_schema = story_schema["$defs"]["DialogueOutput"]
+    dialogue_schema = story_schema["$defs"]["LLMDialogueOutput"]
     assert dialogue_schema["required"] == [
         "kind",
         "speaker_name",
@@ -53,76 +53,94 @@ def test_story_and_dialogue_json_schema_require_markers_in_declaration_order():
         "content",
     ]
     assert "default" not in dialogue_schema["properties"]["emotion"]
+    # Engine-injected background metadata must NOT appear in the LLM JSON schema.
+    assert "speaker_background_id" not in dialogue_schema["properties"]
+    assert "speaker_background_name" not in dialogue_schema["properties"]
+    assert "background_id" not in story_schema["properties"]
+    assert "background_name" not in story_schema["properties"]
 
 
 def test_template_and_session_marker_crud_and_cloning(engine):
-    # Defaults are empty lists / None.
+    # Defaults are empty lists / None and initial background name defaults to "default".
     plain_template = engine.create_template_narrative_with_background("Plain", "World", "Start")
-    assert plain_template.available_backdrops == []
+    assert plain_template.initial_background is not None
+    assert plain_template.initial_background.name == "default"
+    assert plain_template.initial_background.available_backdrops == []
     plain_tchar = engine.create_template_character_with_background(
         plain_template.id, "Solo", "Desc", "Calm"
     )
-    assert plain_tchar.available_emotions == []
+    assert plain_tchar.initial_background is not None
+    assert plain_tchar.initial_background.name == "default"
+    assert plain_tchar.initial_background.available_emotions == []
 
     # Create with marker lists (normalization: strip & deduplicate preserving order).
     template = engine.create_template_narrative_with_background(
         "Harbor",
         "Foggy port",
         "Storm incoming",
+        initial_background_name="calm_port",
         available_backdrops=[" harbor_pier ", "lighthouse_interior", "harbor_pier"],
     )
-    assert template.available_backdrops == ["harbor_pier", "lighthouse_interior"]
+    assert template.initial_background is not None
+    assert template.initial_background.name == "calm_port"
+    assert template.initial_background.available_backdrops == [
+        "harbor_pier",
+        "lighthouse_interior",
+    ]
 
     tchar = engine.create_template_character_with_background(
         template.id,
         "Mira",
         "Cartographer",
         "Alert",
+        initial_background_name="human",
         available_emotions=[" neutral ", "worried", "neutral", "surprised"],
     )
-    assert tchar.available_emotions == ["neutral", "worried", "surprised"]
+    assert tchar.initial_background is not None
+    assert tchar.initial_background.name == "human"
+    assert tchar.initial_background.available_emotions == ["neutral", "worried", "surprised"]
 
-    # Cloning template -> session copies marker lists independently.
+    # Cloning template -> session copies background names and marker lists independently.
     story = engine.create_session_narrative(
         template.id,
         current_backdrop="harbor_pier",
     )
-    assert story.available_backdrops == ["harbor_pier", "lighthouse_interior"]
+    assert story.background.name == "calm_port"
+    assert story.background.available_backdrops == ["harbor_pier", "lighthouse_interior"]
     assert story.current_backdrop == "harbor_pier"
     assert len(story.session_characters) == 1
     mira = story.session_characters[0]
-    assert mira.available_emotions == ["neutral", "worried", "surprised"]
+    assert mira.background.name == "human"
+    assert mira.background.available_emotions == ["neutral", "worried", "surprised"]
     assert mira.current_emotion is None
 
-    # Updating template lists does not mutate already-created session snapshots.
-    updated_template = engine.update_template_narrative(
-        template.id,
+    # Updating template background marker lists does not mutate already-created session snapshots.
+    updated_tbg = engine.update_template_narrative_background(
+        template.initial_background_id,
         available_backdrops=["tunnel"],
     )
-    assert updated_template.available_backdrops == ["tunnel"]
-    updated_tchar = engine.update_template_character(
-        tchar.id,
+    assert updated_tbg.available_backdrops == ["tunnel"]
+    updated_tcbg = engine.update_template_character_background(
+        tchar.initial_background_id,
         available_emotions=["angry"],
     )
-    assert updated_tchar.available_emotions == ["angry"]
-    assert engine.get_session_narrative(story.id).available_backdrops == [
+    assert updated_tcbg.available_emotions == ["angry"]
+    assert engine.get_session_narrative(story.id).background.available_backdrops == [
         "harbor_pier",
         "lighthouse_interior",
     ]
-    assert engine.get_session_character(mira.id).available_emotions == [
+    assert engine.get_session_character(mira.id).background.available_emotions == [
         "neutral",
         "worried",
         "surprised",
     ]
 
-    # Session narrative & character updates support marker lists and nullable current markers.
+    # Session narrative & character updates support nullable current markers while forbidding available_*.
     updated_story = engine.update_session_narrative(
         story.id,
-        available_backdrops=["harbor_pier", "cliff_top"],
-        current_backdrop="cliff_top",
+        current_backdrop="harbor_pier",
     )
-    assert updated_story.available_backdrops == ["harbor_pier", "cliff_top"]
-    assert updated_story.current_backdrop == "cliff_top"
+    assert updated_story.current_backdrop == "harbor_pier"
     assert engine.update_session_narrative(story.id, current_backdrop=None).current_backdrop is None
     assert engine.update_session_narrative(story.id, current_backdrop="   ").current_backdrop is None
 
@@ -131,40 +149,50 @@ def test_template_and_session_marker_crud_and_cloning(engine):
         "Doyoon",
         "Guard",
         "Watchful",
+        initial_background_name="guard_duty",
         available_emotions=["calm", "stern"],
         current_emotion="calm",
     )
-    assert direct_char.available_emotions == ["calm", "stern"]
+    assert direct_char.background.name == "guard_duty"
+    assert direct_char.background.available_emotions == ["calm", "stern"]
     assert direct_char.current_emotion == "calm"
 
     updated_char = engine.update_session_character(
         direct_char.id,
-        available_emotions=["calm", "stern", "smirk"],
-        current_emotion="smirk",
+        current_emotion="stern",
     )
-    assert updated_char.available_emotions == ["calm", "stern", "smirk"]
-    assert updated_char.current_emotion == "smirk"
+    assert updated_char.current_emotion == "stern"
     assert engine.update_session_character(direct_char.id, current_emotion=None).current_emotion is None
 
-    # Reject explicit None on non-nullable list fields and invalid marker items.
+    # Reject unknown available_* on parent updates, explicit None on non-nullable background list fields, and invalid items.
     with pytest.raises(ValidationError):
-        engine.update_template_narrative(template.id, available_backdrops=None)
+        engine.update_template_narrative(template.id, available_backdrops=["x"])
     with pytest.raises(ValidationError):
-        engine.update_template_character(tchar.id, available_emotions=None)
+        engine.update_template_character(tchar.id, available_emotions=["x"])
     with pytest.raises(ValidationError):
-        engine.update_session_narrative(story.id, available_backdrops=None)
+        engine.update_session_narrative(story.id, available_backdrops=["x"])
     with pytest.raises(ValidationError):
-        engine.update_session_character(direct_char.id, available_emotions=None)
+        engine.update_session_character(direct_char.id, available_emotions=["x"])
     with pytest.raises(ValidationError):
-        engine.update_session_narrative(story.id, available_backdrops=["   "])
+        engine.update_template_narrative_background(
+            template.initial_background_id, available_backdrops=None
+        )
     with pytest.raises(ValidationError):
-        engine.update_session_narrative(
-            story.id,
+        engine.update_template_character_background(
+            tchar.initial_background_id, available_emotions=None
+        )
+    with pytest.raises(ValidationError):
+        engine.update_template_narrative_background(
+            template.initial_background_id, available_backdrops=["   "]
+        )
+    with pytest.raises(ValidationError):
+        engine.update_template_narrative_background(
+            template.initial_background_id,
             available_backdrops=["b" * (MAX_BACKDROP_LENGTH + 1)],
         )
     with pytest.raises(ValidationError):
-        engine.update_session_character(
-            direct_char.id,
+        engine.update_template_character_background(
+            tchar.initial_background_id,
             available_emotions=["e" * (MAX_EMOTION_LENGTH + 1)],
         )
     with pytest.raises(ValidationError):
@@ -388,6 +416,7 @@ def test_story_prompt_includes_backdrop_and_emotion_markers_and_guidance(engine,
         "Harbor",
         "Foggy port",
         "Storm incoming",
+        initial_background_name="SECRET_WORLD_BG_NAME",
         available_backdrops=["harbor_pier", "lighthouse"],
     )
     story = engine.create_session_narrative(
@@ -399,6 +428,7 @@ def test_story_prompt_includes_backdrop_and_emotion_markers_and_guidance(engine,
         "Alice",
         "Scout",
         "Alert",
+        initial_background_name="SECRET_ALICE_BG_NAME",
         available_emotions=["neutral", "worried"],
         current_emotion="worried",
     )
@@ -407,12 +437,13 @@ def test_story_prompt_includes_backdrop_and_emotion_markers_and_guidance(engine,
         "Bob",
         "Guard",
         "Calm",
+        initial_background_name="SECRET_BOB_BG_NAME",
     )
     engine.create_session_character_opinion(story.id, alice.id, bob.id, "Trust")
     engine.create_session_character_opinion(story.id, bob.id, alice.id, "Respect")
 
     llm_service = LLMService(engine.database, prompt_pack=pack)
-    prompt, validation_context = llm_service.create_story_prompt_and_validation_context(
+    prompt, validation_context, bg_meta = llm_service.create_story_prompt_and_stream_context(
         story.id,
         "Check the lighthouse.",
     )
@@ -425,12 +456,32 @@ def test_story_prompt_includes_backdrop_and_emotion_markers_and_guidance(engine,
     assert "`backdrop`" in prompt
     assert "`emotion`" in prompt
     assert prompt.index("`backdrop`") < prompt.index("`contents`")
+    # Background names must NOT be exposed in story creation prompts.
+    assert "SECRET_WORLD_BG_NAME" not in prompt
+    assert "SECRET_ALICE_BG_NAME" not in prompt
+    assert "SECRET_BOB_BG_NAME" not in prompt
 
     assert validation_context["allowed_backdrops"] == ["harbor_pier", "lighthouse"]
     assert validation_context["allowed_character_emotions"] == {
         alice.id: ["neutral", "worried"],
         bob.id: [],
     }
+    assert bg_meta.narrative_background_id == story.background_id
+    assert bg_meta.narrative_background_name == "SECRET_WORLD_BG_NAME"
+    assert bg_meta.character_backgrounds == {
+        alice.id: (alice.background_id, "SECRET_ALICE_BG_NAME"),
+        bob.id: (bob.background_id, "SECRET_BOB_BG_NAME"),
+    }
+
+    # Stale current_backdrop / current_emotion not in the active background's allowed list are omitted from prompts.
+    engine.update_session_narrative(story.id, current_backdrop="stale_room")
+    engine.update_session_character(alice.id, current_emotion="stale_mood")
+    stale_prompt, _ = llm_service.create_story_prompt_and_validation_context(
+        story.id,
+        "Check again.",
+    )
+    assert "stale_room" not in stale_prompt
+    assert "stale_mood" not in stale_prompt
 
 
 def test_stream_json_parser_yields_backdrop_before_contents_and_fails_early():
@@ -523,6 +574,7 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
         "Harbor",
         "Foggy port",
         "Storm incoming",
+        initial_background_name="harbor_storm",
         available_backdrops=["harbor_pier", "lighthouse_interior"],
     )
     engine.create_template_character_with_background(
@@ -530,6 +582,7 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
         "Alice",
         "Scout",
         "Calm",
+        initial_background_name="human",
         available_emotions=["neutral", "worried", "relieved"],
     )
     engine.create_template_character_with_background(
@@ -537,6 +590,7 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
         "Bob",
         "Guard",
         "Watchful",
+        initial_background_name="armored_guard",
         available_emotions=[],
     )
     story = engine.create_session_narrative(template.id)
@@ -672,18 +726,58 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
         StreamQueueItemType.content,
         StreamQueueItemType.done,
     ]
-    assert events[3].content == BackdropOutput(backdrop="lighthouse_interior")
+    assert events[0].content is None
+    assert events[1].content == BackdropOutput(
+        backdrop="lighthouse_interior",
+        background_id=story.background_id,
+        background_name="harbor_storm",
+    )
+    assert events[3].content == BackdropOutput(
+        backdrop="lighthouse_interior",
+        background_id=story.background_id,
+        background_name="harbor_storm",
+    )
+    # Narration carries no speaker background metadata.
+    assert isinstance(events[4].content, NarrationOutput)
+    assert not hasattr(events[4].content, "speaker_background_id")
+    # Dialogue items carry the speaking character's active background id and name directly on content.
+    assert isinstance(events[5].content, DialogueOutput)
     assert events[5].content.emotion == "worried"
+    assert events[5].content.speaker_background_id == alice.background_id
+    assert events[5].content.speaker_background_name == "human"
+    assert isinstance(events[6].content, DialogueOutput)
     assert events[6].content.emotion is None
+    assert events[6].content.speaker_background_id == bob.background_id
+    assert events[6].content.speaker_background_name == "armored_guard"
+    assert isinstance(events[7].content, DialogueOutput)
     assert events[7].content.emotion == "relieved"
+    assert events[7].content.speaker_background_id == alice.background_id
+    assert events[7].content.speaker_background_name == "human"
+    # StreamQueueItem itself stays clean without top-level background fields.
+    assert not hasattr(events[3], "background_id")
+    assert not hasattr(events[3], "background_name")
 
     done_turn = events[-1].content
     assert done_turn.backdrop == "lighthouse_interior"
+    assert done_turn.background_id == story.background_id
+    assert done_turn.background_name == "harbor_storm"
     assert [d.emotion for d in done_turn.session_dialogues] == [
         None,
         "worried",
         None,
         "relieved",
+    ]
+    assert [d.speaker_background_id for d in done_turn.session_dialogues] == [
+        None,
+        alice.background_id,
+        bob.background_id,
+        alice.background_id,
+    ]
+    assert [d.speaker_background_name for d in done_turn.session_dialogues] == [
+        None,
+        "human",
+        "armored_guard",
+        "human",
     ]
 
     # Verify DB persistence across SessionNarrative, SessionTurn, SessionDialogue, SessionCharacter.
@@ -692,11 +786,19 @@ def test_end_to_end_story_stream_retries_invalid_markers_and_persists_state(
 
     persisted_turn = engine.get_session_turn(done_turn.id)
     assert persisted_turn.backdrop == "lighthouse_interior"
+    assert persisted_turn.background_id == story.background_id
+    assert persisted_turn.background_name == "harbor_storm"
     assert [d.emotion for d in persisted_turn.session_dialogues] == [
         None,
         "worried",
         None,
         "relieved",
+    ]
+    assert [d.speaker_background_name for d in persisted_turn.session_dialogues] == [
+        None,
+        "human",
+        "armored_guard",
+        "human",
     ]
 
     # Alice spoke twice (worried -> relieved), so current_emotion reflects her last dialogue.

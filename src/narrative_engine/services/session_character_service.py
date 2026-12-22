@@ -51,6 +51,7 @@ class SessionCharacterService:
         name: str,
         initial_background: str,
         status: str,
+        initial_background_name: str = "default",
         available_emotions: list[str] | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
@@ -70,19 +71,25 @@ class SessionCharacterService:
             initial_background: Initial character background description (1-1000 chars),
                 stored as a read-only ``SessionCharacterBackground`` row.
             status: Current character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            initial_background_name: Unique name for the initial background state (1-100 chars;
+                defaults to ``"default"``).
+            available_emotions: Optional list of allowed character emotion/expression markers
+                for the initial background (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
         """
         data = SessionCharacterCreate(
             session_narrative_id=session_narrative_id,
             name=name,
             status=status,
+            current_emotion=current_emotion,
+        )
+        background_data = TemplateCharacterBackgroundBase(
+            name=initial_background_name,
+            background=initial_background,
             available_emotions=(
                 [] if available_emotions is None else list(available_emotions)
             ),
-            current_emotion=current_emotion,
         )
-        background_data = TemplateCharacterBackgroundBase(background=initial_background)
 
         with self.database.session() as session:
             if session.get(SessionNarrative, session_narrative_id) is None:
@@ -97,7 +104,9 @@ class SessionCharacterService:
 
             bg_row = SessionCharacterBackground(
                 session_character_id=session_character.id,
+                name=background_data.name,
                 background=background_data.background,
+                available_emotions=list(background_data.available_emotions),
             )
             session.add(bg_row)
             session.flush()
@@ -129,8 +138,7 @@ class SessionCharacterService:
         *,
         backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
         transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
-        initial_key: str | None = None,
-        available_emotions: list[str] | None = None,
+        initial_name: str | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
         """Atomically add a character with a multi-state dynamic background graph to an existing session.
@@ -139,9 +147,9 @@ class SessionCharacterService:
         should support multiple states and transition conditions. Pass either a pre-built
         ``graph`` (:class:`TemplateCharacterBackgroundGraphSpec`, e.g. from
         ``TemplateCharacterBackgroundGraphSpec.builder().add_background(..., is_initial=True)...build()``)
-        or ``backgrounds`` / ``transitions`` / ``initial_key`` keyword arguments.
+        or ``backgrounds`` / ``transitions`` / ``initial_name`` keyword arguments.
 
-        Unlike template graph authoring, ``initial_key`` (or ``is_initial=True`` on one node)
+        Unlike template graph authoring, ``initial_name`` (or ``is_initial=True`` on one node)
         is **required** because an active ``SessionCharacter`` must immediately reference a
         valid starting ``SessionCharacterBackground``. Once created, the character's
         backgrounds and transitions are read-only snapshots.
@@ -150,24 +158,24 @@ class SessionCharacterService:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             name: Character name (1-100 chars).
             status: Current character state (<=500 chars).
-            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_key`` set.
-            backgrounds: Sequence of node specs or dicts with ``key`` and ``background``.
-            transitions: Optional sequence of transition specs or dicts with ``from_key``,
-                ``to_key``, and ``condition``.
-            initial_key: Required node key (when not using ``graph``) selecting the active starting background.
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_name`` set.
+            backgrounds: Sequence of node specs or dicts with ``name``, ``background``,
+                and optional ``available_emotions``.
+            transitions: Optional sequence of transition specs or dicts with ``from_name``,
+                ``to_name``, and ``condition``.
+            initial_name: Required node name (when not using ``graph``) selecting the active starting background.
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
-            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_key``.
+            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_name``.
             pydantic.ValidationError: If character fields or graph specification fail validation.
         """
         if graph is not None and (
-            backgrounds is not None or transitions is not None or initial_key is not None
+            backgrounds is not None or transitions is not None or initial_name is not None
         ):
             raise InvalidOperationError(
-                "Pass either 'graph' or ('backgrounds', 'transitions', 'initial_key'), not both."
+                "Pass either 'graph' or ('backgrounds', 'transitions', 'initial_name'), not both."
             )
 
         if graph is None:
@@ -179,15 +187,15 @@ class SessionCharacterService:
                 {
                     "backgrounds": list(backgrounds),
                     "transitions": [] if transitions is None else list(transitions),
-                    "initial_key": initial_key,
+                    "initial_name": initial_name,
                 }
             )
         else:
             spec = TemplateCharacterBackgroundGraphSpec.model_validate(graph)
 
-        if spec.initial_key is None:
+        if spec.initial_name is None:
             raise InvalidOperationError(
-                "initial_key (or is_initial=True on a background node) is required when "
+                "initial_name (or is_initial=True on a background node) is required when "
                 "creating a SessionCharacter with a background graph."
             )
 
@@ -195,9 +203,6 @@ class SessionCharacterService:
             session_narrative_id=session_narrative_id,
             name=name,
             status=status,
-            available_emotions=(
-                [] if available_emotions is None else list(available_emotions)
-            ),
             current_emotion=current_emotion,
         )
 
@@ -216,26 +221,28 @@ class SessionCharacterService:
             for node in spec.backgrounds:
                 bg_row = SessionCharacterBackground(
                     session_character_id=session_character.id,
+                    name=node.name,
                     background=node.background,
+                    available_emotions=list(node.available_emotions),
                 )
                 session.add(bg_row)
-                created_backgrounds.append((node.key, bg_row))
+                created_backgrounds.append((node.name, bg_row))
 
             session.flush()
 
-            bg_id_by_key = {key: bg_row.id for key, bg_row in created_backgrounds}
+            bg_id_by_name = {bg_name: bg_row.id for bg_name, bg_row in created_backgrounds}
 
             for transition in spec.transitions:
                 session.add(
                     SessionCharacterBackgroundTransition(
                         session_character_id=session_character.id,
-                        from_background_id=bg_id_by_key[transition.from_key],
-                        to_background_id=bg_id_by_key[transition.to_key],
+                        from_background_id=bg_id_by_name[transition.from_name],
+                        to_background_id=bg_id_by_name[transition.to_name],
                         condition=transition.condition,
                     )
                 )
 
-            session_character.background_id = bg_id_by_key[spec.initial_key]
+            session_character.background_id = bg_id_by_name[spec.initial_name]
             session.flush()
 
             session.expire(session_character, ["background"])

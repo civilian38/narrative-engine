@@ -25,6 +25,7 @@ from narrative_engine import (
     TemplateNarrativeBackgroundTransitionSpec,
 )
 from narrative_engine.config import (
+    MAX_BACKGROUND_NAME_LENGTH,
     MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
     MAX_WORLD_BACKGROUND_LENGTH,
 )
@@ -99,8 +100,17 @@ def test_batch_background_graph_builder_and_snapshot_cloning(engine):
 
     graph_spec = (
         TemplateNarrativeBackgroundGraphSpec.builder()
-        .add_background("prologue", "Foggy harbor under curfew.", is_initial=True)
-        .add_background("conspiracy", "The guard captain runs the smuggling ring.")
+        .add_background(
+            "prologue",
+            "Foggy harbor under curfew.",
+            available_backdrops=["harbor_pier", "lighthouse"],
+            is_initial=True,
+        )
+        .add_background(
+            "conspiracy",
+            "The guard captain runs the smuggling ring.",
+            available_backdrops=["canal", "warehouse"],
+        )
         .add_background("ending_escape", "The truth is exposed and the harbor opens.")
         .add_background("ending_silence", "The smugglers seize the port permanently.")
         .add_transition(
@@ -126,35 +136,41 @@ def test_batch_background_graph_builder_and_snapshot_cloning(engine):
         graph=graph_spec,
     )
     assert result.template_narrative_id == template.id
-    assert result.initial_background_id == result.background_ids_by_key["prologue"]
+    assert result.initial_background_id == result.background_ids_by_name["prologue"]
     assert len(result.backgrounds) == 4
     assert len(result.transitions) == 3
 
     loaded_template = engine.get_template_narrative(template.id)
-    assert loaded_template.initial_background_id == result.background_ids_by_key["prologue"]
+    assert loaded_template.initial_background_id == result.background_ids_by_name["prologue"]
     assert len(loaded_template.narrative_backgrounds) == 4
 
     prologue_bg = engine.get_template_narrative_background(
-        result.background_ids_by_key["prologue"]
+        result.background_ids_by_name["prologue"]
     )
+    assert prologue_bg.name == "prologue"
+    assert prologue_bg.available_backdrops == ["harbor_pier", "lighthouse"]
     assert len(prologue_bg.outgoing_transitions) == 1
-    assert prologue_bg.outgoing_transitions[0].to_background_id == result.background_ids_by_key["conspiracy"]
+    assert prologue_bg.outgoing_transitions[0].to_background_id == result.background_ids_by_name["conspiracy"]
     assert prologue_bg.incoming_transitions == []
 
-    # Creating a session deep-clones all 4 backgrounds and 3 transitions independently.
+    # Creating a session deep-clones all 4 backgrounds (with names and markers) and 3 transitions independently.
     story = engine.create_session_narrative(template.id)
+    assert story.background.name == "prologue"
     assert story.background.background == "Foggy harbor under curfew."
+    assert story.background.available_backdrops == ["harbor_pier", "lighthouse"]
 
     session_bgs = engine.list_session_narrative_backgrounds(session_narrative_id=story.id)
     session_trs = engine.list_session_narrative_background_transitions(story.id)
     assert len(session_bgs) == 4
     assert len(session_trs) == 3
-    assert {bg.background for bg in session_bgs} == {
-        "Foggy harbor under curfew.",
-        "The guard captain runs the smuggling ring.",
-        "The truth is exposed and the harbor opens.",
-        "The smugglers seize the port permanently.",
+    assert {bg.name for bg in session_bgs} == {
+        "prologue",
+        "conspiracy",
+        "ending_escape",
+        "ending_silence",
     }
+    conspiracy_session_bg = next(bg for bg in session_bgs if bg.name == "conspiracy")
+    assert conspiracy_session_bg.available_backdrops == ["canal", "warehouse"]
     session_initial = engine.get_session_narrative_background(story.background_id)
     assert len(session_initial.outgoing_transitions) == 1
     assert (
@@ -164,14 +180,21 @@ def test_batch_background_graph_builder_and_snapshot_cloning(engine):
 
     # Updating template backgrounds and transitions does NOT mutate existing session snapshots.
     engine.update_template_narrative_background(
-        result.background_ids_by_key["prologue"],
+        result.background_ids_by_name["prologue"],
+        name="prologue_edited",
         background="Edited template prologue.",
+        available_backdrops=["edited_dock"],
     )
     engine.update_template_narrative_background_transition(
         result.transitions[0].id,
         condition="Edited template transition condition.",
     )
+    assert engine.get_session_narrative(story.id).background.name == "prologue"
     assert engine.get_session_narrative(story.id).background.background == "Foggy harbor under curfew."
+    assert engine.get_session_narrative(story.id).background.available_backdrops == [
+        "harbor_pier",
+        "lighthouse",
+    ]
     assert (
         engine.get_session_narrative_background(story.background_id)
         .outgoing_transitions[0]
@@ -213,50 +236,59 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
     result = engine.create_template_narrative_background_graph(
         template.id,
         backgrounds=[
-            TemplateNarrativeBackgroundNodeSpec(key="a", background="State A"),
-            {"key": "b", "background": "State B"},
+            TemplateNarrativeBackgroundNodeSpec(
+                name="a",
+                background="State A",
+                available_backdrops=["room_a"],
+            ),
+            {"name": "b", "background": "State B", "available_backdrops": ["room_b"]},
         ],
         transitions=[
-            {"from_key": "a", "to_key": "b", "condition": "A leads to B"},
+            {"from_name": "a", "to_name": "b", "condition": "A leads to B"},
         ],
-        initial_key="a",
+        initial_name="a",
     )
-    assert result.initial_background_id == result.background_ids_by_key["a"]
+    assert result.initial_background_id == result.background_ids_by_name["a"]
     assert len(result.transitions) == 1
 
-    # Invalid specs: duplicate key, unknown key, self-loop, duplicate transition, missing args, ambiguous args.
+    # Invalid specs: duplicate name, existing name collision, unknown name, self-loop, duplicate transition, missing/ambiguous args.
+    with pytest.raises(InvalidOperationError, match="already has a background named"):
+        engine.create_template_narrative_background_graph(
+            template.id,
+            backgrounds=[{"name": "a", "background": "Duplicate on template"}],
+        )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundGraphSpec(
             backgrounds=[
-                TemplateNarrativeBackgroundNodeSpec(key="a", background="One"),
-                TemplateNarrativeBackgroundNodeSpec(key="a", background="Two"),
+                TemplateNarrativeBackgroundNodeSpec(name="a", background="One"),
+                TemplateNarrativeBackgroundNodeSpec(name="a", background="Two"),
             ]
         )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundGraphSpec(
-            backgrounds=[TemplateNarrativeBackgroundNodeSpec(key="a", background="One")],
+            backgrounds=[TemplateNarrativeBackgroundNodeSpec(name="a", background="One")],
             transitions=[
                 TemplateNarrativeBackgroundTransitionSpec(
-                    from_key="a", to_key="missing", condition="Cond"
+                    from_name="a", to_name="missing", condition="Cond"
                 )
             ],
         )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundTransitionSpec(
-            from_key="a", to_key="a", condition="Self"
+            from_name="a", to_name="a", condition="Self"
         )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundGraphSpec(
             backgrounds=[
-                TemplateNarrativeBackgroundNodeSpec(key="a", background="One"),
-                TemplateNarrativeBackgroundNodeSpec(key="b", background="Two"),
+                TemplateNarrativeBackgroundNodeSpec(name="a", background="One"),
+                TemplateNarrativeBackgroundNodeSpec(name="b", background="Two"),
             ],
             transitions=[
                 TemplateNarrativeBackgroundTransitionSpec(
-                    from_key="a", to_key="b", condition="First"
+                    from_name="a", to_name="b", condition="First"
                 ),
                 TemplateNarrativeBackgroundTransitionSpec(
-                    from_key="a", to_key="b", condition="Duplicate"
+                    from_name="a", to_name="b", condition="Duplicate"
                 ),
             ],
         )
@@ -266,7 +298,7 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
         engine.create_template_narrative_background_graph(
             template.id,
             graph=TemplateNarrativeBackgroundGraphSpec.builder().add_background("x", "X").build(),
-            backgrounds=[{"key": "y", "background": "Y"}],
+            backgrounds=[{"name": "y", "background": "Y"}],
         )
     with pytest.raises(ResourceNotFoundError):
         engine.create_template_narrative_background_graph(
@@ -274,7 +306,7 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
             graph=TemplateNarrativeBackgroundGraphSpec.builder().add_background("x", "X").build(),
         )
 
-    # initial_key=None appends nodes/transitions without overwriting existing initial_background_id.
+    # initial_name=None appends nodes/transitions without overwriting existing initial_background_id.
     appended = engine.create_template_narrative_background_graph(
         template.id,
         TemplateNarrativeBackgroundGraphSpec.builder()
@@ -283,11 +315,11 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
         .add_transition("c", "d", "C leads to D")
         .build(),
     )
-    assert appended.initial_background_id == result.background_ids_by_key["a"]
-    assert engine.get_template_narrative(template.id).initial_background_id == result.background_ids_by_key["a"]
+    assert appended.initial_background_id == result.background_ids_by_name["a"]
+    assert engine.get_template_narrative(template.id).initial_background_id == result.background_ids_by_name["a"]
     assert len(engine.list_template_narrative_backgrounds(template_narrative_id=template.id)) == 4
 
-    # Builder helpers & spec edge cases: set_initial(), duplicate is_initial, unknown initial_key, empty backgrounds.
+    # Builder helpers & spec edge cases: set_initial(), duplicate is_initial, unknown initial_name, empty backgrounds.
     explicit_initial = (
         TemplateNarrativeBackgroundGraphSpec.builder()
         .add_background("p1", "Phase 1")
@@ -295,7 +327,7 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
         .set_initial("p2")
         .build()
     )
-    assert explicit_initial.initial_key == "p2"
+    assert explicit_initial.initial_name == "p2"
 
     with pytest.raises(ValueError, match="already set"):
         (
@@ -305,8 +337,8 @@ def test_batch_graph_accepts_direct_specs_or_dicts_and_validates_errors(engine):
         )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundGraphSpec(
-            backgrounds=[TemplateNarrativeBackgroundNodeSpec(key="a", background="One")],
-            initial_key="unknown",
+            backgrounds=[TemplateNarrativeBackgroundNodeSpec(name="a", background="One")],
+            initial_name="unknown",
         )
     with pytest.raises(ValidationError):
         TemplateNarrativeBackgroundGraphSpec(backgrounds=[])
@@ -318,7 +350,17 @@ def test_template_background_crud_and_session_immutability(engine):
     bg1_id = t1.initial_background_id
     assert bg1_id is not None
 
-    bg1_alt = engine.create_template_narrative_background(t1.id, "BG 1 Alt")
+    bg1_alt = engine.create_template_narrative_background(
+        t1.id, "alt_phase", "BG 1 Alt", available_backdrops=["alt_room"]
+    )
+    assert bg1_alt.name == "alt_phase"
+    assert bg1_alt.available_backdrops == ["alt_room"]
+
+    # Duplicate name within the same template is rejected on create and update.
+    with pytest.raises(InvalidOperationError, match="already has a background named"):
+        engine.create_template_narrative_background(t1.id, "alt_phase", "Duplicate")
+    with pytest.raises(InvalidOperationError, match="already has a background named"):
+        engine.update_template_narrative_background(bg1_alt.id, name="default")
     tr = engine.create_template_narrative_background_transition(
         t1.id,
         bg1_id,
@@ -377,12 +419,40 @@ def test_sqlite_constraints_on_dynamic_backgrounds_and_turns(engine):
     s1 = engine.create_session_narrative(t1.id)
     s2 = engine.create_session_narrative(t2.id)
 
-    # Length constraints on template/session backgrounds & transition conditions.
+    # Length & uniqueness constraints on template/session backgrounds & transition conditions.
     with pytest.raises(IntegrityError):
         with engine.database.session() as session:
             session.add(
                 TemplateNarrativeBackground(
                     template_narrative_id=t1.id,
+                    name="too_long_bg",
+                    background="b" * (MAX_WORLD_BACKGROUND_LENGTH + 1),
+                )
+            )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateNarrativeBackground(
+                    template_narrative_id=t1.id,
+                    name="n" * (MAX_BACKGROUND_NAME_LENGTH + 1),
+                    background="Valid",
+                )
+            )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateNarrativeBackground(
+                    template_narrative_id=t1.id,
+                    name="default",
+                    background="Duplicate name",
+                )
+            )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrativeBackground(
+                    session_narrative_id=s1.id,
+                    name="too_long_session_bg",
                     background="b" * (MAX_WORLD_BACKGROUND_LENGTH + 1),
                 )
             )
@@ -391,11 +461,12 @@ def test_sqlite_constraints_on_dynamic_backgrounds_and_turns(engine):
             session.add(
                 SessionNarrativeBackground(
                     session_narrative_id=s1.id,
-                    background="b" * (MAX_WORLD_BACKGROUND_LENGTH + 1),
+                    name="default",
+                    background="Duplicate session name",
                 )
             )
 
-    t1_bg2 = engine.create_template_narrative_background(t1.id, "World 1B")
+    t1_bg2 = engine.create_template_narrative_background(t1.id, "alt", "World 1B")
     with pytest.raises(IntegrityError):
         with engine.database.session() as session:
             session.add(
@@ -443,14 +514,42 @@ def test_sqlite_constraints_on_dynamic_backgrounds_and_turns(engine):
             assert row is not None
             row.background_id = s2.background_id
 
+    # SessionTurn.background_id deferred composite FK rejects cross-session background.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionTurn(
+                    session_narrative_id=s1.id,
+                    background_id=s2.background_id,
+                    turn_index=0,
+                    user_input="Cross session bg",
+                )
+            )
 
-def test_llm_service_reads_current_session_background_text(engine):
+    # SessionTurn defaults to session's current background_id and rejects cross-session background_id in service.
+    turn = engine.create_session_turn(s1.id, "Look around", [])
+    assert turn.background_id == s1.background_id
+    assert turn.background_name == "default"
+    with pytest.raises(InvalidOperationError):
+        engine.create_session_turn(s1.id, "Bad bg", [], background_id=s2.background_id)
+
+
+def test_llm_service_reads_current_session_background_text_and_records_turn_background(engine):
     template = engine.create_template_narrative("Harbor", "Foggy dawn.")
     graph = engine.create_template_narrative_background_graph(
         template.id,
         TemplateNarrativeBackgroundGraphSpec.builder()
-        .add_background("stage1", "STAGE_ONE_WORLD_TEXT", is_initial=True)
-        .add_background("stage2", "STAGE_TWO_WORLD_TEXT")
+        .add_background(
+            "stage1",
+            "STAGE_ONE_WORLD_TEXT",
+            available_backdrops=["pier_fog"],
+            is_initial=True,
+        )
+        .add_background(
+            "stage2",
+            "STAGE_TWO_WORLD_TEXT",
+            available_backdrops=["canal_ambush"],
+        )
         .add_transition("stage1", "stage2", "Secret revealed")
         .build(),
     )
@@ -461,12 +560,19 @@ def test_llm_service_reads_current_session_background_text(engine):
 
     llm_service = LLMService(engine.database)
 
-    # Prompt builders load active background text cleanly under raiseload("*").
-    story_prompt = llm_service.create_story_prompt(story.id, "Inspect the harbor")
+    # Prompt builders load active background text & available_backdrops cleanly under raiseload("*").
+    story_prompt, story_ctx = llm_service.create_story_prompt_and_validation_context(
+        story.id, "Inspect the harbor"
+    )
     assert "STAGE_ONE_WORLD_TEXT" in story_prompt
     assert "STAGE_TWO_WORLD_TEXT" not in story_prompt
+    assert "pier_fog" in story_prompt
+    assert "canal_ambush" not in story_prompt
+    assert story_ctx["allowed_backdrops"] == ["pier_fog"]
 
-    engine.create_session_turn(story.id, "Inspect the harbor", [], event_summary="Mira checked the dock.")
+    turn = engine.create_session_turn(story.id, "Inspect the harbor", [], event_summary="Mira checked the dock.")
+    assert turn.background_id == story.background_id
+    assert turn.background_name == "stage1"
 
     summary_input = llm_service.load_story_summary_input(story.id, target_turn_index=0)
     assert summary_input.world_description == "STAGE_ONE_WORLD_TEXT"
@@ -474,17 +580,26 @@ def test_llm_service_reads_current_session_background_text(engine):
     char_update_input = llm_service.load_character_update_prompt_input(mira.id)
     assert char_update_input.narrative.world_description == "STAGE_ONE_WORLD_TEXT"
 
-    # When session's active background_id points to stage2, prompts reflect STAGE_TWO_WORLD_TEXT.
+    # When session's active background_id points to stage2, prompts reflect STAGE_TWO_WORLD_TEXT and stage2 backdrops.
     session_bgs = engine.list_session_narrative_backgrounds(session_narrative_id=story.id)
-    stage2_bg = next(bg for bg in session_bgs if bg.background == "STAGE_TWO_WORLD_TEXT")
+    stage2_bg = next(bg for bg in session_bgs if bg.name == "stage2")
     with engine.database.session() as session:
         story_row = session.get(SessionNarrative, story.id)
         assert story_row is not None
         story_row.background_id = stage2_bg.id
 
-    next_prompt = llm_service.create_story_prompt(story.id, "Confront the captain")
+    next_prompt, next_ctx = llm_service.create_story_prompt_and_validation_context(
+        story.id, "Confront the captain"
+    )
     assert "STAGE_TWO_WORLD_TEXT" in next_prompt
     assert "STAGE_ONE_WORLD_TEXT" not in next_prompt
+    assert "canal_ambush" in next_prompt
+    assert "pier_fog" not in next_prompt
+    assert next_ctx["allowed_backdrops"] == ["canal_ambush"]
+
+    turn2 = engine.create_session_turn(story.id, "Confront the captain", [])
+    assert turn2.background_id == stage2_bg.id
+    assert turn2.background_name == "stage2"
 
 
 def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descriptions(tmp_path):
@@ -502,25 +617,27 @@ def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descrip
         with database.session() as session:
             tid = session.execute(
                 text(
-                    "INSERT INTO template_narrative (name, world_description, initial_situation) "
-                    "VALUES (:name, :world_description, :initial_situation)"
+                    "INSERT INTO template_narrative (name, world_description, initial_situation, available_backdrops) "
+                    "VALUES (:name, :world_description, :initial_situation, :available_backdrops)"
                 ),
                 {
                     "name": "Legacy Template",
                     "world_description": "Legacy template lore",
                     "initial_situation": "Rainy dusk",
+                    "available_backdrops": '["pier", "tower"]',
                 },
             ).lastrowid
             sid = session.execute(
                 text(
-                    "INSERT INTO session_narrative (title, world_description, situation, template_narrative_id) "
-                    "VALUES (:title, :world_description, :situation, :template_narrative_id)"
+                    "INSERT INTO session_narrative (title, world_description, situation, template_narrative_id, available_backdrops) "
+                    "VALUES (:title, :world_description, :situation, :template_narrative_id, :available_backdrops)"
                 ),
                 {
                     "title": "Legacy Session",
                     "world_description": "Legacy session lore",
                     "situation": "Rainy dusk",
                     "template_narrative_id": tid,
+                    "available_backdrops": '["pier"]',
                 },
             ).lastrowid
             session.execute(
@@ -538,15 +655,15 @@ def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descrip
             sess = session.query(SessionNarrative).one()
             turn = session.query(SessionTurn).one()
             assert tmpl.initial_background is not None
+            assert tmpl.initial_background.name == "default"
             assert tmpl.initial_background.background == "Legacy template lore"
+            assert tmpl.initial_background.available_backdrops == ["pier", "tower"]
             assert sess.background is not None
+            assert sess.background.name == "default"
             assert sess.background.background == "Legacy session lore"
-            assert turn.user_input == "Hello"
-            turn_cols = {
-                row[1]
-                for row in session.execute(text("PRAGMA table_info(session_turn)")).fetchall()
-            }
-            assert "background_id" not in turn_cols
+            assert sess.background.available_backdrops == ["pier"]
+            assert turn.background_id == sess.background_id
+            assert turn.background_name == "default"
 
         with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -557,9 +674,15 @@ def test_alembic_upgrade_and_downgrade_from_e1f2a3b4c5d6_preserves_world_descrip
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
 
         with database.session() as session:
-            t_desc = session.execute(text("SELECT world_description FROM template_narrative")).scalar_one()
-            s_desc = session.execute(text("SELECT world_description FROM session_narrative")).scalar_one()
-            assert t_desc == "Legacy template lore"
-            assert s_desc == "Legacy session lore"
+            t_row = session.execute(
+                text("SELECT world_description, available_backdrops FROM template_narrative")
+            ).one()
+            s_row = session.execute(
+                text("SELECT world_description, available_backdrops FROM session_narrative")
+            ).one()
+            assert t_row.world_description == "Legacy template lore"
+            assert t_row.available_backdrops == '["pier", "tower"]'
+            assert s_row.world_description == "Legacy session lore"
+            assert s_row.available_backdrops == '["pier"]'
     finally:
         database.close()

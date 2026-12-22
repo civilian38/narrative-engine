@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from enum import Enum
 
 from pydantic import (
@@ -217,6 +217,8 @@ class BackdropOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     backdrop: str = Field(description="Selected scene visual backdrop marker.")
+    background_id: int | None = None
+    background_name: str | None = None
 
 
 class BackdropValidationPayload(BaseModel):
@@ -260,7 +262,9 @@ def _require_schema_fields(*field_names: str):
     return _patch_schema
 
 
-class DialogueOutput(BaseModel):
+class LLMDialogueOutput(BaseModel):
+    """LLM-facing dialogue output schema without engine-injected background metadata."""
+
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra=_require_schema_fields("emotion"),
@@ -279,7 +283,7 @@ class DialogueOutput(BaseModel):
     content: str = Field(description="Spoken dialogue text.")
 
     @model_validator(mode="after")
-    def validate_speaker_name_matches_id(self, info: ValidationInfo) -> "DialogueOutput":
+    def validate_speaker_name_matches_id(self, info: ValidationInfo) -> Self:
         """Verify ``speaker_name`` matches ``speaker_id`` and ``emotion`` is in this speaker's allowed markers.
 
         Args:
@@ -308,6 +312,18 @@ class DialogueOutput(BaseModel):
         return self
 
 
+class DialogueOutput(LLMDialogueOutput):
+    """Streamed dialogue item enriched with the speaker's active background identity."""
+
+    speaker_background_id: int | None = None
+    speaker_background_name: str | None = None
+
+
+LLMStoryContentItem = Annotated[
+    NarrationOutput | LLMDialogueOutput,
+    Field(discriminator="kind"),
+]
+
 StoryContentItem = Annotated[
     NarrationOutput | DialogueOutput,
     Field(discriminator="kind"),
@@ -328,7 +344,7 @@ class StoryCreationResponse(BaseModel):
             "or null if none are configured."
         ),
     )
-    contents: list[StoryContentItem] = Field(
+    contents: list[LLMStoryContentItem] = Field(
         description="Ordered narration and dialogue items (use Narration for non-allowed speakers)."
     )
     event_summary: str = Field(

@@ -71,9 +71,13 @@ def test_two_template_character_modes_and_uninitialized_session_guard(engine):
     # Assigning an initial background allows session creation.
     bg = engine.create_template_character_background(
         bare_char.id,
+        "cartographer",
         "Local cartographer",
+        available_emotions=["neutral", "curious"],
         set_as_initial=True,
     )
+    assert bg.name == "cartographer"
+    assert bg.available_emotions == ["neutral", "curious"]
     assert engine.get_template_character(bare_char.id).initial_background_id == bg.id
 
     # Mode 2: atomic creation with single background.
@@ -82,14 +86,22 @@ def test_two_template_character_modes_and_uninitialized_session_guard(engine):
         "Doyoon",
         "Royal harbor guard",
         "Watchful",
+        initial_background_name="guard",
+        available_emotions=["calm"],
     )
     assert doyoon_tmpl.initial_background is not None
+    assert doyoon_tmpl.initial_background.name == "guard"
     assert doyoon_tmpl.initial_background.background == "Royal harbor guard"
+    assert doyoon_tmpl.initial_background.available_emotions == ["calm"]
 
     story = engine.create_session_narrative(template.id)
     mira, doyoon = story.session_characters
+    assert mira.background.name == "cartographer"
     assert mira.background.background == "Local cartographer"
+    assert mira.background.available_emotions == ["neutral", "curious"]
+    assert doyoon.background.name == "guard"
     assert doyoon.background.background == "Royal harbor guard"
+    assert doyoon.background.available_emotions == ["calm"]
 
 
 def test_character_background_graph_cloning_isolation_and_cascades(engine):
@@ -98,8 +110,17 @@ def test_character_background_graph_cloning_isolation_and_cascades(engine):
 
     graph = (
         TemplateCharacterBackgroundGraphSpec.builder()
-        .add_background("undercover", "Royal guard investigating smugglers.", is_initial=True)
-        .add_background("exposed", "Corrupt guard exposed as smuggler accomplice.")
+        .add_background(
+            "undercover",
+            "Royal guard investigating smugglers.",
+            available_emotions=["calm", "watchful"],
+            is_initial=True,
+        )
+        .add_background(
+            "exposed",
+            "Corrupt guard exposed as smuggler accomplice.",
+            available_emotions=["cold", "smirk"],
+        )
         .add_background("redeemed", "Former accomplice testifying against the syndicate.")
         .add_transition(
             "undercover",
@@ -116,37 +137,55 @@ def test_character_background_graph_cloning_isolation_and_cascades(engine):
 
     result = engine.create_template_character_background_graph(t_doyoon.id, graph=graph)
     assert result.template_character_id == t_doyoon.id
-    assert result.initial_background_id == result.background_ids_by_key["undercover"]
+    assert result.initial_background_id == result.background_ids_by_name["undercover"]
     assert len(result.backgrounds) == 3
     assert len(result.transitions) == 2
 
-    # Appending another node with initial_key=None keeps initial_background_id unchanged.
+    # Appending another node with initial_name=None keeps initial_background_id unchanged.
     appended = engine.create_template_character_background_graph(
         t_doyoon.id,
-        backgrounds=[{"key": "fugitive", "background": "Wanted fugitive hiding at sea."}],
+        backgrounds=[
+            {
+                "name": "fugitive",
+                "background": "Wanted fugitive hiding at sea.",
+                "available_emotions": ["tense"],
+            }
+        ],
     )
-    assert appended.initial_background_id == result.background_ids_by_key["undercover"]
+    assert appended.initial_background_id == result.background_ids_by_name["undercover"]
 
-    # Session creation deep-clones character background graph independently.
+    # Session creation deep-clones character background graph (names & emotions) independently.
     story = engine.create_session_narrative(template.id)
     doyoon = story.session_characters[0]
+    assert doyoon.background.name == "undercover"
     assert doyoon.background.background == "Royal guard investigating smugglers."
+    assert doyoon.background.available_emotions == ["calm", "watchful"]
 
     session_bgs = engine.list_session_character_backgrounds(session_character_id=doyoon.id)
     session_trs = engine.list_session_character_background_transitions(doyoon.id)
     assert len(session_bgs) == 4
     assert len(session_trs) == 2
+    assert {bg.name for bg in session_bgs} == {"undercover", "exposed", "redeemed", "fugitive"}
+    exposed_bg = next(bg for bg in session_bgs if bg.name == "exposed")
+    assert exposed_bg.available_emotions == ["cold", "smirk"]
 
     # Updating template character background & transition does NOT mutate existing session snapshot.
     engine.update_template_character_background(
-        result.background_ids_by_key["undercover"],
+        result.background_ids_by_name["undercover"],
+        name="undercover_v2",
         background="Modified template guard background.",
+        available_emotions=["angry"],
     )
     engine.update_template_character_background_transition(
         result.transitions[0].id,
         condition="Modified condition.",
     )
+    assert engine.get_session_character(doyoon.id).background.name == "undercover"
     assert engine.get_session_character(doyoon.id).background.background == "Royal guard investigating smugglers."
+    assert engine.get_session_character(doyoon.id).background.available_emotions == [
+        "calm",
+        "watchful",
+    ]
     assert (
         engine.get_session_character_background(doyoon.background_id)
         .outgoing_transitions[0]
@@ -173,13 +212,13 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
     template = engine.create_template_narrative_with_background("Harbor", "Foggy port", "Dusk")
     story = engine.create_session_narrative(template.id)
 
-    # Direct creation with graph requires initial_key / is_initial=True.
-    with pytest.raises(InvalidOperationError, match="initial_key"):
+    # Direct creation with graph requires initial_name / is_initial=True.
+    with pytest.raises(InvalidOperationError, match="initial_name"):
         engine.create_session_character_with_background_graph(
             story.id,
             name="NoInitial",
             status="Idle",
-            backgrounds=[{"key": "a", "background": "BG A"}],
+            backgrounds=[{"name": "a", "background": "BG A"}],
         )
     with pytest.raises(InvalidOperationError):
         engine.create_session_character_with_background_graph(story.id, name="Empty", status="Idle")
@@ -189,15 +228,15 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
             name="Both",
             status="Idle",
             graph=TemplateCharacterBackgroundGraphSpec.builder().add_background("a", "A", is_initial=True).build(),
-            backgrounds=[{"key": "b", "background": "B"}],
+            backgrounds=[{"name": "b", "background": "B"}],
         )
     with pytest.raises(ResourceNotFoundError):
         engine.create_session_character_with_background_graph(
             99999,
             name="Ghost",
             status="Idle",
-            backgrounds=[{"key": "a", "background": "BG A"}],
-            initial_key="a",
+            backgrounds=[{"name": "a", "background": "BG A"}],
+            initial_name="a",
         )
 
     # Builder & spec validation edge cases.
@@ -208,7 +247,7 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
         .set_initial("s2")
         .build()
     )
-    assert explicit.initial_key == "s2"
+    assert explicit.initial_name == "s2"
     with pytest.raises(ValueError, match="already set"):
         (
             TemplateCharacterBackgroundGraphSpec.builder()
@@ -219,26 +258,36 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
         TemplateCharacterBackgroundGraphSpec(backgrounds=[])
     with pytest.raises(ValidationError):
         TemplateCharacterBackgroundGraphSpec(
-            backgrounds=[TemplateCharacterBackgroundNodeSpec(key="a", background="A")],
-            initial_key="missing",
+            backgrounds=[TemplateCharacterBackgroundNodeSpec(name="a", background="A")],
+            initial_name="missing",
         )
     with pytest.raises(ValidationError):
-        TemplateCharacterBackgroundTransitionSpec(from_key="a", to_key="a", condition="Self")
+        TemplateCharacterBackgroundTransitionSpec(from_name="a", to_name="a", condition="Self")
 
     npc = engine.create_session_character_with_background_graph(
         story.id,
         name="Rook",
         status="Watching",
         backgrounds=[
-            TemplateCharacterBackgroundNodeSpec(key="guide", background="Quiet alley informant."),
-            {"key": "ally", "background": "Sworn ally protecting Mira."},
+            TemplateCharacterBackgroundNodeSpec(
+                name="guide",
+                background="Quiet alley informant.",
+                available_emotions=["neutral", "wary"],
+            ),
+            {
+                "name": "ally",
+                "background": "Sworn ally protecting Mira.",
+                "available_emotions": ["determined"],
+            },
         ],
         transitions=[
-            {"from_key": "guide", "to_key": "ally", "condition": "Mira shares her father's map."},
+            {"from_name": "guide", "to_name": "ally", "condition": "Mira shares her father's map."},
         ],
-        initial_key="guide",
+        initial_name="guide",
     )
+    assert npc.background.name == "guide"
     assert npc.background.background == "Quiet alley informant."
+    assert npc.background.available_emotions == ["neutral", "wary"]
     assert len(engine.list_session_character_backgrounds(session_character_id=npc.id)) == 2
 
     # SessionCharacterUpdate strictly forbids mutating background fields.
@@ -259,25 +308,40 @@ def test_direct_session_character_graph_immutability_and_error_cases(engine):
 
     # Deleting template character background currently set as initial_background_id is blocked.
     tc = engine.create_template_character_with_background(template.id, "Temp", "BG 1", "Idle")
-    tc_bg2 = engine.create_template_character_background(tc.id, "BG 2")
+    tc_bg2 = engine.create_template_character_background(tc.id, "second_state", "BG 2")
+    with pytest.raises(InvalidOperationError, match="already has a background named"):
+        engine.create_template_character_background(tc.id, "second_state", "Dup")
+    with pytest.raises(InvalidOperationError, match="already has a background named"):
+        engine.update_template_character_background(tc_bg2.id, name="default")
     with pytest.raises(InvalidOperationError, match="initial_background_id"):
         engine.delete_template_character_background(tc.initial_background_id)
     engine.update_template_character(tc.id, initial_background_id=tc_bg2.id)
     engine.delete_template_character_background(tc.initial_background_id)
 
 
-def test_llm_service_reads_active_character_background_without_recording_per_dialogue(engine):
+def test_dialogue_records_speaker_background_id_and_llm_service_reads_active_background(engine):
     template = engine.create_template_narrative_with_background("Harbor", "Foggy port", "Dusk")
     t_mira = engine.create_template_character(template.id, "Mira", "Alert")
     engine.create_template_character_background_graph(
         t_mira.id,
         TemplateCharacterBackgroundGraphSpec.builder()
-        .add_background("stage1", "MIRA_BG_STAGE_ONE", is_initial=True)
-        .add_background("stage2", "MIRA_BG_STAGE_TWO")
+        .add_background(
+            "stage1",
+            "MIRA_BG_STAGE_ONE",
+            available_emotions=["neutral", "worried"],
+            is_initial=True,
+        )
+        .add_background(
+            "stage2",
+            "MIRA_BG_STAGE_TWO",
+            available_emotions=["angry", "determined"],
+        )
         .add_transition("stage1", "stage2", "Mira learns the truth")
         .build(),
     )
-    engine.create_template_character_with_background(template.id, "Doyoon", "DOYOON_BG", "Watchful")
+    engine.create_template_character_with_background(
+        template.id, "Doyoon", "DOYOON_BG", "Watchful", initial_background_name="guard"
+    )
     story = engine.create_session_narrative(template.id)
     mira, doyoon = story.session_characters
     engine.create_session_character_opinion(story.id, mira.id, doyoon.id, "Trusts him")
@@ -287,6 +351,7 @@ def test_llm_service_reads_active_character_background_without_recording_per_dia
     mira_bg1 = mira.background_id
     mira_bg2 = next(bg.id for bg in mira_bgs if bg.id != mira_bg1)
 
+    # 1. Pre-built SessionDialogue passed into create_session_turn auto-fills speaker_background_id & name.
     turn0 = engine.create_session_turn(
         story.id,
         "Meet at the pier",
@@ -301,15 +366,75 @@ def test_llm_service_reads_active_character_background_without_recording_per_dia
         ],
         event_summary="Mira suggested checking the lighthouse.",
     )
-    assert not hasattr(turn0, "background_id")
-    assert not hasattr(turn0.session_dialogues[0], "speaker_background_id")
-    assert not hasattr(turn0.session_dialogues[1], "speaker_background_id")
+    assert turn0.session_dialogues[0].speaker_background_id is None
+    assert turn0.session_dialogues[0].speaker_background_name is None
+    assert turn0.session_dialogues[1].speaker_background_id == mira_bg1
+    assert turn0.session_dialogues[1].speaker_background_name == "stage1"
 
-    # LLMService prompt loaders read active character background text without lazy loads.
+    # 2. Manual create_session_dialogue defaults & explicit validation, plus update sync.
+    dlg_explicit = engine.create_session_dialogue(
+        turn0.id,
+        "I know the secret.",
+        2,
+        DialogueType.Dialogue,
+        speaker_id=mira.id,
+        speaker_background_id=mira_bg2,
+    )
+    assert dlg_explicit.speaker_background_id == mira_bg2
+    assert dlg_explicit.speaker_background_name == "stage2"
+
+    with pytest.raises(ValidationError):
+        engine.create_session_dialogue(
+            turn0.id,
+            "Invalid narration bg",
+            3,
+            DialogueType.Narration,
+            speaker_background_id=mira_bg1,
+        )
+    with pytest.raises(InvalidOperationError):
+        engine.create_session_dialogue(
+            turn0.id,
+            "Wrong owner bg",
+            3,
+            DialogueType.Dialogue,
+            speaker_id=mira.id,
+            speaker_background_id=doyoon.background_id,
+        )
+    with pytest.raises(ResourceNotFoundError):
+        engine.create_session_dialogue(
+            turn0.id,
+            "Missing bg",
+            3,
+            DialogueType.Dialogue,
+            speaker_id=mira.id,
+            speaker_background_id=99999,
+        )
+    with pytest.raises(ValidationError):
+        engine.update_session_dialogue(dlg_explicit.id, speaker_background_id=mira_bg1)
+
+    # Switching speaker updates speaker_background_id & name to new speaker's active background; converting to Narration clears it.
+    switched = engine.update_session_dialogue(dlg_explicit.id, speaker_id=doyoon.id)
+    assert switched.speaker_background_id == doyoon.background_id
+    assert switched.speaker_background_name == "guard"
+    narrated = engine.update_session_dialogue(
+        dlg_explicit.id, kind=DialogueType.Narration, speaker_id=None
+    )
+    assert narrated.speaker_background_id is None
+    assert narrated.speaker_background_name is None
+    restored = engine.update_session_dialogue(
+        dlg_explicit.id, kind=DialogueType.Dialogue, speaker_id=mira.id
+    )
+    assert restored.speaker_background_id == mira_bg1
+    assert restored.speaker_background_name == "stage1"
+
+    # 3. LLMService prompt loaders read active character background text & emotions without lazy loads.
     llm_service = LLMService(engine.database)
-    story_prompt = llm_service.create_story_prompt(story.id, "Look inside")
+    story_prompt, story_ctx = llm_service.create_story_prompt_and_validation_context(
+        story.id, "Look inside"
+    )
     assert "MIRA_BG_STAGE_ONE" in story_prompt
     assert "MIRA_BG_STAGE_TWO" not in story_prompt
+    assert story_ctx["allowed_character_emotions"][mira.id] == ["neutral", "worried"]
 
     engine.create_session_character_memory(mira.id, turn0.id, "Checked the pier.")
     mem_summary_input = llm_service.load_character_memory_summary_input(mira.id, target_turn_index=0)
@@ -318,15 +443,18 @@ def test_llm_service_reads_active_character_background_without_recording_per_dia
     char_update_input = llm_service.load_character_update_prompt_input(mira.id)
     assert char_update_input.character.background_description == "MIRA_BG_STAGE_ONE"
 
-    # Switching Mira's active background_id updates subsequent prompts and persists turns cleanly.
+    # 4. Switching Mira's active background_id updates subsequent prompts, allowed emotions, AND LLM-persisted dialogues.
     with engine.database.session() as session:
         mira_row = session.get(SessionCharacter, mira.id)
         assert mira_row is not None
         mira_row.background_id = mira_bg2
 
-    next_prompt = llm_service.create_story_prompt(story.id, "Confront Doyoon")
+    next_prompt, next_ctx = llm_service.create_story_prompt_and_validation_context(
+        story.id, "Confront Doyoon"
+    )
     assert "MIRA_BG_STAGE_TWO" in next_prompt
     assert "MIRA_BG_STAGE_ONE" not in next_prompt
+    assert next_ctx["allowed_character_emotions"][mira.id] == ["angry", "determined"]
 
     story_result = StoryCreationResponse.model_validate(
         {
@@ -336,6 +464,7 @@ def test_llm_service_reads_active_character_background_without_recording_per_dia
                     "kind": "Dialogue",
                     "speaker_name": "Mira",
                     "speaker_id": mira.id,
+                    "emotion": "angry",
                     "content": "You lied to me.",
                 },
             ],
@@ -343,15 +472,15 @@ def test_llm_service_reads_active_character_background_without_recording_per_dia
             "new_world_situation": "Standoff in the canal.",
             "involved_character_ids": [mira.id],
         },
-        context={
-            "allowed_ids": {mira.id, doyoon.id},
-            "allowed_character_names": {mira.id: "Mira", doyoon.id: "Doyoon"},
-        },
+        context=next_ctx,
     )
     persisted_turn = llm_service.push_story_creation_result(
         story.id, "Confront Doyoon", story_result
     )
-    assert len(persisted_turn.session_dialogues) == 2
+    assert persisted_turn.session_dialogues[0].speaker_background_id is None
+    assert persisted_turn.session_dialogues[0].speaker_background_name is None
+    assert persisted_turn.session_dialogues[1].speaker_background_id == mira_bg2
+    assert persisted_turn.session_dialogues[1].speaker_background_name == "stage2"
 
     # Deleting Mira while dialogues reference her is still blocked, preserving her backgrounds.
     with pytest.raises(InvalidOperationError, match="cannot be deleted"):
@@ -391,8 +520,8 @@ def test_alembic_upgrade_and_downgrade_from_f2a3b4c5d6e7_preserves_character_bac
             )
             session.execute(
                 text(
-                    "INSERT INTO template_character (name, background_description, initial_status, template_narrative_id) "
-                    "VALUES ('Mira', 'Legacy template char lore', 'Alert', :tid)"
+                    "INSERT INTO template_character (name, background_description, initial_status, template_narrative_id, available_emotions) "
+                    "VALUES ('Mira', 'Legacy template char lore', 'Alert', :tid, '[\"neutral\", \"sad\"]')"
                 ),
                 {"tid": tid},
             )
@@ -417,8 +546,8 @@ def test_alembic_upgrade_and_downgrade_from_f2a3b4c5d6e7_preserves_character_bac
             )
             cid = session.execute(
                 text(
-                    "INSERT INTO session_character (name, background_description, status, session_narrative_id) "
-                    "VALUES ('Mira', 'Legacy session char lore', 'Alert', :sid)"
+                    "INSERT INTO session_character (name, background_description, status, session_narrative_id, available_emotions) "
+                    "VALUES ('Mira', 'Legacy session char lore', 'Alert', :sid, '[\"neutral\"]')"
                 ),
                 {"sid": sid},
             ).lastrowid
@@ -451,39 +580,17 @@ def test_alembic_upgrade_and_downgrade_from_f2a3b4c5d6e7_preserves_character_bac
             sc = session.query(SessionCharacter).one()
             dialogues = session.query(SessionDialogue).order_by(SessionDialogue.position).all()
             assert tc.initial_background is not None
+            assert tc.initial_background.name == "default"
             assert tc.initial_background.background == "Legacy template char lore"
+            assert tc.initial_background.available_emotions == ["neutral", "sad"]
             assert sc.background is not None
+            assert sc.background.name == "default"
             assert sc.background.background == "Legacy session char lore"
-            assert [d.content for d in dialogues] == ["Narration line", "Spoken line"]
-            turn_cols = {
-                row[1]
-                for row in session.execute(text("PRAGMA table_info(session_turn)")).fetchall()
-            }
-            dlg_cols = {
-                row[1]
-                for row in session.execute(text("PRAGMA table_info(session_dialogue)")).fetchall()
-            }
-            assert "background_id" not in turn_cols
-            assert "speaker_background_id" not in dlg_cols
-
-        # Downgrade one step to a4b5c6d7e8f9 restores background_id & speaker_background_id.
-        with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
-            try:
-                alembic_cfg.attributes["connection"] = conn
-                command.downgrade(alembic_cfg, "a4b5c6d7e8f9")
-            finally:
-                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
-
-        with database.session() as session:
-            turn_bg = session.execute(text("SELECT background_id FROM session_turn")).scalar_one()
-            sess_bg = session.execute(text("SELECT background_id FROM session_narrative")).scalar_one()
-            dlg_bgs = session.execute(
-                text("SELECT speaker_background_id FROM session_dialogue ORDER BY position")
-            ).scalars().all()
-            char_bg = session.execute(text("SELECT background_id FROM session_character")).scalar_one()
-            assert turn_bg == sess_bg
-            assert dlg_bgs == [None, char_bg]
+            assert sc.background.available_emotions == ["neutral"]
+            assert dialogues[0].speaker_background_id is None
+            assert dialogues[0].speaker_background_name is None
+            assert dialogues[1].speaker_background_id == sc.background_id
+            assert dialogues[1].speaker_background_name == "default"
 
         with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -494,9 +601,15 @@ def test_alembic_upgrade_and_downgrade_from_f2a3b4c5d6e7_preserves_character_bac
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
 
         with database.session() as session:
-            tc_desc = session.execute(text("SELECT background_description FROM template_character")).scalar_one()
-            sc_desc = session.execute(text("SELECT background_description FROM session_character")).scalar_one()
-            assert tc_desc == "Legacy template char lore"
-            assert sc_desc == "Legacy session char lore"
+            tc_row = session.execute(
+                text("SELECT background_description, available_emotions FROM template_character")
+            ).one()
+            sc_row = session.execute(
+                text("SELECT background_description, available_emotions FROM session_character")
+            ).one()
+            assert tc_row.background_description == "Legacy template char lore"
+            assert tc_row.available_emotions == '["neutral", "sad"]'
+            assert sc_row.background_description == "Legacy session char lore"
+            assert sc_row.available_emotions == '["neutral"]'
     finally:
         database.close()

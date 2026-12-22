@@ -122,9 +122,11 @@ async def stream_story_turn(
                 if event.content is not None
                 else None
             )
+            bg_name = getattr(event.content, "background_name", None)
+            bg_id = getattr(event.content, "background_id", None)
             print(
-                f"\n[스트림 backdrop | 입력 후 {elapsed:.3f}초 | "
-                f"이전 이벤트 후 {since_previous:.3f}초]"
+                f"\n[스트림 backdrop | background={bg_name}(id={bg_id}) | "
+                f"입력 후 {elapsed:.3f}초 | 이전 이벤트 후 {since_previous:.3f}초]"
             )
             print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
@@ -145,10 +147,18 @@ async def stream_story_turn(
             if kind == "Dialogue":
                 emotion = getattr(event.content, "emotion", None)
                 emotion_suffix = f", emotion={emotion}" if emotion is not None else ""
+                speaker_bg_id = getattr(event.content, "speaker_background_id", None)
+                speaker_bg_name = getattr(event.content, "speaker_background_name", None)
+                bg_suffix = (
+                    f", bg={speaker_bg_name}(id={speaker_bg_id})"
+                    if speaker_bg_id is not None
+                    else ""
+                )
                 description = (
                     f"대사 #{content_index} "
                     f"(발화자={getattr(event.content, 'speaker_name', '미상')}, "
-                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')}{emotion_suffix})"
+                    f"speaker_id={getattr(event.content, 'speaker_id', '미상')}"
+                    f"{bg_suffix}{emotion_suffix})"
                 )
             elif kind == "Narration":
                 description = f"서술 #{content_index}"
@@ -934,6 +944,84 @@ def print_summary_database_results(
         )
 
 
+def print_demo_summary_config() -> None:
+    """Print the default and demo summary trigger/target context ratios."""
+    print_json_block(
+        "요약 데모 설정 안내",
+        {
+            "default_trigger_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
+            "default_target_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
+            "demo_trigger_ratio": DEMO_SUMMARY_TRIGGER_RATIO,
+            "demo_target_ratio": DEMO_SUMMARY_TARGET_RATIO,
+            "note": (
+                "짧은 5턴 데모 세션에서도 스토리/캐릭터 기억 요약이 실제로 실행되도록 "
+                "트리거·타깃 비율을 낮춰 적용했습니다."
+            ),
+        },
+    )
+
+
+def print_session_narrative_background_graph(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+) -> None:
+    """Print the narrative dynamic background graph cloned into the session."""
+    story = engine.get_session_narrative(session_narrative_id)
+    print_json_block(
+        "세션에 복제된 Dynamic Background 상태 그래프",
+        {
+            "active_background_id": story.background_id,
+            "active_background": story.background.background,
+            "backgrounds": [
+                bg.model_dump(mode="json")
+                for bg in engine.list_session_narrative_backgrounds(
+                    session_narrative_id=story.id
+                )
+            ],
+            "transitions": [
+                tr.model_dump(mode="json")
+                for tr in engine.list_session_narrative_background_transitions(
+                    session_narrative_id=story.id
+                )
+            ],
+        },
+    )
+
+
+def print_session_character_background_graphs(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+) -> None:
+    """Print the character dynamic background graphs cloned into the session."""
+    characters = engine.list_session_characters(
+        session_narrative_id=session_narrative_id
+    )
+    print_json_block(
+        "세션에 복제된 캐릭터 Dynamic Background 상태 그래프",
+        [
+            {
+                "character_id": char.id,
+                "name": char.name,
+                "active_background_id": char.background_id,
+                "active_background": char.background.background,
+                "backgrounds": [
+                    bg.model_dump(mode="json")
+                    for bg in engine.list_session_character_backgrounds(
+                        session_character_id=char.id
+                    )
+                ],
+                "transitions": [
+                    tr.model_dump(mode="json")
+                    for tr in engine.list_session_character_background_transitions(
+                        session_character_id=char.id
+                    )
+                ],
+            }
+            for char in characters
+        ],
+    )
+
+
 async def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
@@ -955,20 +1043,10 @@ async def main(
         # attach_raw_output_printer(engine)
 
         enable_demo_summary_trigger(engine)
-        attach_summary_observer(engine)
-        print_json_block(
-            "요약 데모 설정 안내",
-            {
-                "default_trigger_ratio": SUMMARY_TRIGGER_CONTEXT_RATIO,
-                "default_target_ratio": SUMMARY_TARGET_CONTEXT_RATIO,
-                "demo_trigger_ratio": DEMO_SUMMARY_TRIGGER_RATIO,
-                "demo_target_ratio": DEMO_SUMMARY_TARGET_RATIO,
-                "note": (
-                    "짧은 5턴 데모 세션에서도 스토리/캐릭터 기억 요약이 실제로 실행되도록 "
-                    "트리거·타깃 비율을 낮춰 적용했습니다."
-                ),
-            },
-        )
+        # uncomment to see summary prompts, raw outputs, and summary DB writes as they run
+        # attach_summary_observer(engine)
+        # uncomment to see demo summary trigger/target ratio settings
+        # print_demo_summary_config()
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -976,13 +1054,6 @@ async def main(
                 "등대의 불빛이 사흘째 꺼져 있고, 항구에 정체불명의 배가 들어왔다. "
                 "미라는 도윤이 밀수 조직의 거래를 막으려 한다고 믿고 함께 움직인다."
             ),
-            available_backdrops=[
-                "harbor_pier_fog",
-                "lighthouse_steps",
-                "lighthouse_entrance",
-                "underground_canal",
-                "canal_ambush",
-            ],
         )
         background_graph = (
             TemplateNarrativeBackgroundGraphSpec.builder()
@@ -993,6 +1064,13 @@ async def main(
                     "도시에는 오래된 등대와 봉인된 지하 수로가 있으며, "
                     "사흘 전 등대 불빛이 꺼진 뒤 항구에 정체불명의 밀수 조직이 암약하고 있다."
                 ),
+                available_backdrops=[
+                    "harbor_pier_fog",
+                    "lighthouse_steps",
+                    "lighthouse_entrance",
+                    "underground_canal",
+                    "canal_ambush",
+                ],
                 is_initial=True,
             )
             .add_background(
@@ -1002,6 +1080,10 @@ async def main(
                     "등대 아래 봉인된 지하 수로는 이제 밀수 조직의 비밀 접선 거점이자 "
                     "무장한 선원들이 포위한 막다른 전장으로 변모했다."
                 ),
+                available_backdrops=[
+                    "underground_canal",
+                    "canal_ambush",
+                ],
             )
             .add_background(
                 "ending_truth_exposed",
@@ -1010,6 +1092,7 @@ async def main(
                     "도윤과 밀수 조직의 결탁이 왕실에 폭로되고, 등대의 불빛이 다시 켜지며 "
                     "북쪽 항구 도시에 서서히 질서가 돌아오기 시작한다."
                 ),
+                available_backdrops=["harbor_pier_fog", "lighthouse_entrance"],
             )
             .add_background(
                 "ending_smuggler_shadow",
@@ -1018,6 +1101,7 @@ async def main(
                     "등대는 끝내 꺼진 채로 남고, 북쪽 항구 도시는 밀수 조직과 부패한 경비대의 "
                     "그림자 아래 완전히 잠식된다."
                 ),
+                available_backdrops=["harbor_pier_fog", "underground_canal"],
             )
             .add_transition(
                 "harbor_investigation",
@@ -1053,14 +1137,6 @@ async def main(
             template_narrative_id=template.id,
             name="미라",
             initial_status="등대 아래에서 젖은 발자국과 낡은 황동 열쇠를 발견했다.",
-            available_emotions=[
-                "neutral",
-                "anxious",
-                "curious",
-                "shocked",
-                "angry",
-                "determined",
-            ],
         )
         engine.create_template_character_background_graph(
             mira_template.id,
@@ -1072,6 +1148,14 @@ async def main(
                         "항구에서 자란 지도 제작자. 사라진 항로를 추적하고 있으며, "
                         "왕실 경비대원 도윤을 밀수 사건을 함께 풀 믿음직한 동료로 여기고 있다."
                     ),
+                    available_emotions=[
+                        "neutral",
+                        "anxious",
+                        "curious",
+                        "shocked",
+                        "angry",
+                        "determined",
+                    ],
                     is_initial=True,
                 )
                 .add_background(
@@ -1080,6 +1164,7 @@ async def main(
                         "믿었던 도윤이 밀수 조직과 한패였음을 목격한 뒤 홀로 진실을 쫓게 된 지도 제작자. "
                         "황동 열쇠를 지켜내며 지하 수로의 포위망을 뚫어야 한다는 절박한 각오로 움직인다."
                     ),
+                    available_emotions=["anxious", "shocked", "angry", "determined"],
                 )
                 .add_background(
                     "truth_whistleblower",
@@ -1087,6 +1172,7 @@ async def main(
                         "지하 수로의 포위망을 뚫고 황동 열쇠와 밀수 증거를 외부에 폭로한 항구의 증인. "
                         "꺼져 있던 등대의 불빛을 되살리고 항구의 진실을 세상에 알린다."
                     ),
+                    available_emotions=["neutral", "determined"],
                 )
                 .add_transition(
                     "harbor_cartographer",
@@ -1108,13 +1194,6 @@ async def main(
                 "정체불명의 배를 감시 중이다. 미라가 자신을 믿고 있다는 사실을 이용해 "
                 "그녀가 찾은 황동 열쇠를 손에 넣으려 한다."
             ),
-            available_emotions=[
-                "calm",
-                "watchful",
-                "cold",
-                "threatening",
-                "smirk",
-            ],
         )
         engine.create_template_character_background_graph(
             doyoon_template.id,
@@ -1126,6 +1205,13 @@ async def main(
                         "왕실에서 파견된 경비대원. 겉으로는 항구의 밀수 조직을 조사하지만, "
                         "실은 조직과 거래해 왕실의 추적을 피하고 있다."
                     ),
+                    available_emotions=[
+                        "calm",
+                        "watchful",
+                        "cold",
+                        "threatening",
+                        "smirk",
+                    ],
                     is_initial=True,
                 )
                 .add_background(
@@ -1134,12 +1220,14 @@ async def main(
                         "가면을 벗어 던지고 밀수 조직의 공모자 본색을 드러낸 부패 경비대원. "
                         "자신의 죄가 드러나기 전에 미라에게서 황동 열쇠를 빼앗고 입을 막으려 한다."
                     ),
+                    available_emotions=["cold", "threatening", "smirk"],
                 )
                 .add_background(
                     "disgraced_traitor",
                     (
                         "미라의 탈출로 밀수 조직과의 결탁이 왕실에 폭로되어 지명수배된 전직 경비대원."
                     ),
+                    available_emotions=["cold", "watchful"],
                 )
                 .add_transition(
                     "undercover_guard",
@@ -1163,52 +1251,13 @@ async def main(
             ),
             current_backdrop="underground_canal",
         )
-        print_json_block(
-            "세션에 복제된 Dynamic Background 상태 그래프",
-            {
-                "active_background_id": story.background_id,
-                "active_background": story.background.background,
-                "backgrounds": [
-                    bg.model_dump(mode="json")
-                    for bg in engine.list_session_narrative_backgrounds(
-                        session_narrative_id=story.id
-                    )
-                ],
-                "transitions": [
-                    tr.model_dump(mode="json")
-                    for tr in engine.list_session_narrative_background_transitions(
-                        session_narrative_id=story.id
-                    )
-                ],
-            },
-        )
+        # uncomment to see the narrative dynamic background graph cloned into the session
+        # print_session_narrative_background_graph(engine, story.id)
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
         )
-        print_json_block(
-            "세션에 복제된 캐릭터 Dynamic Background 상태 그래프",
-            [
-                {
-                    "character_id": char.id,
-                    "name": char.name,
-                    "active_background_id": char.background_id,
-                    "active_background": char.background.background,
-                    "backgrounds": [
-                        bg.model_dump(mode="json")
-                        for bg in engine.list_session_character_backgrounds(
-                            session_character_id=char.id
-                        )
-                    ],
-                    "transitions": [
-                        tr.model_dump(mode="json")
-                        for tr in engine.list_session_character_background_transitions(
-                            session_character_id=char.id
-                        )
-                    ],
-                }
-                for char in (mira, doyoon)
-            ],
-        )
+        # uncomment to see the character dynamic background graphs cloned into the session
+        # print_session_character_background_graphs(engine, story.id)
         engine.update_session_character(mira.id, current_emotion="anxious")
         engine.update_session_character(doyoon.id, current_emotion="watchful")
         engine.create_session_character_opinion(
@@ -1453,11 +1502,14 @@ async def main(
         summary_seconds = time.perf_counter() - summary_wait_started
         print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
 
-        print_summary_database_results(engine, story.id, before_compaction_state)
-        print_database_results(engine, story.id, turn_id, previous_opinions)
-        print_prompt_token_diagnostics(engine, story.id)
+        # uncomment to see before/after summary compaction DB results
+        # print_summary_database_results(engine, story.id, before_compaction_state)
+        # uncomment to see generated turn, dialogue, memory, opinion, and character DB rows
+        # print_database_results(engine, story.id, turn_id, previous_opinions)
+        # uncomment to see next-turn prompt token counts and compaction diagnostics
+        # print_prompt_token_diagnostics(engine, story.id)
         # uncomment to inspect the live DB/tokenizer character memory summary prompt
-        print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
+        # print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
         print(
             f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지: {total_seconds:.3f}초 | "
             f"백그라운드 요약 대기: {summary_seconds:.3f}초)"

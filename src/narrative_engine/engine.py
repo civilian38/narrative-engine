@@ -285,7 +285,6 @@ class NarrativeEngine:
         name: str,
         initial_situation: str,
         template_description: str | None = None,
-        available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Create a reusable narrative template without initial backgrounds.
 
@@ -298,7 +297,6 @@ class NarrativeEngine:
             name: Template display name (1-100 chars).
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
-            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -307,7 +305,6 @@ class NarrativeEngine:
             name=name,
             initial_situation=initial_situation,
             template_description=template_description,
-            available_backdrops=available_backdrops,
         )
 
     def create_template_narrative_with_background(
@@ -316,6 +313,7 @@ class NarrativeEngine:
         initial_background: str,
         initial_situation: str,
         template_description: str | None = None,
+        initial_background_name: str = "default",
         available_backdrops: list[str] | None = None,
     ) -> TemplateNarrativeRetrieve:
         """Atomically create a narrative template together with its initial background state.
@@ -325,7 +323,10 @@ class NarrativeEngine:
             initial_background: Initial world background description (1-1000 chars).
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
-            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
+            initial_background_name: Unique name for the initial background state (1-100 chars;
+                defaults to ``"default"``).
+            available_backdrops: Optional list of allowed scene backdrop markers for the initial
+                background (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -335,6 +336,7 @@ class NarrativeEngine:
             initial_background=initial_background,
             initial_situation=initial_situation,
             template_description=template_description,
+            initial_background_name=initial_background_name,
             available_backdrops=available_backdrops,
         )
 
@@ -373,7 +375,7 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_situation`` (<=1000 chars),
-                ``template_description`` (nullable), ``available_backdrops`` (``list[str]``, each <=30 chars),
+                ``template_description`` (nullable),
                 ``initial_background_id`` (positive int belonging to this template).
 
         Raises:
@@ -408,52 +410,58 @@ class NarrativeEngine:
         *,
         backgrounds: Sequence[TemplateNarrativeBackgroundNodeSpec | dict[str, Any]] | None = None,
         transitions: Sequence[TemplateNarrativeBackgroundTransitionSpec | dict[str, Any]] | None = None,
-        initial_key: str | None = None,
+        initial_name: str | None = None,
     ) -> TemplateNarrativeBackgroundGraphResult:
         """Atomically create multiple background states and directed transitions for a template.
 
         Pass either a :class:`TemplateNarrativeBackgroundGraphSpec` (e.g. built via
         ``TemplateNarrativeBackgroundGraphSpec.builder()``) or ``backgrounds`` / ``transitions`` /
-        ``initial_key`` keyword arguments.
+        ``initial_name`` keyword arguments.
 
         Args:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             graph: Pre-built :class:`TemplateNarrativeBackgroundGraphSpec`.
             backgrounds: Sequence of :class:`TemplateNarrativeBackgroundNodeSpec` or matching dicts.
             transitions: Optional sequence of :class:`TemplateNarrativeBackgroundTransitionSpec` or matching dicts.
-            initial_key: Optional node key to set as ``TemplateNarrative.initial_background_id``.
+            initial_name: Optional node name to set as ``TemplateNarrative.initial_background_id``.
 
         Raises:
             ResourceNotFoundError: If ``template_narrative_id`` does not exist.
-            InvalidOperationError: If arguments are missing or ambiguous.
-            pydantic.ValidationError: If any node, key, condition, or transition fails validation.
+            InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
+            pydantic.ValidationError: If any node, name, condition, or transition fails validation.
         """
         return self.template_narrative_background_service.create_graph(
             template_narrative_id=template_narrative_id,
             graph=graph,
             backgrounds=backgrounds,
             transitions=transitions,
-            initial_key=initial_key,
+            initial_name=initial_name,
         )
 
     def create_template_narrative_background(
         self,
         template_narrative_id: int,
+        name: str,
         background: str,
         *,
+        available_backdrops: list[str] | None = None,
         set_as_initial: bool = False,
     ) -> TemplateNarrativeBackgroundRetrieve:
         """Create a single background state under a narrative template.
 
         Args:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
+            name: Unique background state name within this template (1-100 chars).
             background: World background description (1-1000 chars).
+            available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
             set_as_initial: When ``True``, assigns this background as the template's
                 ``initial_background_id``.
         """
         return self.template_narrative_background_service.create(
             template_narrative_id=template_narrative_id,
+            name=name,
             background=background,
+            available_backdrops=available_backdrops,
             set_as_initial=set_as_initial,
         )
 
@@ -553,7 +561,6 @@ class NarrativeEngine:
         template_narrative_id: int,
         name: str,
         initial_status: str,
-        available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Create a character template without initial backgrounds.
 
@@ -566,7 +573,6 @@ class NarrativeEngine:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             name: Character name (1-100 chars).
             initial_status: Starting character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -576,7 +582,6 @@ class NarrativeEngine:
             template_narrative_id=template_narrative_id,
             name=name,
             initial_status=initial_status,
-            available_emotions=available_emotions,
         )
 
     def create_template_character_with_background(
@@ -585,6 +590,7 @@ class NarrativeEngine:
         name: str,
         initial_background: str,
         initial_status: str,
+        initial_background_name: str = "default",
         available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Atomically create a character template together with its initial background state.
@@ -594,7 +600,10 @@ class NarrativeEngine:
             name: Character name (1-100 chars).
             initial_background: Initial character background description (1-1000 chars).
             initial_status: Starting character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            initial_background_name: Unique name for the initial character background state
+                (1-100 chars; defaults to ``"default"``).
+            available_emotions: Optional list of allowed character emotion/expression markers
+                for the initial background (each <=30 chars).
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -605,6 +614,7 @@ class NarrativeEngine:
             name=name,
             initial_background=initial_background,
             initial_status=initial_status,
+            initial_background_name=initial_background_name,
             available_emotions=available_emotions,
         )
 
@@ -643,7 +653,6 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_status`` (<=500 chars),
-                ``available_emotions`` (``list[str]``, each <=30 chars),
                 ``initial_background_id`` (positive int belonging to this character template); none nullable.
 
         Raises:
@@ -678,52 +687,58 @@ class NarrativeEngine:
         *,
         backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
         transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
-        initial_key: str | None = None,
+        initial_name: str | None = None,
     ) -> TemplateCharacterBackgroundGraphResult:
         """Atomically create multiple background states and directed transitions for a character template.
 
         Pass either a :class:`TemplateCharacterBackgroundGraphSpec` (e.g. built via
         ``TemplateCharacterBackgroundGraphSpec.builder()``) or ``backgrounds`` / ``transitions`` /
-        ``initial_key`` keyword arguments.
+        ``initial_name`` keyword arguments.
 
         Args:
             template_character_id: Parent ``TemplateCharacter`` ID.
             graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec`.
             backgrounds: Sequence of :class:`TemplateCharacterBackgroundNodeSpec` or matching dicts.
             transitions: Optional sequence of :class:`TemplateCharacterBackgroundTransitionSpec` or matching dicts.
-            initial_key: Optional node key to set as ``TemplateCharacter.initial_background_id``.
+            initial_name: Optional node name to set as ``TemplateCharacter.initial_background_id``.
 
         Raises:
             ResourceNotFoundError: If ``template_character_id`` does not exist.
-            InvalidOperationError: If arguments are missing or ambiguous.
-            pydantic.ValidationError: If any node, key, condition, or transition fails validation.
+            InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
+            pydantic.ValidationError: If any node, name, condition, or transition fails validation.
         """
         return self.template_character_background_service.create_graph(
             template_character_id=template_character_id,
             graph=graph,
             backgrounds=backgrounds,
             transitions=transitions,
-            initial_key=initial_key,
+            initial_name=initial_name,
         )
 
     def create_template_character_background(
         self,
         template_character_id: int,
+        name: str,
         background: str,
         *,
+        available_emotions: list[str] | None = None,
         set_as_initial: bool = False,
     ) -> TemplateCharacterBackgroundRetrieve:
         """Create a single background state under a character template.
 
         Args:
             template_character_id: Parent ``TemplateCharacter`` ID.
+            name: Unique background state name within this character template (1-100 chars).
             background: Character background description (1-1000 chars).
+            available_emotions: Optional list of allowed emotion/expression markers (each <=30 chars).
             set_as_initial: When ``True``, assigns this background as the character template's
                 ``initial_background_id``.
         """
         return self.template_character_background_service.create(
             template_character_id=template_character_id,
+            name=name,
             background=background,
+            available_emotions=available_emotions,
             set_as_initial=set_as_initial,
         )
 
@@ -823,7 +838,6 @@ class NarrativeEngine:
         template_narrative_id: int,
         title: str | None = None,
         user_note: str | None = None,
-        available_backdrops: list[str] | None = None,
         current_backdrop: str | None = None,
     ) -> SessionNarrativeRetrieve:
         """Create a playable session snapshot from a template and clone its characters.
@@ -832,8 +846,6 @@ class NarrativeEngine:
             template_narrative_id: Source ``TemplateNarrative`` ID.
             title: Session title (1-100 chars); defaults to the template's ``name``.
             user_note: Optional guidance injected into story and character-update prompts.
-            available_backdrops: Optional override for allowed scene backdrop markers (each <=30 chars);
-                defaults to a copy of the template's ``available_backdrops``.
             current_backdrop: Optional initial backdrop marker for the session (<=30 chars).
 
         Raises:
@@ -844,7 +856,6 @@ class NarrativeEngine:
             template_narrative_id=template_narrative_id,
             title=title,
             user_note=user_note,
-            available_backdrops=available_backdrops,
             current_backdrop=current_backdrop,
         )
 
@@ -888,7 +899,7 @@ class NarrativeEngine:
             resource_id: Primary key of the ``SessionNarrative`` to update.
             **kwargs: Updatable fields: ``title`` (1-100 chars),
                 ``situation`` (<=1000 chars), ``user_note`` (nullable),
-                ``available_backdrops`` (``list[str]``, each <=30 chars), ``current_backdrop`` (<=30 chars, nullable).
+                ``current_backdrop`` (<=30 chars, nullable).
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -987,6 +998,7 @@ class NarrativeEngine:
         name: str,
         initial_background: str,
         status: str,
+        initial_background_name: str = "default",
         available_emotions: list[str] | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
@@ -1005,7 +1017,10 @@ class NarrativeEngine:
             name: Character name (1-100 chars).
             initial_background: Initial character background description (1-1000 chars).
             status: Current character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            initial_background_name: Unique name for the initial background state (1-100 chars;
+                defaults to ``"default"``).
+            available_emotions: Optional list of allowed character emotion/expression markers
+                for the initial background (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
 
         Raises:
@@ -1017,6 +1032,7 @@ class NarrativeEngine:
             name=name,
             initial_background=initial_background,
             status=status,
+            initial_background_name=initial_background_name,
             available_emotions=available_emotions,
             current_emotion=current_emotion,
         )
@@ -1030,8 +1046,7 @@ class NarrativeEngine:
         *,
         backgrounds: Sequence[TemplateCharacterBackgroundNodeSpec | dict[str, Any]] | None = None,
         transitions: Sequence[TemplateCharacterBackgroundTransitionSpec | dict[str, Any]] | None = None,
-        initial_key: str | None = None,
-        available_emotions: list[str] | None = None,
+        initial_name: str | None = None,
         current_emotion: str | None = None,
     ) -> SessionCharacterRetrieve:
         """Atomically add a character with a multi-state dynamic background graph to an existing session.
@@ -1042,7 +1057,7 @@ class NarrativeEngine:
 
         Pass either a pre-built ``graph`` (:class:`TemplateCharacterBackgroundGraphSpec`, e.g. via
         ``TemplateCharacterBackgroundGraphSpec.builder().add_background(..., is_initial=True)...build()``)
-        or ``backgrounds`` / ``transitions`` / ``initial_key`` keyword arguments. ``initial_key``
+        or ``backgrounds`` / ``transitions`` / ``initial_name`` keyword arguments. ``initial_name``
         (or ``is_initial=True`` on one node) is required so the character starts in a valid active
         background state. Once created, the character's backgrounds and transitions are read-only
         snapshots inspectable via :meth:`get_session_character_background` and
@@ -1052,16 +1067,15 @@ class NarrativeEngine:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             name: Character name (1-100 chars).
             status: Current character state (<=500 chars).
-            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_key`` set.
+            graph: Pre-built :class:`TemplateCharacterBackgroundGraphSpec` with ``initial_name`` set.
             backgrounds: Sequence of :class:`TemplateCharacterBackgroundNodeSpec` or matching dicts.
             transitions: Optional sequence of :class:`TemplateCharacterBackgroundTransitionSpec` or matching dicts.
-            initial_key: Required node key (when not using ``graph``) selecting the active starting background.
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            initial_name: Required node name (when not using ``graph``) selecting the active starting background.
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
-            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_key``.
+            InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_name``.
             pydantic.ValidationError: If character fields or graph specification fail validation.
         """
         return self.session_character_service.create_with_background_graph(
@@ -1071,8 +1085,7 @@ class NarrativeEngine:
             graph=graph,
             backgrounds=backgrounds,
             transitions=transitions,
-            initial_key=initial_key,
-            available_emotions=available_emotions,
+            initial_name=initial_name,
             current_emotion=current_emotion,
         )
 
@@ -1114,7 +1127,7 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacter`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars),
-                ``status`` (<=500 chars), ``available_emotions`` (``list[str]``, each <=30 chars),
+                ``status`` (<=500 chars),
                 ``current_emotion`` (<=30 chars, nullable).
 
         Raises:
@@ -1420,6 +1433,7 @@ class NarrativeEngine:
             session_dialogues: list[SessionDialogue],
             event_summary: str = "",
             backdrop: str | None = None,
+            background_id: int | None = None,
     ) -> SessionTurnRetrieve:
         """Append a turn with the next sequential zero-based ``turn_index``.
 
@@ -1429,9 +1443,12 @@ class NarrativeEngine:
             session_dialogues: Attached ``SessionDialogue`` ORM instances for this turn.
             event_summary: Objective factual summary of the turn (<=400 chars).
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
+            background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
+                defaults to the session narrative's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
+            InvalidOperationError: If ``background_id`` belongs to another session.
             pydantic.ValidationError: If turn fields fail validation.
             sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
@@ -1441,6 +1458,7 @@ class NarrativeEngine:
             session_dialogues=session_dialogues,
             event_summary=event_summary,
             backdrop=backdrop,
+            background_id=background_id,
         )
 
     def get_session_turn(
@@ -1517,11 +1535,13 @@ class NarrativeEngine:
         kind: DialogueType,
         speaker_id: int | None = None,
         emotion: str | None = None,
+        speaker_background_id: int | None = None,
     ) -> SessionDialogueRetrieve:
         """Create a dialogue or narration entry at a unique non-negative ``position`` within a turn.
 
-        ``Dialogue`` requires a ``speaker_id`` in the same session; ``Narration`` requires
-        ``speaker_id=None`` and ``emotion=None``.
+        ``Dialogue`` requires a ``speaker_id`` in the same session and records ``speaker_background_id``
+        (defaulting to the speaker's active ``background_id``); ``Narration`` requires ``speaker_id=None``,
+        ``emotion=None``, and ``speaker_background_id=None``.
 
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
@@ -1530,11 +1550,14 @@ class NarrativeEngine:
             kind: Entry kind (``DialogueType.Dialogue`` or ``DialogueType.Narration``).
             speaker_id: Speaking ``SessionCharacter`` ID for dialogue, or ``None`` for narration.
             emotion: Optional emotion/expression marker for dialogue (<=30 chars), or ``None`` for narration.
+            speaker_background_id: Optional ``SessionCharacterBackground`` ID for dialogue; defaults to
+                the speaker's current ``background_id``.
 
         Raises:
-            ResourceNotFoundError: If the turn or speaker does not exist.
-            InvalidOperationError: If the speaker belongs to another session.
-            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion`` mismatch.
+            ResourceNotFoundError: If the turn, speaker, or ``speaker_background_id`` does not exist.
+            InvalidOperationError: If the speaker belongs to another session or ``speaker_background_id``
+                does not belong to ``speaker_id``.
+            pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion``/``speaker_background_id`` mismatch.
             sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         return self.session_dialogue_service.create(
@@ -1544,6 +1567,7 @@ class NarrativeEngine:
             kind=kind,
             speaker_id=speaker_id,
             emotion=emotion,
+            speaker_background_id=speaker_background_id,
         )
 
     def get_session_dialogue(

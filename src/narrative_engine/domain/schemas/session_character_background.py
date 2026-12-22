@@ -20,7 +20,9 @@ class SessionCharacterBackgroundList(BaseModel):
 
     id: int
     session_character_id: int
+    name: str
     background: str
+    available_emotions: list[str] = Field(default_factory=list)
 
 
 class SessionCharacterBackgroundRetrieve(SessionCharacterBackgroundList):

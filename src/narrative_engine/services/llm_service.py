@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import cast
 
 from sqlalchemy import func, select
@@ -25,7 +26,7 @@ from narrative_engine.domain.models import (
 from narrative_engine.domain.schemas.llm_io import (
     CharacterMemorySummaryResponse,
     CharacterUpdateResponse,
-    DialogueOutput,
+    LLMDialogueOutput,
     StoryCreationResponse,
     StorySummaryResponse,
 )
@@ -56,6 +57,15 @@ from narrative_engine.prompts import (
     resolve_prompt_pack,
 )
 from narrative_engine.services.session_dialogue_service import SessionDialogueService
+
+
+@dataclass(frozen=True, slots=True)
+class StoryStreamBackgroundMetadata:
+    """Active narrative and character background identity captured from one prompt snapshot."""
+
+    narrative_background_id: int
+    narrative_background_name: str
+    character_backgrounds: dict[int, tuple[int, str]]
 
 
 class LLMService:
@@ -228,13 +238,21 @@ class LLMService:
             raise InvalidOperationError(
                 f"SessionNarrative id={session_narrative.id} is missing its active background."
             )
+        available_backdrops = tuple(session_narrative.background.available_backdrops)
+        current_backdrop = (
+            session_narrative.current_backdrop
+            if session_narrative.current_backdrop in available_backdrops
+            else None
+        )
         return NarrativeContextInput(
             title=session_narrative.title,
             world_description=session_narrative.background.background,
             situation=session_narrative.situation,
             user_note=session_narrative.user_note,
-            available_backdrops=tuple(session_narrative.available_backdrops),
-            current_backdrop=session_narrative.current_backdrop,
+            background_id=session_narrative.background.id,
+            background_name=session_narrative.background.name,
+            available_backdrops=available_backdrops,
+            current_backdrop=current_backdrop,
             story_cutoff_index=session_narrative.story_cutoff_index,
             pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
             turns=tuple(
@@ -279,13 +297,21 @@ class LLMService:
             raise InvalidOperationError(
                 f"SessionCharacter id={session_character.id} is missing its active background."
             )
+        available_emotions = tuple(session_character.background.available_emotions)
+        current_emotion = (
+            session_character.current_emotion
+            if session_character.current_emotion in available_emotions
+            else None
+        )
         return CharacterPromptInput(
             id=session_character.id,
             name=session_character.name,
             background_description=session_character.background.background,
             status=session_character.status,
-            available_emotions=tuple(session_character.available_emotions),
-            current_emotion=session_character.current_emotion,
+            background_id=session_character.background.id,
+            background_name=session_character.background.name,
+            available_emotions=available_emotions,
+            current_emotion=current_emotion,
             memory_cutoff_index=session_character.memory_cutoff_index,
             pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
             memories=memories,
@@ -572,12 +598,12 @@ class LLMService:
             return character_ids, prompt
         return prompt
 
-    def create_story_prompt_and_validation_context(
+    def create_story_prompt_and_stream_context(
         self,
         session_narrative_id: int,
         user_input: str,
-    ) -> tuple[str, dict[str, object] | None]:
-        """Create a story-generation prompt and its DB-backed validation context from one snapshot.
+    ) -> tuple[str, dict[str, object] | None, StoryStreamBackgroundMetadata]:
+        """Create a story prompt, validation context, and active background metadata from one snapshot.
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
@@ -601,6 +627,38 @@ class LLMService:
             allowed_character_names=allowed_character_names,
             allowed_backdrops=story_input.narrative.available_backdrops,
             allowed_character_emotions=allowed_character_emotions,
+        )
+        assert story_input.narrative.background_id is not None
+        assert story_input.narrative.background_name is not None
+        character_backgrounds: dict[int, tuple[int, str]] = {}
+        for character in story_input.characters:
+            assert character.background_id is not None
+            assert character.background_name is not None
+            character_backgrounds[character.id] = (
+                character.background_id,
+                character.background_name,
+            )
+        background_metadata = StoryStreamBackgroundMetadata(
+            narrative_background_id=story_input.narrative.background_id,
+            narrative_background_name=story_input.narrative.background_name,
+            character_backgrounds=character_backgrounds,
+        )
+        return prompt, validation_context, background_metadata
+
+    def create_story_prompt_and_validation_context(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a story-generation prompt and its DB-backed validation context from one snapshot.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or direction text driving the next turn.
+        """
+        prompt, validation_context, _ = self.create_story_prompt_and_stream_context(
+            session_narrative_id,
+            user_input,
         )
         return prompt, validation_context
 
@@ -664,6 +722,22 @@ class LLMService:
             max_output_tokens=max_output_tokens,
         )
 
+    @staticmethod
+    def _load_persisted_turn_for_retrieve(session, turn_id: int) -> SessionTurn:
+        """Reload a persisted ``SessionTurn`` with eager background and dialogue background snapshots."""
+        loaded = session.get(
+            SessionTurn,
+            turn_id,
+            options=[
+                joinedload(SessionTurn.background),
+                selectinload(SessionTurn.session_dialogues).joinedload(
+                    SessionDialogue.speaker_background
+                ),
+            ],
+        )
+        assert loaded is not None
+        return loaded
+
     def push_story_creation_result(
         self,
         session_narrative_id: int,
@@ -684,7 +758,9 @@ class LLMService:
                 user_input,
                 story_result,
             )
-            return SessionTurnRetrieve.model_validate(session_turn)
+            session.expire(session_turn, ["background", "session_dialogues"])
+            loaded_turn = self._load_persisted_turn_for_retrieve(session, session_turn.id)
+            return SessionTurnRetrieve.model_validate(loaded_turn)
 
     def push_story_and_character_updates(
         self,
@@ -702,6 +778,13 @@ class LLMService:
             character_updates: Sequence of ``(session_character_id, CharacterUpdateResponse)`` pairs.
         """
         with self.database.session() as session:
+            # Ordering invariant for future background transitions:
+            # 1. Persist SessionTurn and SessionDialogue using the pre-transition active
+            #    background IDs and validate backdrop/emotion markers against those active
+            #    backgrounds' allowed lists.
+            # 2. Apply character updates and any post-turn narrative/character background
+            #    transitions AFTER step 1, and clear current_backdrop/current_emotion if the
+            #    persisted marker is not allowed in the newly transitioned background.
             session_turn = self._push_story_creation_result(
                 session,
                 session_narrative_id,
@@ -718,7 +801,9 @@ class LLMService:
                 )
 
             session.flush()
-            return SessionTurnRetrieve.model_validate(session_turn)
+            session.expire(session_turn, ["background", "session_dialogues"])
+            loaded_turn = self._load_persisted_turn_for_retrieve(session, session_turn.id)
+            return SessionTurnRetrieve.model_validate(loaded_turn)
 
     def push_story_summary_result(
         self,
@@ -806,24 +891,37 @@ class LLMService:
             user_input: User action or prompt text for the turn.
             story_result: Validated story creation output from the LLM.
         """
-        session_narrative = session.get(SessionNarrative, session_narrative_id)
+        session_narrative = session.get(
+            SessionNarrative,
+            session_narrative_id,
+            options=[joinedload(SessionNarrative.background)],
+        )
         if session_narrative is None:
             raise ResourceNotFoundError(
                 resource="SessionNarrative",
                 resource_id=session_narrative_id,
             )
 
-        allowed_backdrops = list(session_narrative.available_backdrops)
+        if session_narrative.background_id is None or session_narrative.background is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} has no active background_id."
+            )
+
+        # Validate markers and record background_id against the pre-transition active
+        # background used to generate this turn before any post-turn transition is applied.
+        allowed_backdrops = list(session_narrative.background.available_backdrops)
         if allowed_backdrops:
             if story_result.backdrop not in allowed_backdrops:
                 raise InvalidOperationError(
                     f"Story backdrop {story_result.backdrop!r} is not in SessionNarrative "
-                    f"id={session_narrative.id} available_backdrops {allowed_backdrops}."
+                    f"id={session_narrative.id} active background id={session_narrative.background.id} "
+                    f"available_backdrops {allowed_backdrops}."
                 )
         elif story_result.backdrop is not None:
             raise InvalidOperationError(
                 f"Story backdrop {story_result.backdrop!r} is not allowed because "
-                f"SessionNarrative id={session_narrative.id} has no available_backdrops configured."
+                f"SessionNarrative id={session_narrative.id} active background "
+                f"id={session_narrative.background.id} has no available_backdrops configured."
             )
 
         next_turn_index = session.scalar(
@@ -837,6 +935,7 @@ class LLMService:
             event_summary=story_result.event_summary,
             backdrop=story_result.backdrop,
             session_narrative_id=session_narrative_id,
+            background_id=session_narrative.background_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
         session.add(session_turn)
@@ -844,12 +943,21 @@ class LLMService:
 
         for index, content in enumerate(story_result.contents):
             raw_speaker_id = (
-                content.speaker_id if isinstance(content, DialogueOutput) else None
+                content.speaker_id if isinstance(content, LLMDialogueOutput) else None
             )
             speaker = SessionDialogueService.validate_speaker(
                 session,
                 session_turn,
                 raw_speaker_id,
+            )
+            speaker_background_id = (
+                SessionDialogueService.resolve_speaker_background_id(
+                    session,
+                    speaker,
+                    None,
+                )
+                if speaker is not None
+                else None
             )
             dialogue_data = SessionDialogueCreate(
                 session_turn_id=session_turn.id,
@@ -857,25 +965,32 @@ class LLMService:
                 position=index,
                 kind=cast(DialogueType, cast(object, content.kind)),
                 speaker_id=raw_speaker_id,
-                emotion=content.emotion if isinstance(content, DialogueOutput) else None,
+                speaker_background_id=speaker_background_id,
+                emotion=content.emotion if isinstance(content, LLMDialogueOutput) else None,
             )
-            if isinstance(content, DialogueOutput) and speaker is not None:
+            if isinstance(content, LLMDialogueOutput) and speaker is not None:
                 if content.speaker_name != speaker.name:
                     raise InvalidOperationError(
                         f"Dialogue speaker_name {content.speaker_name!r} does not match "
                         f"SessionCharacter id={speaker.id} (expected {speaker.name!r})."
                     )
-                allowed_emotions = list(speaker.available_emotions)
+                if speaker.background is None:
+                    raise InvalidOperationError(
+                        f"SessionCharacter id={speaker.id} is missing its active background."
+                    )
+                allowed_emotions = list(speaker.background.available_emotions)
                 if allowed_emotions:
                     if content.emotion not in allowed_emotions:
                         raise InvalidOperationError(
                             f"Dialogue emotion {content.emotion!r} is not in SessionCharacter "
-                            f"id={speaker.id} available_emotions {allowed_emotions}."
+                            f"id={speaker.id} active background id={speaker.background.id} "
+                            f"available_emotions {allowed_emotions}."
                         )
                 elif content.emotion is not None:
                     raise InvalidOperationError(
                         f"Dialogue emotion {content.emotion!r} is not allowed because "
-                        f"SessionCharacter id={speaker.id} has no available_emotions configured."
+                        f"SessionCharacter id={speaker.id} active background "
+                        f"id={speaker.background.id} has no available_emotions configured."
                     )
                 if content.emotion is not None:
                     speaker.current_emotion = content.emotion

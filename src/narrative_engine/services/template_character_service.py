@@ -34,7 +34,6 @@ class TemplateCharacterService:
         template_narrative_id: int,
         name: str,
         initial_status: str,
-        available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Create and persist a character template without initial backgrounds.
 
@@ -46,15 +45,11 @@ class TemplateCharacterService:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             name: Character name (1-100 chars).
             initial_status: Starting character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
         """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
             name=name,
             initial_status=initial_status,
-            available_emotions=(
-                [] if available_emotions is None else list(available_emotions)
-            ),
         )
 
         template_character = TemplateCharacter(**data.model_dump())
@@ -82,6 +77,7 @@ class TemplateCharacterService:
         name: str,
         initial_background: str,
         initial_status: str,
+        initial_background_name: str = "default",
         available_emotions: list[str] | None = None,
     ) -> TemplateCharacterRetrieve:
         """Atomically create a character template along with its initial background state.
@@ -91,17 +87,23 @@ class TemplateCharacterService:
             name: Character name (1-100 chars).
             initial_background: Initial character background description (1-1000 chars).
             initial_status: Starting character state (<=500 chars).
-            available_emotions: Optional list of allowed character emotion/expression markers (each <=30 chars).
+            initial_background_name: Unique name for the initial character background state
+                (1-100 chars; defaults to ``"default"``).
+            available_emotions: Optional list of allowed character emotion/expression markers
+                for the initial background (each <=30 chars).
         """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
             name=name,
             initial_status=initial_status,
+        )
+        background_data = TemplateCharacterBackgroundBase(
+            name=initial_background_name,
+            background=initial_background,
             available_emotions=(
                 [] if available_emotions is None else list(available_emotions)
             ),
         )
-        background_data = TemplateCharacterBackgroundBase(background=initial_background)
 
         with self.database.session() as session:
             template_character = TemplateCharacter(**data.model_dump())
@@ -110,7 +112,9 @@ class TemplateCharacterService:
 
             background_row = TemplateCharacterBackground(
                 template_character_id=template_character.id,
+                name=background_data.name,
                 background=background_data.background,
+                available_emotions=list(background_data.available_emotions),
             )
             session.add(background_row)
             session.flush()
