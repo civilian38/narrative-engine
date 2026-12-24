@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for per-turn session character memories."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -23,6 +25,9 @@ class SessionCharacterMemoryCreate(SessionCharacterMemoryBase):
 
         Args:
             value: Resource ID value to validate.
+
+        Returns:
+            Validated positive integer resource ID.
         """
         if value <= 0:
             raise ValueError("Resource IDs must be positive integers.")
@@ -45,6 +50,9 @@ class SessionCharacterMemoryUpdate(BaseModel):
 
         Args:
             value: Memory text supplied to the update payload.
+
+        Returns:
+            Validated non-null memory string.
         """
         if value is None:
             raise ValueError("memory cannot be null.")

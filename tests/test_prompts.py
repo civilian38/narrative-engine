@@ -87,7 +87,7 @@ def _create_engine(tmp_path, monkeypatch, **kwargs) -> NarrativeEngine:
 
 
 def _seed_two_character_session(engine: NarrativeEngine):
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Mist Harbor",
         "A foggy northern port city.",
         "The lighthouse has been dark for three days.",
@@ -283,7 +283,7 @@ def test_story_prompt_localized_with_guidance_and_limits(
 
 
 def test_story_prompt_omits_memories_header_when_characters_have_no_memories(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -384,7 +384,7 @@ def test_prompts_compress_older_turns_to_event_summary_and_keep_recent_two_full(
 ):
     assert RECENT_FULL_TURNS_COUNT == 2
 
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -451,7 +451,7 @@ def test_prompts_compress_older_turns_to_event_summary_and_keep_recent_two_full(
 
 
 def test_older_turn_without_event_summary_falls_back_to_full_turn(engine):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -484,7 +484,7 @@ def test_older_turn_without_event_summary_falls_back_to_full_turn(engine):
 
 
 def test_character_update_prompt_raises_when_required_opinion_missing(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -793,7 +793,7 @@ def test_story_cutoff_index_and_pre_cutoff_story_summary_in_prompts(
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -921,7 +921,7 @@ def test_memory_cutoff_index_and_pre_cutoff_memory_summary_in_prompts(
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -1190,7 +1190,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -1281,7 +1281,7 @@ def test_find_target_story_cutoff_index_steps_up_to_target_ratio_and_respects_fl
 
 
 def test_find_target_story_cutoff_reflects_per_language_summary_length(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -1351,7 +1351,7 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Watchful")
@@ -1472,7 +1472,7 @@ def test_find_target_character_memory_cutoff_index_sparse_memories_and_floor(
 
 
 def test_find_target_cutoff_edge_cases_and_validation(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
     bob = engine.create_session_character(story.id, "Bob", "Guard", "Calm")
@@ -1524,7 +1524,7 @@ def test_character_memory_summary_prompt_includes_all_pairs_in_order_when_within
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(
         story.id,
@@ -1607,7 +1607,7 @@ def test_character_memory_summary_prompt_overflow_uses_existing_summary_and_maxi
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
 
@@ -1703,7 +1703,7 @@ def test_character_memory_summary_prompt_overflow_uses_existing_summary_and_maxi
 
 
 def test_character_memory_summary_prompt_overflow_without_usable_existing_summary(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -1773,7 +1773,7 @@ def test_character_memory_summary_prompt_overflow_without_usable_existing_summar
 
 
 def test_character_memory_summary_prompt_empty_event_summary_and_edge_cases(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Scout", "Calm")
 
@@ -1927,7 +1927,7 @@ def test_story_summary_prompt_preserves_dialogue_and_narration_in_order_when_wit
     engine,
     language,
 ):
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         "Mist Harbor",
         "A foggy port governed by rival merchant guilds.",
         "FUTURE_SITUATION_SHOULD_NOT_LEAK",
@@ -2030,7 +2030,7 @@ def test_story_summary_prompt_overflow_uses_existing_summary_and_maximizes_recen
     engine,
     language,
 ):
-    template = engine.create_template_narrative("Mist Harbor", "Foggy port.", "Dark night.")
+    template = engine.create_template_narrative_with_background("Mist Harbor", "Foggy port.", "Dark night.")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "Cartographer", "Alert")
 
@@ -2132,7 +2132,7 @@ def test_story_summary_prompt_overflow_uses_existing_summary_and_maximizes_recen
 
 
 def test_story_summary_prompt_overflow_without_usable_existing_summary(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
 
     for i in range(6):
@@ -2197,7 +2197,7 @@ def test_story_summary_prompt_overflow_without_usable_existing_summary(engine):
 
 
 def test_story_summary_prompt_empty_dialogue_fallback_and_edge_cases(engine):
-    template = engine.create_template_narrative("World", "Desc", "Start")
+    template = engine.create_template_narrative_with_background("World", "Desc", "Start")
     story = engine.create_session_narrative(template.id)
 
     # Turn 0 has no dialogues, non-empty event_summary -> falls back to event_summary.

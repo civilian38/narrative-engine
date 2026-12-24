@@ -20,6 +20,8 @@ from narrative_engine.config import (
 )
 from narrative_engine.domain.schemas.llm_io import (
     DialogueOutput,
+    LLMDialogueOutput,
+    LLMStoryContentItem,
     NarrationOutput,
     StoryContentItem,
     StoryCreationResponse,
@@ -27,6 +29,8 @@ from narrative_engine.domain.schemas.llm_io import (
 from narrative_engine.exceptions import InvalidOperationError
 from narrative_engine.prompts.base import PromptPack
 from narrative_engine.prompts.inputs import (
+    BackgroundTransitionCandidateInput,
+    CharacterBackgroundTransitionPromptInput,
     CharacterIdentityInput,
     CharacterMemoryInput,
     CharacterMemorySummaryInput,
@@ -34,6 +38,7 @@ from narrative_engine.prompts.inputs import (
     CharacterPromptInput,
     CharacterUpdatePromptInput,
     DialogueInput,
+    NarrativeBackgroundTransitionPromptInput,
     NarrativeContextInput,
     StoryPromptInput,
     StorySummaryInput,
@@ -72,6 +77,9 @@ class PromptBuilder:
         Args:
             name: Character display name shown in prompts.
             character_id: Unique character identifier used to build ``name(id:N)``.
+
+        Returns:
+            Formatted ``"name(id:N)"`` identifier string.
         """
         return f"{name}(id:{character_id})"
 
@@ -89,6 +97,9 @@ class PromptBuilder:
             exclude_ids: Optional character IDs to omit from the output; when ``None``,
                 all characters are included. Typically used to exclude the target
                 character from ``allowed_ids`` in character-update prompts.
+
+        Returns:
+            List of formatted ``"name(id:N)"`` strings.
         """
         excluded = set(exclude_ids or ())
         return [
@@ -103,6 +114,9 @@ class PromptBuilder:
         Args:
             narrative: Narrative context snapshot containing ``title``,
                 ``world_description``, ``situation``, and optional ``current_backdrop``.
+
+        Returns:
+            Rendered world header, description, situation, and optional backdrop lines.
         """
         pack = self.prompt_pack
         lines = [
@@ -119,7 +133,9 @@ class PromptBuilder:
 
         Args:
             narrative: Narrative context snapshot carrying an optional ``user_note``.
-                Returns ``None`` if ``user_note`` is empty or whitespace-only.
+
+        Returns:
+            Rendered user-note section, or ``None`` if ``user_note`` is empty or whitespace-only.
         """
         note = narrative.user_note
         if not note or not note.strip():
@@ -132,6 +148,9 @@ class PromptBuilder:
         Args:
             opinion: Directed opinion held by the current character toward another
                 character (``character_id``, ``character_name``, ``opinion``).
+
+        Returns:
+            Localized outgoing opinion line.
         """
         name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_to_someone_template.format(
@@ -145,6 +164,9 @@ class PromptBuilder:
         Args:
             opinion: Directed opinion held by another character (``character_id``,
                 ``character_name``) toward the current character.
+
+        Returns:
+            Localized incoming opinion line.
         """
         name_id = self.format_name_id(opinion.character_name, opinion.character_id)
         return self.prompt_pack.opinion_from_someone_template.format(
@@ -157,6 +179,9 @@ class PromptBuilder:
 
         Args:
             memory: Single character memory entry anchored to ``turn_index``.
+
+        Returns:
+            Localized turn-memory entry line.
         """
         return self.prompt_pack.memory_entry_template.format(
             turn_index=memory.turn_index,
@@ -170,6 +195,9 @@ class PromptBuilder:
             pair: Turn-aligned pair of objective ``event_summary`` (falling back to
                 formatted ``dialogues`` or a localized placeholder when empty) and
                 the character's subjective ``memory``.
+
+        Returns:
+            Rendered turn-memory pair block for compaction prompts.
         """
         event_summary = (pair.event_summary or "").strip()
         if not event_summary:
@@ -212,6 +240,14 @@ class PromptBuilder:
                 include. ``0`` suppresses the entire memory section, positive values
                 keep only the last ``N`` entries, and negative values (default ``-1``)
                 include all post-cutoff memories.
+            include_allowed_emotions: Whether to append the character's allowed emotion
+                marker list (or localized none-configured placeholder). Defaults to ``False``.
+
+        Returns:
+            Rendered multi-line character profile block.
+
+        Raises:
+            InvalidOperationError: If any requested outgoing or incoming opinion ID is missing.
         """
         pack = self.prompt_pack
         name_id = self.format_name_id(character.name, character.id)
@@ -307,7 +343,13 @@ class PromptBuilder:
         Args:
             dialogue: Persisted narration (``Narration``) or spoken dialogue
                 (``Dialogue``) entry. Spoken dialogue requires both ``speaker_id``
-                and ``speaker_name``, raising ``InvalidOperationError`` if missing.
+                and ``speaker_name``.
+
+        Returns:
+            Formatted narration or dialogue line.
+
+        Raises:
+            InvalidOperationError: If a ``Dialogue`` entry is missing ``speaker_id`` or ``speaker_name``.
         """
         pack = self.prompt_pack
         if dialogue.kind == "Narration":
@@ -323,16 +365,21 @@ class PromptBuilder:
             content=dialogue.content,
         )
 
-    def format_story_content_item(self, item: StoryContentItem) -> str:
+    def format_story_content_item(self, item: StoryContentItem | LLMStoryContentItem) -> str:
         """Render an unpersisted streamed narration or dialogue output item.
 
         Args:
-            item: Unpersisted LLM story output item (``DialogueOutput`` or
-                ``NarrationOutput``). Raises ``InvalidOperationError`` for
-                unsupported types.
+            item: Unpersisted LLM story output item (``DialogueOutput``,
+                ``LLMDialogueOutput``, or ``NarrationOutput``).
+
+        Returns:
+            Formatted narration or dialogue line.
+
+        Raises:
+            InvalidOperationError: If ``item`` is not a supported story content type.
         """
         pack = self.prompt_pack
-        if isinstance(item, DialogueOutput):
+        if isinstance(item, LLMDialogueOutput):
             name_id = self.format_name_id(item.speaker_name, item.speaker_id)
             return pack.dialogue_entry_template.format(
                 name_id=name_id,
@@ -352,6 +399,9 @@ class PromptBuilder:
                 and ordered ``dialogues``.
             include_user_input: Whether to include the turn's raw ``user_input``
                 directly beneath the turn header. Defaults to ``False``.
+
+        Returns:
+            Rendered turn header and dialogue block.
         """
         pack = self.prompt_pack
         result = [pack.turn_header_template.format(turn_index=turn.turn_index)]
@@ -371,6 +421,9 @@ class PromptBuilder:
             turn: Persisted turn snapshot to render concisely via ``event_summary``.
                 Falls back to ``format_turn(turn, include_user_input=False)`` when
                 ``event_summary`` is blank.
+
+        Returns:
+            Rendered turn summary line or full turn fallback block.
         """
         summary = (turn.event_summary or "").strip()
         if not summary:
@@ -387,6 +440,9 @@ class PromptBuilder:
             turn: Persisted turn snapshot containing ``turn_index``, ordered
                 ``dialogues`` (preferred verbatim representation), and an optional
                 ``event_summary`` used only as fallback when ``dialogues`` is empty.
+
+        Returns:
+            Rendered turn block for story compaction prompts.
         """
         if turn.dialogues:
             return self.format_turn(turn, include_user_input=False)
@@ -430,6 +486,10 @@ class PromptBuilder:
                 ``pre_cutoff_summary`` and only turns at or after the cutoff remain active.
             pre_cutoff_summary: Cumulative summary replacing pre-cutoff turns when
                 ``cutoff_index > 0``. Omitted if ``None`` or whitespace-only.
+
+        Returns:
+            Rendered story history text combining optional pre-cutoff summary,
+            summarized earlier turns, and verbatim recent turns.
         """
         pack = self.prompt_pack
         parts: list[str] = []
@@ -501,6 +561,9 @@ class PromptBuilder:
                 (world setting, situation, user note, turns, cutoff summary) and all
                 participating characters.
             user_input: User's action or direction text driving the next story turn.
+
+        Returns:
+            Tuple of ``(allowed_ids, prompt)``.
         """
         pack = self.prompt_pack
         narrative = story_input.narrative
@@ -575,6 +638,9 @@ class PromptBuilder:
             story_result: Newly generated story output for the current turn
                 (``contents``). Appended after prior history as the current-turn
                 section to inform status, memory, and opinion updates.
+
+        Returns:
+            Tuple of ``(allowed_target_ids, prompt)``.
         """
         pack = self.prompt_pack
         narrative = update_input.narrative
@@ -644,6 +710,211 @@ class PromptBuilder:
         )
         return other_character_ids, "\n\n".join(sections)
 
+    def _build_background_transition_shared_sections(
+        self,
+        narrative: NarrativeContextInput,
+        story_result: StoryCreationResponse,
+    ) -> list[str]:
+        """Build the shared prefix sections reused by narrative and character transition prompts.
+
+        Args:
+            narrative: Current narrative context snapshot.
+            story_result: Newly generated story output for the current turn.
+
+        Returns:
+            Ordered list of shared prompt section strings.
+        """
+        pack = self.prompt_pack
+        history_parts: list[str] = []
+        prior_history = self.format_story_history(
+            narrative.turns,
+            cutoff_index=narrative.story_cutoff_index,
+            pre_cutoff_summary=narrative.pre_cutoff_story_summary,
+        )
+        if prior_history:
+            history_parts.append(prior_history)
+
+        current_turn_lines = [
+            self.format_story_content_item(content)
+            for content in story_result.contents
+        ]
+        current_turn_block = [pack.background_transition_current_turn_header]
+        if current_turn_lines:
+            current_turn_block.append("\n".join(current_turn_lines))
+        current_turn_block.append(
+            f"{pack.background_transition_turn_event_summary_label}: {story_result.event_summary}"
+        )
+        current_turn_block.append(
+            f"{pack.background_transition_new_world_situation_label}: {story_result.new_world_situation}"
+        )
+        history_parts.append("\n".join(current_turn_block))
+        history_text = "\n\n".join(history_parts) or pack.no_previous_story
+
+        sections = [
+            pack.background_transition_intro,
+            self.format_narrative(narrative),
+        ]
+        user_note_section = self.format_user_note(narrative)
+        if user_note_section is not None:
+            sections.append(user_note_section)
+        sections.append(f"{pack.background_transition_history_header}\n{history_text}")
+        return sections
+
+    def _format_background_transition_candidates(
+        self,
+        candidates: Sequence[BackgroundTransitionCandidateInput],
+    ) -> tuple[dict[int, str], str, str]:
+        """Format transition candidates (name, ID, and condition only) and return allowed target map.
+
+        Args:
+            candidates: Non-empty sequence of outgoing :class:`BackgroundTransitionCandidateInput` items.
+
+        Returns:
+            Tuple of ``(allowed_targets, candidates_section, allowed_targets_line)``.
+
+        Raises:
+            InvalidOperationError: If ``candidates`` is empty or contains duplicate target IDs.
+        """
+        if not candidates:
+            raise InvalidOperationError(
+                "At least one background transition candidate is required to build a transition prompt."
+            )
+
+        pack = self.prompt_pack
+        allowed_targets: dict[int, str] = {}
+        candidate_lines: list[str] = []
+        allowed_pairs: list[str] = []
+
+        for candidate in candidates:
+            if candidate.target_background_id in allowed_targets:
+                raise InvalidOperationError(
+                    f"Duplicate transition candidate target_background_id={candidate.target_background_id}."
+                )
+            allowed_targets[candidate.target_background_id] = candidate.target_background_name
+            name_id = self.format_name_id(
+                candidate.target_background_name,
+                candidate.target_background_id,
+            )
+            allowed_pairs.append(name_id)
+            candidate_lines.append(
+                pack.background_transition_candidate_template.format(
+                    target_name_id=name_id,
+                    condition=candidate.condition,
+                )
+            )
+
+        candidates_section = (
+            f"{pack.background_transition_candidates_header}\n"
+            + "\n".join(candidate_lines)
+        )
+        allowed_targets_line = (
+            f"{pack.background_transition_allowed_targets_label}: {'|'.join(allowed_pairs)}"
+        )
+        return allowed_targets, candidates_section, allowed_targets_line
+
+    def build_narrative_background_transition_prompt(
+        self,
+        transition_input: NarrativeBackgroundTransitionPromptInput,
+        story_result: StoryCreationResponse,
+    ) -> tuple[dict[int, str], str]:
+        """Build a narrative background transition prompt and return ``(allowed_targets, prompt)``.
+
+        Shares the exact top-level world/history/latest-turn prefix with character transition
+        prompts for KV prefix cache reuse, and exposes only candidate ``id``, ``name``, and
+        ``condition`` (omitting target background descriptions).
+
+        Args:
+            transition_input: Narrative background transition snapshot with outgoing candidates.
+            story_result: Newly generated story output for the current turn.
+
+        Returns:
+            Tuple of ``(allowed_targets, prompt)``, where ``allowed_targets`` maps
+            permitted target background IDs to their names.
+        """
+        pack = self.prompt_pack
+        allowed_targets, candidates_section, allowed_targets_line = (
+            self._format_background_transition_candidates(transition_input.candidates)
+        )
+
+        sections = self._build_background_transition_shared_sections(
+            transition_input.narrative,
+            story_result,
+        )
+        sections.extend(
+            [
+                "\n".join(
+                    [
+                        pack.narrative_transition_target_header,
+                        f"{pack.background_transition_current_name_label}: {transition_input.current_background_name}",
+                    ]
+                ),
+                candidates_section,
+                pack.background_transition_output_instructions,
+                allowed_targets_line,
+            ]
+        )
+        return allowed_targets, "\n\n".join(sections)
+
+    def build_character_background_transition_prompt(
+        self,
+        transition_input: CharacterBackgroundTransitionPromptInput,
+        story_result: StoryCreationResponse,
+    ) -> tuple[dict[int, str], str]:
+        """Build a character background transition prompt and return ``(allowed_targets, prompt)``.
+
+        Shares the exact top-level world/history/latest-turn prefix with narrative and sibling
+        character transition prompts for KV prefix cache reuse, then appends the target
+        character's post-update state and outgoing transition candidates (``id``, ``name``,
+        ``condition`` only).
+
+        Args:
+            transition_input: Character background transition snapshot with post-update character
+                state and outgoing candidates.
+            story_result: Newly generated story output for the current turn.
+
+        Returns:
+            Tuple of ``(allowed_targets, prompt)``, where ``allowed_targets`` maps
+            permitted target background IDs to their names.
+        """
+        pack = self.prompt_pack
+        character = transition_input.character
+        allowed_targets, candidates_section, allowed_targets_line = (
+            self._format_background_transition_candidates(transition_input.candidates)
+        )
+
+        opinion_to_ids = (
+            [opinion.character_id for opinion in character.opinions_to_others]
+            if character.opinions_to_others
+            else None
+        )
+        character_text = self.format_character(
+            character,
+            opinion_to_ids=opinion_to_ids,
+            opinion_from_ids=None,
+            enable_history=True,
+        )
+
+        sections = self._build_background_transition_shared_sections(
+            transition_input.narrative,
+            story_result,
+        )
+        sections.extend(
+            [
+                "\n".join(
+                    [
+                        pack.character_transition_target_header,
+                        f"{pack.background_transition_current_name_label}: {transition_input.current_background_name}",
+                        character_text,
+                    ]
+                ),
+                pack.character_transition_perspective_rule,
+                candidates_section,
+                pack.background_transition_output_instructions,
+                allowed_targets_line,
+            ]
+        )
+        return allowed_targets, "\n\n".join(sections)
+
     def build_story_summary_prompt(
         self,
         summary_input: StorySummaryInput,
@@ -676,6 +947,9 @@ class PromptBuilder:
                 ``max_prompt_tokens = n_ctx - max_output_tokens - safety_margin``.
             max_output_tokens: Output tokens reserved for the generated summary,
                 subtracted from the available prompt token budget.
+
+        Returns:
+            Assembled story compaction prompt string fitting within the context budget.
 
         Raises:
             ValueError: If numeric arguments are invalid.
@@ -770,6 +1044,9 @@ class PromptBuilder:
                     ``pre_cutoff_story_summary`` section in the prompt.
                 selected_turn_texts: Pre-formatted turn blocks to embed
                     in the prompt body.
+
+            Returns:
+                Joined candidate story summary prompt string.
             """
             sections = [intro_section, world_section]
             if include_existing_summary and existing_summary_section is not None:
@@ -882,6 +1159,9 @@ class PromptBuilder:
             max_output_tokens: Output tokens reserved for the generated summary,
                 subtracted from the available prompt token budget.
 
+        Returns:
+            Assembled character memory compaction prompt string fitting within the context budget.
+
         Raises:
             ValueError: If numeric arguments are invalid.
             InvalidOperationError: If there are no memories/summary up through
@@ -979,6 +1259,9 @@ class PromptBuilder:
                     ``pre_cutoff_memory_summary`` section in the prompt.
                 selected_pair_texts: Pre-formatted turn/memory pair blocks to embed
                     in the prompt body.
+
+            Returns:
+                Joined candidate character memory summary prompt string.
             """
             sections = [intro_section, character_section]
             if include_existing_summary and existing_summary_section is not None:
@@ -1064,6 +1347,9 @@ class PromptBuilder:
         Args:
             error_summary: Concise description of the schema or validation failure
                 injected into the retry feedback template.
+
+        Returns:
+            Localized validation retry feedback string.
         """
         return self.prompt_pack.validation_retry_feedback_template.format(
             error_summary=error_summary
@@ -1076,6 +1362,12 @@ class PromptBuilder:
         Args:
             n_ctx: Total model context window size (positive integer) used to compute
                 ``max(CONTEXT_SAFETY_MARGIN_MIN_TOKENS, int(n_ctx * CONTEXT_SAFETY_MARGIN_RATIO))``.
+
+        Returns:
+            Reserved safety-margin token count.
+
+        Raises:
+            ValueError: If ``n_ctx`` is not a positive integer.
         """
         if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
             raise ValueError("n_ctx must be a positive integer.")
@@ -1090,7 +1382,10 @@ class PromptBuilder:
         Args:
             max_length: Exact character length of the synthetic summary placeholder
                 used during cutoff search to conservatively estimate worst-case
-                summary token size. Returns ``""`` when ``<= 0``.
+                summary token size.
+
+        Returns:
+            Localized placeholder string of length ``max_length`` (or ``""`` when ``<= 0``).
         """
         if max_length <= 0:
             return ""
@@ -1136,6 +1431,9 @@ class PromptBuilder:
                 input or story content (non-negative integer).
             min_verbatim_count: Minimum number of recent turns or memories preserved
                 verbatim during cutoff search (non-negative integer).
+
+        Raises:
+            ValueError: If any numeric budget argument is out of range or boolean.
         """
         if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
             raise ValueError("n_ctx must be a positive integer.")
@@ -1187,6 +1485,12 @@ class PromptBuilder:
             pre_cutoff_story_summary: Optional override for
                 ``story_input.narrative.pre_cutoff_story_summary``. Defaults to
                 ``_UNSET`` (keep existing value); pass ``None`` or a string to override.
+
+        Returns:
+            Token count returned by ``token_counter``.
+
+        Raises:
+            ValueError: If ``story_cutoff_index`` is negative or boolean.
         """
         effective_input = story_input
         if story_cutoff_index is not None or not isinstance(
@@ -1244,6 +1548,12 @@ class PromptBuilder:
             pre_cutoff_memory_summary: Optional override for
                 ``update_input.character.pre_cutoff_memory_summary``. Defaults to
                 ``_UNSET`` (keep existing); pass ``None`` or a string to override.
+
+        Returns:
+            Token count returned by ``token_counter``.
+
+        Raises:
+            ValueError: If ``story_cutoff_index`` or ``memory_cutoff_index`` is negative or boolean.
         """
         effective_narrative = update_input.narrative
         if story_cutoff_index is not None or not isinstance(
@@ -1347,6 +1657,9 @@ class PromptBuilder:
                 Keeps the snapshot's existing cutoff when ``None``.
             pre_cutoff_story_summary: Optional simulated pre-cutoff story summary
                 override. Defaults to ``_UNSET`` (keep existing).
+
+        Returns:
+            Total projected next-turn story token usage.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -1407,6 +1720,9 @@ class PromptBuilder:
                 override. Keeps the existing value when ``None``.
             pre_cutoff_memory_summary: Optional simulated pre-cutoff character memory
                 summary override. Defaults to ``_UNSET`` (keep existing).
+
+        Returns:
+            Total projected next-turn character-update token usage.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=1.0,
@@ -1461,6 +1777,10 @@ class PromptBuilder:
             min_verbatim_turns: Minimum number of most-recent turns that must remain
                 uncompacted even if the target ratio cannot be reached. ``0`` allows
                 compacting all turns.
+
+        Returns:
+            Smallest ``story_cutoff_index`` achieving the target context ratio, or the
+            highest cutoff permitted by ``min_verbatim_turns``.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,
@@ -1561,6 +1881,10 @@ class PromptBuilder:
             min_verbatim_memories: Minimum number of most-recent memories that must
                 remain uncompacted even if the target ratio cannot be reached. ``0``
                 allows compacting all memories.
+
+        Returns:
+            Smallest ``memory_cutoff_index`` achieving the target context ratio, or the
+            highest cutoff permitted by ``min_verbatim_memories``.
         """
         self._validate_compaction_budget_args(
             target_context_ratio=target_context_ratio,

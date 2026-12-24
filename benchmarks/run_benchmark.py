@@ -774,17 +774,17 @@ def seed_scenario_pack(
 
     started_at = time.perf_counter()
 
-    template = engine.create_template_narrative(
+    template = engine.create_template_narrative_with_background(
         name=pack.title,
-        world_description=pack.world_description,
+        initial_background=pack.world_description,
         initial_situation=pack.initial_situation,
         template_description=pack.template_description,
     )
     for char in pack.characters:
-        engine.create_template_character(
+        engine.create_template_character_with_background(
             template_narrative_id=template.id,
             name=char.name,
-            background_description=char.background_description,
+            initial_background=char.background_description,
             initial_status=char.initial_status,
         )
 

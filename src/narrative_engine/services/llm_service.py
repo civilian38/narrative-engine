@@ -1,8 +1,11 @@
+"""Prompt-snapshot loading, context-budget search, and atomic LLM result persistence."""
+
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import cast
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import raiseload, selectinload
+from sqlalchemy.orm import joinedload, raiseload, selectinload
 
 from narrative_engine.config import (
     CHARACTER_UPDATE_MAX_TOKENS_CAP,
@@ -16,16 +19,20 @@ from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
+    SessionCharacterBackground,
+    SessionCharacterBackgroundTransition,
     SessionCharacterMemory,
     SessionCharacterOpinion,
     SessionDialogue,
     SessionNarrative,
+    SessionNarrativeBackground,
+    SessionNarrativeBackgroundTransition,
     SessionTurn,
 )
 from narrative_engine.domain.schemas.llm_io import (
     CharacterMemorySummaryResponse,
     CharacterUpdateResponse,
-    DialogueOutput,
+    LLMDialogueOutput,
     StoryCreationResponse,
     StorySummaryResponse,
 )
@@ -37,6 +44,8 @@ from narrative_engine.domain.schemas.session_dialogue import SessionDialogueCrea
 from narrative_engine.domain.schemas.session_turn import SessionTurnCreate, SessionTurnRetrieve
 from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
 from narrative_engine.prompts import (
+    BackgroundTransitionCandidateInput,
+    CharacterBackgroundTransitionPromptInput,
     CharacterIdentityInput,
     CharacterMemoryInput,
     CharacterMemorySummaryInput,
@@ -45,6 +54,7 @@ from narrative_engine.prompts import (
     CharacterUpdatePromptInput,
     DialogueInput,
     DialogueKind,
+    NarrativeBackgroundTransitionPromptInput,
     NarrativeContextInput,
     PromptBuilder,
     PromptPack,
@@ -56,6 +66,15 @@ from narrative_engine.prompts import (
     resolve_prompt_pack,
 )
 from narrative_engine.services.session_dialogue_service import SessionDialogueService
+
+
+@dataclass(frozen=True, slots=True)
+class StoryStreamBackgroundMetadata:
+    """Active narrative and character background identity captured from one prompt snapshot."""
+
+    narrative_background_id: int
+    narrative_background_name: str
+    character_backgrounds: dict[int, tuple[int, str]]
 
 
 class LLMService:
@@ -90,6 +109,7 @@ class LLMService:
         allowed_character_names: Mapping[int, str] | None = None,
         allowed_backdrops: Sequence[str] | None = None,
         allowed_character_emotions: Mapping[int, Sequence[str]] | None = None,
+        allowed_target_backgrounds: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
         """Build a Pydantic validation context dictionary for LLM output schemas.
 
@@ -101,6 +121,11 @@ class LLMService:
             allowed_backdrops: Optional sequence of permitted scene backdrop markers.
             allowed_character_emotions: Optional ``{character_id: allowed_emotions}`` map
                 used to validate speaker emotion markers per character.
+            allowed_target_backgrounds: Optional ``{background_id: background_name}`` map
+                used to validate background transition decisions.
+
+        Returns:
+            Validation context dictionary for Pydantic, or ``None`` if all arguments are ``None``.
         """
         if (
             allowed_ids is None
@@ -108,6 +133,7 @@ class LLMService:
             and allowed_character_names is None
             and allowed_backdrops is None
             and allowed_character_emotions is None
+            and allowed_target_backgrounds is None
         ):
             return None
 
@@ -135,6 +161,11 @@ class LLMService:
                 for character_id, emotions in allowed_character_emotions.items()
                 if allowed_id_set is None or character_id in allowed_id_set
             }
+        if allowed_target_backgrounds is not None:
+            context["allowed_target_backgrounds"] = {
+                int(bg_id): str(bg_name)
+                for bg_id, bg_name in allowed_target_backgrounds.items()
+            }
         if prompt_pack is not None:
             context.update(
                 {
@@ -156,6 +187,7 @@ class LLMService:
         allowed_character_names: Mapping[int, str] | None = None,
         allowed_backdrops: Sequence[str] | None = None,
         allowed_character_emotions: Mapping[int, Sequence[str]] | None = None,
+        allowed_target_backgrounds: Mapping[int, str] | None = None,
     ) -> dict[str, object] | None:
         """Build Pydantic validation context using this service's active prompt pack.
 
@@ -164,6 +196,10 @@ class LLMService:
             allowed_character_names: Optional ``{character_id: character_name}`` mapping.
             allowed_backdrops: Optional sequence of permitted scene backdrop markers.
             allowed_character_emotions: Optional ``{character_id: allowed_emotions}`` mapping.
+            allowed_target_backgrounds: Optional ``{background_id: background_name}`` mapping.
+
+        Returns:
+            Validation context dictionary for Pydantic, or ``None`` if empty.
         """
         return self.create_validation_context(
             allowed_ids,
@@ -171,6 +207,7 @@ class LLMService:
             allowed_character_names=allowed_character_names,
             allowed_backdrops=allowed_backdrops,
             allowed_character_emotions=allowed_character_emotions,
+            allowed_target_backgrounds=allowed_target_backgrounds,
         )
 
     @staticmethod
@@ -179,6 +216,12 @@ class LLMService:
 
         Args:
             session_dialogue: Loaded ``SessionDialogue`` instance (with ``speaker`` if dialogue).
+
+        Returns:
+            Immutable :class:`DialogueInput` DTO.
+
+        Raises:
+            InvalidOperationError: If a ``Dialogue`` row is missing its ``speaker``.
         """
         kind = cast(DialogueKind, session_dialogue.kind.value)
         if session_dialogue.kind == DialogueType.Narration:
@@ -202,6 +245,9 @@ class LLMService:
 
         Args:
             session_turn: Loaded ``SessionTurn`` instance with eager-loaded dialogues.
+
+        Returns:
+            Immutable :class:`TurnInput` DTO.
         """
         return TurnInput(
             turn_index=session_turn.turn_index,
@@ -222,15 +268,33 @@ class LLMService:
         """Convert a :class:`SessionNarrative` ORM row into a :class:`NarrativeContextInput` DTO.
 
         Args:
-            session_narrative: Loaded ``SessionNarrative`` instance with eager-loaded turns.
+            session_narrative: Loaded ``SessionNarrative`` instance with eager-loaded background and turns.
+
+        Returns:
+            Immutable :class:`NarrativeContextInput` DTO.
+
+        Raises:
+            InvalidOperationError: If the session narrative has no active ``background``.
         """
+        if session_narrative.background is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} is missing its active background."
+            )
+        available_backdrops = tuple(session_narrative.background.available_backdrops)
+        current_backdrop = (
+            session_narrative.current_backdrop
+            if session_narrative.current_backdrop in available_backdrops
+            else None
+        )
         return NarrativeContextInput(
             title=session_narrative.title,
-            world_description=session_narrative.world_description,
+            world_description=session_narrative.background.background,
             situation=session_narrative.situation,
             user_note=session_narrative.user_note,
-            available_backdrops=tuple(session_narrative.available_backdrops),
-            current_backdrop=session_narrative.current_backdrop,
+            background_id=session_narrative.background.id,
+            background_name=session_narrative.background.name,
+            available_backdrops=available_backdrops,
+            current_backdrop=current_backdrop,
             story_cutoff_index=session_narrative.story_cutoff_index,
             pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
             turns=tuple(
@@ -251,6 +315,12 @@ class LLMService:
             session_character: Loaded ``SessionCharacter`` instance with eager-loaded opinions
                 (and memories when ``include_memories=True``).
             include_memories: Whether to populate ``memories`` on the returned DTO.
+
+        Returns:
+            Immutable :class:`CharacterPromptInput` DTO.
+
+        Raises:
+            InvalidOperationError: If the session character has no active ``background``.
         """
         memories = (
             tuple(
@@ -271,13 +341,25 @@ class LLMService:
             )
             for opinion_record in session_character.opinions_to_others
         )
+        if session_character.background is None:
+            raise InvalidOperationError(
+                f"SessionCharacter id={session_character.id} is missing its active background."
+            )
+        available_emotions = tuple(session_character.background.available_emotions)
+        current_emotion = (
+            session_character.current_emotion
+            if session_character.current_emotion in available_emotions
+            else None
+        )
         return CharacterPromptInput(
             id=session_character.id,
             name=session_character.name,
-            background_description=session_character.background_description,
+            background_description=session_character.background.background,
             status=session_character.status,
-            available_emotions=tuple(session_character.available_emotions),
-            current_emotion=session_character.current_emotion,
+            background_id=session_character.background.id,
+            background_name=session_character.background.name,
+            available_emotions=available_emotions,
+            current_emotion=current_emotion,
             memory_cutoff_index=session_character.memory_cutoff_index,
             pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
             memories=memories,
@@ -292,13 +374,22 @@ class LLMService:
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            Immutable :class:`StoryPromptInput` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If the narrative or a character lacks an active background.
         """
         with self.database.session() as session:
             session_narrative = session.get(
                 SessionNarrative,
                 session_narrative_id,
                 options=[
+                    joinedload(SessionNarrative.background).raiseload("*"),
                     selectinload(SessionNarrative.session_characters).options(
+                        joinedload(SessionCharacter.background).raiseload("*"),
                         selectinload(SessionCharacter.opinions_to_others).options(
                             selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
                             raiseload("*"),
@@ -337,12 +428,20 @@ class LLMService:
 
         Args:
             session_character_id: Primary key of the target ``SessionCharacter``.
+
+        Returns:
+            Immutable :class:`CharacterUpdatePromptInput` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: If the character or narrative lacks an active background.
         """
         with self.database.session() as session:
             session_character = session.get(
                 SessionCharacter,
                 session_character_id,
                 options=[
+                    joinedload(SessionCharacter.background).raiseload("*"),
                     selectinload(SessionCharacter.opinions_to_others).options(
                         selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
                         raiseload("*"),
@@ -352,6 +451,7 @@ class LLMService:
                         raiseload("*"),
                     ),
                     selectinload(SessionCharacter.session_narrative).options(
+                        joinedload(SessionNarrative.background).raiseload("*"),
                         selectinload(SessionNarrative.session_characters).raiseload("*"),
                         selectinload(SessionNarrative.session_turns).options(
                             selectinload(SessionTurn.session_dialogues).options(
@@ -383,6 +483,280 @@ class LLMService:
                 other_characters=other_characters,
             )
 
+    def load_narrative_transition_prompt_input(
+        self,
+        session_narrative_id: int,
+    ) -> NarrativeBackgroundTransitionPromptInput | None:
+        """Load an immutable narrative transition snapshot, or ``None`` if no outgoing transitions exist.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            :class:`NarrativeBackgroundTransitionPromptInput` snapshot, or ``None`` when
+            the active background has no outgoing transitions.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If the narrative has no active ``background``.
+        """
+        with self.database.session() as session:
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+                options=[
+                    joinedload(SessionNarrative.background).options(
+                        selectinload(SessionNarrativeBackground.outgoing_transitions).options(
+                            joinedload(SessionNarrativeBackgroundTransition.to_background).raiseload("*"),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionNarrative.session_turns).options(
+                        selectinload(SessionTurn.session_dialogues).options(
+                            selectinload(SessionDialogue.speaker).raiseload("*"),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    raiseload("*"),
+                ],
+            )
+            if session_narrative is None:
+                raise ResourceNotFoundError(
+                    resource="SessionNarrative",
+                    resource_id=session_narrative_id,
+                )
+            if session_narrative.background is None:
+                raise InvalidOperationError(
+                    f"SessionNarrative id={session_narrative.id} is missing its active background."
+                )
+
+            outgoing = session_narrative.background.outgoing_transitions
+            if not outgoing:
+                return None
+
+            candidates = tuple(
+                BackgroundTransitionCandidateInput(
+                    target_background_id=transition.to_background_id,
+                    target_background_name=transition.to_background.name,
+                    condition=transition.condition,
+                )
+                for transition in outgoing
+            )
+            return NarrativeBackgroundTransitionPromptInput(
+                narrative=self._to_narrative_context_input(session_narrative),
+                current_background_name=session_narrative.background.name,
+                candidates=candidates,
+            )
+
+    def load_character_transition_prompt_input(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+        update_result: CharacterUpdateResponse,
+    ) -> CharacterBackgroundTransitionPromptInput | None:
+        """Load an immutable character transition snapshot with in-memory turn updates merged.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            story_result: Newly generated story output for the current turn.
+            update_result: Newly generated character update output for the current turn.
+
+        Returns:
+            :class:`CharacterBackgroundTransitionPromptInput` snapshot, or ``None`` when
+            the character's active background has no outgoing transitions.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: If the character or narrative has no active ``background``.
+        """
+        with self.database.session() as session:
+            session_character = session.get(
+                SessionCharacter,
+                session_character_id,
+                options=[
+                    joinedload(SessionCharacter.background).options(
+                        selectinload(SessionCharacterBackground.outgoing_transitions).options(
+                            joinedload(SessionCharacterBackgroundTransition.to_background).raiseload("*"),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionCharacter.opinions_to_others).options(
+                        selectinload(SessionCharacterOpinion.to_character).raiseload("*"),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionCharacter.session_character_memories).options(
+                        selectinload(SessionCharacterMemory.session_turn).raiseload("*"),
+                        raiseload("*"),
+                    ),
+                    selectinload(SessionCharacter.session_narrative).options(
+                        joinedload(SessionNarrative.background).raiseload("*"),
+                        selectinload(SessionNarrative.session_characters).raiseload("*"),
+                        selectinload(SessionNarrative.session_turns).options(
+                            selectinload(SessionTurn.session_dialogues).options(
+                                selectinload(SessionDialogue.speaker).raiseload("*"),
+                                raiseload("*"),
+                            ),
+                            raiseload("*"),
+                        ),
+                        raiseload("*"),
+                    ),
+                    raiseload("*"),
+                ],
+            )
+            if session_character is None:
+                raise ResourceNotFoundError(
+                    resource="SessionCharacter",
+                    resource_id=session_character_id,
+                )
+            if session_character.background is None:
+                raise InvalidOperationError(
+                    f"SessionCharacter id={session_character.id} is missing its active background."
+                )
+
+            outgoing = session_character.background.outgoing_transitions
+            if not outgoing:
+                return None
+
+            session_narrative = session_character.session_narrative
+            narrative_input = self._to_narrative_context_input(session_narrative)
+            base_character = self._to_character_prompt_input(
+                session_character,
+                include_memories=True,
+            )
+
+            next_turn_index = (
+                max((turn.turn_index for turn in narrative_input.turns), default=-1) + 1
+            )
+            merged_memories = base_character.memories + (
+                CharacterMemoryInput(
+                    turn_index=next_turn_index,
+                    memory=update_result.new_memory,
+                ),
+            )
+
+            opinions_by_target = {
+                opinion.character_id: opinion
+                for opinion in base_character.opinions_to_others
+            }
+            for alter_data in update_result.opinion_alter.alter_data:
+                opinions_by_target[alter_data.target_character_id] = CharacterOpinionInput(
+                    character_id=alter_data.target_character_id,
+                    character_name=alter_data.target_character_name,
+                    opinion=alter_data.new_opinion,
+                )
+
+            latest_emotion = base_character.current_emotion
+            for item in story_result.contents:
+                if (
+                    isinstance(item, LLMDialogueOutput)
+                    and item.speaker_id == session_character.id
+                    and item.emotion is not None
+                ):
+                    latest_emotion = item.emotion
+            if latest_emotion not in base_character.available_emotions:
+                latest_emotion = None
+
+            updated_character = replace(
+                base_character,
+                status=update_result.new_status,
+                current_emotion=latest_emotion,
+                memories=merged_memories,
+                opinions_to_others=tuple(opinions_by_target.values()),
+            )
+            other_characters = tuple(
+                CharacterIdentityInput(id=other.id, name=other.name)
+                for other in session_narrative.session_characters
+                if other.id != session_character.id
+            )
+            candidates = tuple(
+                BackgroundTransitionCandidateInput(
+                    target_background_id=transition.to_background_id,
+                    target_background_name=transition.to_background.name,
+                    condition=transition.condition,
+                )
+                for transition in outgoing
+            )
+            return CharacterBackgroundTransitionPromptInput(
+                narrative=narrative_input,
+                character=updated_character,
+                other_characters=other_characters,
+                current_background_name=session_character.background.name,
+                candidates=candidates,
+            )
+
+    def create_narrative_transition_prompt_and_validation_context(
+        self,
+        session_narrative_id: int,
+        story_result: StoryCreationResponse,
+    ) -> tuple[str, dict[str, object] | None] | None:
+        """Build a narrative transition prompt and validation context, or ``None`` if no transitions exist.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            story_result: Newly generated story output for the current turn.
+
+        Returns:
+            ``(prompt, validation_context)`` tuple, or ``None`` when no outgoing transitions exist.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If the narrative has no active ``background``.
+        """
+        transition_input = self.load_narrative_transition_prompt_input(session_narrative_id)
+        if transition_input is None:
+            return None
+        allowed_targets, prompt = (
+            self.prompt_builder.build_narrative_background_transition_prompt(
+                transition_input,
+                story_result,
+            )
+        )
+        validation_context = self.build_validation_context(
+            allowed_target_backgrounds=allowed_targets,
+        )
+        return prompt, validation_context
+
+    def create_character_transition_prompt_and_validation_context(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+        update_result: CharacterUpdateResponse,
+    ) -> tuple[str, dict[str, object] | None] | None:
+        """Build a character transition prompt and validation context, or ``None`` if no transitions exist.
+
+        Args:
+            session_character_id: Primary key of the ``SessionCharacter``.
+            story_result: Newly generated story output for the current turn.
+            update_result: Newly generated character update output for the current turn.
+
+        Returns:
+            ``(prompt, validation_context)`` tuple, or ``None`` when no outgoing transitions exist.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: If the character or narrative has no active ``background``.
+        """
+        transition_input = self.load_character_transition_prompt_input(
+            session_character_id,
+            story_result,
+            update_result,
+        )
+        if transition_input is None:
+            return None
+        allowed_targets, prompt = (
+            self.prompt_builder.build_character_background_transition_prompt(
+                transition_input,
+                story_result,
+            )
+        )
+        validation_context = self.build_validation_context(
+            allowed_target_backgrounds=allowed_targets,
+        )
+        return prompt, validation_context
+
     def load_story_summary_input(
         self,
         session_narrative_id: int,
@@ -393,6 +767,14 @@ class LLMService:
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             target_turn_index: Inclusive non-negative upper bound turn index to fetch.
+
+        Returns:
+            Immutable :class:`StorySummaryInput` snapshot.
+
+        Raises:
+            ValueError: If ``target_turn_index`` is negative or not an integer.
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If the narrative has no active ``background``.
         """
         if (
             isinstance(target_turn_index, bool)
@@ -405,12 +787,19 @@ class LLMService:
             session_narrative = session.get(
                 SessionNarrative,
                 session_narrative_id,
-                options=[raiseload("*")],
+                options=[
+                    joinedload(SessionNarrative.background).raiseload("*"),
+                    raiseload("*"),
+                ],
             )
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
+                )
+            if session_narrative.background is None:
+                raise InvalidOperationError(
+                    f"SessionNarrative id={session_narrative.id} is missing its active background."
                 )
 
             turn_rows = session.scalars(
@@ -432,7 +821,7 @@ class LLMService:
             return StorySummaryInput(
                 narrative_id=session_narrative.id,
                 title=session_narrative.title,
-                world_description=session_narrative.world_description,
+                world_description=session_narrative.background.background,
                 story_cutoff_index=session_narrative.story_cutoff_index,
                 pre_cutoff_story_summary=session_narrative.pre_cutoff_story_summary,
                 turns=tuple(self._to_turn_input(session_turn) for session_turn in turn_rows),
@@ -448,6 +837,14 @@ class LLMService:
         Args:
             session_character_id: Primary key of the ``SessionCharacter``.
             target_turn_index: Inclusive non-negative upper bound turn index to fetch.
+
+        Returns:
+            Immutable :class:`CharacterMemorySummaryInput` snapshot.
+
+        Raises:
+            ValueError: If ``target_turn_index`` is negative or not an integer.
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: If the character has no active ``background``.
         """
         if (
             isinstance(target_turn_index, bool)
@@ -460,12 +857,19 @@ class LLMService:
             session_character = session.get(
                 SessionCharacter,
                 session_character_id,
-                options=[raiseload("*")],
+                options=[
+                    joinedload(SessionCharacter.background).raiseload("*"),
+                    raiseload("*"),
+                ],
             )
             if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
                     resource_id=session_character_id,
+                )
+            if session_character.background is None:
+                raise InvalidOperationError(
+                    f"SessionCharacter id={session_character.id} is missing its active background."
                 )
 
             rows = session.execute(
@@ -517,7 +921,7 @@ class LLMService:
             return CharacterMemorySummaryInput(
                 character_id=session_character.id,
                 character_name=session_character.name,
-                background_description=session_character.background_description,
+                background_description=session_character.background.background,
                 memory_cutoff_index=session_character.memory_cutoff_index,
                 pre_cutoff_memory_summary=session_character.pre_cutoff_memory_summary,
                 turn_pairs=turn_pairs,
@@ -536,6 +940,9 @@ class LLMService:
             user_input: User action or direction text driving the next turn.
             return_allowed_ids: When ``True``, returns ``(allowed_ids, prompt)``;
                 otherwise returns only ``prompt``.
+
+        Returns:
+            Either ``(allowed_ids, prompt)`` or ``prompt`` depending on ``return_allowed_ids``.
         """
         story_input = self.load_story_prompt_input(session_narrative_id)
         character_ids, prompt = self.prompt_builder.build_story_prompt(
@@ -546,16 +953,19 @@ class LLMService:
             return character_ids, prompt
         return prompt
 
-    def create_story_prompt_and_validation_context(
+    def create_story_prompt_and_stream_context(
         self,
         session_narrative_id: int,
         user_input: str,
-    ) -> tuple[str, dict[str, object] | None]:
-        """Create a story-generation prompt and its DB-backed validation context from one snapshot.
+    ) -> tuple[str, dict[str, object] | None, StoryStreamBackgroundMetadata]:
+        """Create a story prompt, validation context, and active background metadata from one snapshot.
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             user_input: User action or direction text driving the next turn.
+
+        Returns:
+            Tuple of ``(prompt, validation_context, background_metadata)``.
         """
         story_input = self.load_story_prompt_input(session_narrative_id)
         character_ids, prompt = self.prompt_builder.build_story_prompt(
@@ -576,6 +986,41 @@ class LLMService:
             allowed_backdrops=story_input.narrative.available_backdrops,
             allowed_character_emotions=allowed_character_emotions,
         )
+        assert story_input.narrative.background_id is not None
+        assert story_input.narrative.background_name is not None
+        character_backgrounds: dict[int, tuple[int, str]] = {}
+        for character in story_input.characters:
+            assert character.background_id is not None
+            assert character.background_name is not None
+            character_backgrounds[character.id] = (
+                character.background_id,
+                character.background_name,
+            )
+        background_metadata = StoryStreamBackgroundMetadata(
+            narrative_background_id=story_input.narrative.background_id,
+            narrative_background_name=story_input.narrative.background_name,
+            character_backgrounds=character_backgrounds,
+        )
+        return prompt, validation_context, background_metadata
+
+    def create_story_prompt_and_validation_context(
+        self,
+        session_narrative_id: int,
+        user_input: str,
+    ) -> tuple[str, dict[str, object] | None]:
+        """Create a story-generation prompt and its DB-backed validation context from one snapshot.
+
+        Args:
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            user_input: User action or direction text driving the next turn.
+
+        Returns:
+            Tuple of ``(prompt, validation_context)``.
+        """
+        prompt, validation_context, _ = self.create_story_prompt_and_stream_context(
+            session_narrative_id,
+            user_input,
+        )
         return prompt, validation_context
 
     def create_story_summary_prompt(
@@ -595,6 +1040,9 @@ class LLMService:
             token_counter: Tokenizer callback used for budget checks.
             n_ctx: Total model context window size in tokens.
             max_output_tokens: Reserved output tokens for the summary response.
+
+        Returns:
+            Assembled story compaction prompt string.
         """
         summary_input = self.load_story_summary_input(
             session_narrative_id,
@@ -625,6 +1073,9 @@ class LLMService:
             token_counter: Tokenizer callback used for budget checks.
             n_ctx: Total model context window size in tokens.
             max_output_tokens: Reserved output tokens for the summary response.
+
+        Returns:
+            Assembled character memory compaction prompt string.
         """
         summary_input = self.load_character_memory_summary_input(
             session_character_id,
@@ -638,6 +1089,30 @@ class LLMService:
             max_output_tokens=max_output_tokens,
         )
 
+    @staticmethod
+    def _load_persisted_turn_for_retrieve(session, turn_id: int) -> SessionTurn:
+        """Reload a persisted ``SessionTurn`` with eager background and dialogue background snapshots.
+
+        Args:
+            session: Active SQLAlchemy session.
+            turn_id: Primary key of the persisted ``SessionTurn``.
+
+        Returns:
+            Eagerly loaded :class:`SessionTurn` ORM instance.
+        """
+        loaded = session.get(
+            SessionTurn,
+            turn_id,
+            options=[
+                joinedload(SessionTurn.background),
+                selectinload(SessionTurn.session_dialogues).joinedload(
+                    SessionDialogue.speaker_background
+                ),
+            ],
+        )
+        assert loaded is not None
+        return loaded
+
     def push_story_creation_result(
         self,
         session_narrative_id: int,
@@ -650,6 +1125,9 @@ class LLMService:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             user_input: User action or prompt text that produced this turn.
             story_result: Validated story creation output from the LLM.
+
+        Returns:
+            The persisted :class:`SessionTurnRetrieve` record.
         """
         with self.database.session() as session:
             session_turn = self._push_story_creation_result(
@@ -658,24 +1136,42 @@ class LLMService:
                 user_input,
                 story_result,
             )
-            return SessionTurnRetrieve.model_validate(session_turn)
+            session.expire(session_turn, ["background", "session_dialogues"])
+            loaded_turn = self._load_persisted_turn_for_retrieve(session, session_turn.id)
+            return SessionTurnRetrieve.model_validate(loaded_turn)
 
     def push_story_and_character_updates(
         self,
         session_narrative_id: int,
         user_input: str,
         story_result: StoryCreationResponse,
-        character_updates: list[tuple[int, CharacterUpdateResponse]],
+        character_updates: Sequence[tuple[int, CharacterUpdateResponse]],
+        *,
+        narrative_next_background_id: int | None = None,
+        character_next_background_ids: Mapping[int, int] | None = None,
     ) -> SessionTurnRetrieve:
-        """Persist the new turn and all character updates in one transaction.
+        """Persist the new turn, character updates, and post-turn background transitions in one transaction.
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             user_input: User action or prompt text that produced this turn.
             story_result: Validated story creation output from the LLM.
             character_updates: Sequence of ``(session_character_id, CharacterUpdateResponse)`` pairs.
+            narrative_next_background_id: Optional post-turn target ``SessionNarrativeBackground`` ID.
+            character_next_background_ids: Optional ``{session_character_id: target_background_id}`` map
+                of post-turn character background transitions.
+
+        Returns:
+            The persisted :class:`SessionTurnRetrieve` record reflecting the pre-transition turn snapshot.
         """
         with self.database.session() as session:
+            # Ordering invariant for dynamic background transitions:
+            # 1. Persist SessionTurn and SessionDialogue using the pre-transition active
+            #    background IDs and validate backdrop/emotion markers against those active
+            #    backgrounds' allowed lists.
+            # 2. Apply character updates and any post-turn narrative/character background
+            #    transitions AFTER step 1, and clear current_backdrop/current_emotion if the
+            #    persisted marker is not allowed in the newly transitioned background.
             session_turn = self._push_story_creation_result(
                 session,
                 session_narrative_id,
@@ -691,8 +1187,142 @@ class LLMService:
                     update_result,
                 )
 
+            if narrative_next_background_id is not None:
+                self._apply_narrative_background_transition(
+                    session,
+                    session_narrative_id,
+                    narrative_next_background_id,
+                )
+
+            if character_next_background_ids:
+                for session_character_id, target_background_id in character_next_background_ids.items():
+                    self._apply_character_background_transition(
+                        session,
+                        session_character_id,
+                        session_narrative_id,
+                        target_background_id,
+                    )
+
             session.flush()
-            return SessionTurnRetrieve.model_validate(session_turn)
+            session.expire(session_turn, ["background", "session_dialogues"])
+            loaded_turn = self._load_persisted_turn_for_retrieve(session, session_turn.id)
+            return SessionTurnRetrieve.model_validate(loaded_turn)
+
+    @staticmethod
+    def _apply_narrative_background_transition(
+        session,
+        session_narrative_id: int,
+        target_background_id: int,
+    ) -> None:
+        """Apply a validated post-turn narrative background transition inside an open session.
+
+        Clears ``current_backdrop`` if it is not allowed in the destination background.
+
+        Args:
+            session: Active SQLAlchemy session.
+            session_narrative_id: Primary key of the ``SessionNarrative``.
+            target_background_id: Destination ``SessionNarrativeBackground`` ID.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: If no active background or matching outgoing transition exists.
+        """
+        session_narrative = session.get(SessionNarrative, session_narrative_id)
+        if session_narrative is None:
+            raise ResourceNotFoundError(
+                resource="SessionNarrative",
+                resource_id=session_narrative_id,
+            )
+        if session_narrative.background_id is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} has no active background_id."
+            )
+
+        transition = session.scalar(
+            select(SessionNarrativeBackgroundTransition)
+            .where(
+                SessionNarrativeBackgroundTransition.session_narrative_id == session_narrative.id,
+                SessionNarrativeBackgroundTransition.from_background_id == session_narrative.background_id,
+                SessionNarrativeBackgroundTransition.to_background_id == target_background_id,
+            )
+            .options(joinedload(SessionNarrativeBackgroundTransition.to_background))
+        )
+        if transition is None:
+            raise InvalidOperationError(
+                f"No outgoing narrative background transition exists from background_id="
+                f"{session_narrative.background_id} to background_id={target_background_id} "
+                f"for SessionNarrative id={session_narrative.id}."
+            )
+
+        session_narrative.background_id = target_background_id
+        allowed_backdrops = transition.to_background.available_backdrops
+        if (
+            session_narrative.current_backdrop is not None
+            and session_narrative.current_backdrop not in allowed_backdrops
+        ):
+            session_narrative.current_backdrop = None
+
+    @staticmethod
+    def _apply_character_background_transition(
+        session,
+        session_character_id: int,
+        session_narrative_id: int,
+        target_background_id: int,
+    ) -> None:
+        """Apply a validated post-turn character background transition inside an open session.
+
+        Clears ``current_emotion`` if it is not allowed in the destination background.
+
+        Args:
+            session: Active SQLAlchemy session.
+            session_character_id: Primary key of the ``SessionCharacter``.
+            session_narrative_id: Expected parent ``SessionNarrative`` ID.
+            target_background_id: Destination ``SessionCharacterBackground`` ID.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: If the character belongs to another session, has no
+                active background, or lacks a matching outgoing transition.
+        """
+        session_character = session.get(SessionCharacter, session_character_id)
+        if session_character is None:
+            raise ResourceNotFoundError(
+                resource="SessionCharacter",
+                resource_id=session_character_id,
+            )
+        if session_character.session_narrative_id != session_narrative_id:
+            raise InvalidOperationError(
+                "The character background transition cannot be applied because the character "
+                "belongs to a different session narrative."
+            )
+        if session_character.background_id is None:
+            raise InvalidOperationError(
+                f"SessionCharacter id={session_character.id} has no active background_id."
+            )
+
+        transition = session.scalar(
+            select(SessionCharacterBackgroundTransition)
+            .where(
+                SessionCharacterBackgroundTransition.session_character_id == session_character.id,
+                SessionCharacterBackgroundTransition.from_background_id == session_character.background_id,
+                SessionCharacterBackgroundTransition.to_background_id == target_background_id,
+            )
+            .options(joinedload(SessionCharacterBackgroundTransition.to_background))
+        )
+        if transition is None:
+            raise InvalidOperationError(
+                f"No outgoing character background transition exists from background_id="
+                f"{session_character.background_id} to background_id={target_background_id} "
+                f"for SessionCharacter id={session_character.id}."
+            )
+
+        session_character.background_id = target_background_id
+        allowed_emotions = transition.to_background.available_emotions
+        if (
+            session_character.current_emotion is not None
+            and session_character.current_emotion not in allowed_emotions
+        ):
+            session_character.current_emotion = None
 
     def push_story_summary_result(
         self,
@@ -706,9 +1336,24 @@ class LLMService:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             story_cutoff_index: New non-negative story compaction cutoff index.
             summary_result: Validated story summary output from the LLM.
+
+        Returns:
+            The updated :class:`SessionNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
         """
         with self.database.session() as session:
-            session_narrative = session.get(SessionNarrative, session_narrative_id)
+            session_narrative = session.get(
+                SessionNarrative,
+                session_narrative_id,
+                options=[
+                    selectinload(SessionNarrative.session_characters).joinedload(
+                        SessionCharacter.background
+                    ),
+                    joinedload(SessionNarrative.background),
+                ],
+            )
             if session_narrative is None:
                 raise ResourceNotFoundError(
                     resource="SessionNarrative",
@@ -733,9 +1378,23 @@ class LLMService:
             session_character_id: Primary key of the ``SessionCharacter``.
             memory_cutoff_index: New non-negative memory compaction cutoff index.
             summary_result: Validated character memory summary output from the LLM.
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
         """
         with self.database.session() as session:
-            session_character = session.get(SessionCharacter, session_character_id)
+            session_character = session.get(
+                SessionCharacter,
+                session_character_id,
+                options=[
+                    joinedload(SessionCharacter.background),
+                    selectinload(SessionCharacter.opinions_to_others),
+                    selectinload(SessionCharacter.opinions_from_others),
+                ],
+            )
             if session_character is None:
                 raise ResourceNotFoundError(
                     resource="SessionCharacter",
@@ -762,25 +1421,46 @@ class LLMService:
             session_narrative_id: Primary key of the ``SessionNarrative``.
             user_input: User action or prompt text for the turn.
             story_result: Validated story creation output from the LLM.
+
+        Returns:
+            The newly inserted :class:`SessionTurn` ORM instance.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            InvalidOperationError: On missing active backgrounds, mismatched speaker names,
+                or invalid backdrop/emotion markers.
         """
-        session_narrative = session.get(SessionNarrative, session_narrative_id)
+        session_narrative = session.get(
+            SessionNarrative,
+            session_narrative_id,
+            options=[joinedload(SessionNarrative.background)],
+        )
         if session_narrative is None:
             raise ResourceNotFoundError(
                 resource="SessionNarrative",
                 resource_id=session_narrative_id,
             )
 
-        allowed_backdrops = list(session_narrative.available_backdrops)
+        if session_narrative.background_id is None or session_narrative.background is None:
+            raise InvalidOperationError(
+                f"SessionNarrative id={session_narrative.id} has no active background_id."
+            )
+
+        # Validate markers and record background_id against the pre-transition active
+        # background used to generate this turn before any post-turn transition is applied.
+        allowed_backdrops = list(session_narrative.background.available_backdrops)
         if allowed_backdrops:
             if story_result.backdrop not in allowed_backdrops:
                 raise InvalidOperationError(
                     f"Story backdrop {story_result.backdrop!r} is not in SessionNarrative "
-                    f"id={session_narrative.id} available_backdrops {allowed_backdrops}."
+                    f"id={session_narrative.id} active background id={session_narrative.background.id} "
+                    f"available_backdrops {allowed_backdrops}."
                 )
         elif story_result.backdrop is not None:
             raise InvalidOperationError(
                 f"Story backdrop {story_result.backdrop!r} is not allowed because "
-                f"SessionNarrative id={session_narrative.id} has no available_backdrops configured."
+                f"SessionNarrative id={session_narrative.id} active background "
+                f"id={session_narrative.background.id} has no available_backdrops configured."
             )
 
         next_turn_index = session.scalar(
@@ -794,42 +1474,62 @@ class LLMService:
             event_summary=story_result.event_summary,
             backdrop=story_result.backdrop,
             session_narrative_id=session_narrative_id,
+            background_id=session_narrative.background_id,
         )
         session_turn = SessionTurn(**session_turn_data.model_dump())
         session.add(session_turn)
         session.flush()
 
         for index, content in enumerate(story_result.contents):
+            raw_speaker_id = (
+                content.speaker_id if isinstance(content, LLMDialogueOutput) else None
+            )
+            speaker = SessionDialogueService.validate_speaker(
+                session,
+                session_turn,
+                raw_speaker_id,
+            )
+            speaker_background_id = (
+                SessionDialogueService.resolve_speaker_background_id(
+                    session,
+                    speaker,
+                    None,
+                )
+                if speaker is not None
+                else None
+            )
             dialogue_data = SessionDialogueCreate(
                 session_turn_id=session_turn.id,
                 content=content.content,
                 position=index,
                 kind=cast(DialogueType, cast(object, content.kind)),
-                speaker_id=content.speaker_id if isinstance(content, DialogueOutput) else None,
-                emotion=content.emotion if isinstance(content, DialogueOutput) else None,
+                speaker_id=raw_speaker_id,
+                speaker_background_id=speaker_background_id,
+                emotion=content.emotion if isinstance(content, LLMDialogueOutput) else None,
             )
-            speaker = SessionDialogueService.validate_speaker(
-                session,
-                session_turn,
-                dialogue_data.speaker_id,
-            )
-            if isinstance(content, DialogueOutput) and speaker is not None:
+            if isinstance(content, LLMDialogueOutput) and speaker is not None:
                 if content.speaker_name != speaker.name:
                     raise InvalidOperationError(
                         f"Dialogue speaker_name {content.speaker_name!r} does not match "
                         f"SessionCharacter id={speaker.id} (expected {speaker.name!r})."
                     )
-                allowed_emotions = list(speaker.available_emotions)
+                if speaker.background is None:
+                    raise InvalidOperationError(
+                        f"SessionCharacter id={speaker.id} is missing its active background."
+                    )
+                allowed_emotions = list(speaker.background.available_emotions)
                 if allowed_emotions:
                     if content.emotion not in allowed_emotions:
                         raise InvalidOperationError(
                             f"Dialogue emotion {content.emotion!r} is not in SessionCharacter "
-                            f"id={speaker.id} available_emotions {allowed_emotions}."
+                            f"id={speaker.id} active background id={speaker.background.id} "
+                            f"available_emotions {allowed_emotions}."
                         )
                 elif content.emotion is not None:
                     raise InvalidOperationError(
                         f"Dialogue emotion {content.emotion!r} is not allowed because "
-                        f"SessionCharacter id={speaker.id} has no available_emotions configured."
+                        f"SessionCharacter id={speaker.id} active background "
+                        f"id={speaker.background.id} has no available_emotions configured."
                     )
                 if content.emotion is not None:
                     speaker.current_emotion = content.emotion
@@ -854,6 +1554,9 @@ class LLMService:
             story_result: Newly generated story output for the current turn.
             return_allowed_ids: When ``True``, returns ``(allowed_target_ids, prompt)``;
                 otherwise returns only ``prompt``.
+
+        Returns:
+            Either ``(allowed_target_ids, prompt)`` or ``prompt`` depending on ``return_allowed_ids``.
         """
         update_input = self.load_character_update_prompt_input(session_character_id)
         other_character_ids, prompt = (
@@ -876,6 +1579,9 @@ class LLMService:
         Args:
             session_character_id: Primary key of the target ``SessionCharacter``.
             story_result: Newly generated story output for the current turn.
+
+        Returns:
+            Tuple of ``(prompt, validation_context)``.
         """
         update_input = self.load_character_update_prompt_input(session_character_id)
         other_character_ids, prompt = (
@@ -907,6 +1613,13 @@ class LLMService:
             session_character_id: Primary key of the ``SessionCharacter``.
             session_turn_id: Primary key of the ``SessionTurn``.
             update_result: Validated character update output from the LLM.
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``session_turn_id`` or ``session_character_id`` does not exist.
+            InvalidOperationError: On cross-session mismatch or invalid opinion target.
         """
         with self.database.session() as session:
             session_turn = session.get(
@@ -941,14 +1654,23 @@ class LLMService:
             session_character_id: Primary key of the ``SessionCharacter``.
             session_turn: Persisted ``SessionTurn`` ORM instance.
             update_result: Validated character update output from the LLM.
+
+        Returns:
+            The updated :class:`SessionCharacter` ORM instance.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
+            InvalidOperationError: On cross-session mismatch or invalid opinion target.
         """
         session_character = session.get(
             SessionCharacter,
             session_character_id,
             options=[
+                joinedload(SessionCharacter.background),
                 selectinload(SessionCharacter.opinions_to_others).selectinload(
                     SessionCharacterOpinion.to_character
-                )
+                ),
+                selectinload(SessionCharacter.opinions_from_others),
             ],
         )
         if session_character is None:
@@ -1026,6 +1748,12 @@ class LLMService:
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            Current non-negative ``story_cutoff_index``.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
         """
         with self.database.session() as session:
             session_narrative = session.get(
@@ -1060,6 +1788,12 @@ class LLMService:
             trigger_ratio: Context ratio threshold in ``(0.0, 1.0]`` that triggers compaction.
             max_output_tokens: Output tokens reserved for story generation.
             sample_user_input: Optional representative user input text for token projection.
+
+        Returns:
+            Recommended next ``story_cutoff_index`` (unchanged if compaction is not needed).
+
+        Raises:
+            ValueError: If ``trigger_ratio`` or ``target_ratio`` is outside ``(0.0, 1.0]``.
         """
         if not (0.0 < trigger_ratio <= 1.0):
             raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")
@@ -1095,6 +1829,12 @@ class LLMService:
 
         Args:
             session_narrative_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            Dictionary mapping each character ID in the session to its ``memory_cutoff_index``.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
         """
         with self.database.session() as session:
             session_narrative = session.get(
@@ -1133,6 +1873,12 @@ class LLMService:
             target_ratio: Post-compaction context ratio target in ``(0.0, 1.0]``.
             trigger_ratio: Context ratio threshold in ``(0.0, 1.0]`` that triggers compaction.
             max_output_tokens: Output tokens reserved for character updates.
+
+        Returns:
+            Recommended next ``memory_cutoff_index`` (unchanged if compaction is not needed).
+
+        Raises:
+            ValueError: If ``trigger_ratio`` or ``target_ratio`` is outside ``(0.0, 1.0]``.
         """
         if not (0.0 < trigger_ratio <= 1.0):
             raise ValueError("trigger_ratio must be in the range (0.0, 1.0].")

@@ -36,6 +36,13 @@ def validate_prompt_pack(prompt_pack: PromptPack) -> PromptPack:
 
     Args:
         prompt_pack: Prompt pack instance to validate.
+
+    Returns:
+        The validated :class:`PromptPack` instance.
+
+    Raises:
+        ConfigurationError: If any ``max_*_length`` field is not an integer or exceeds
+            the corresponding database hard bound.
     """
     for field_name, hard_max in _PROMPT_PACK_LENGTH_HARD_BOUNDS:
         value = getattr(prompt_pack, field_name)
@@ -51,7 +58,11 @@ def validate_prompt_pack(prompt_pack: PromptPack) -> PromptPack:
 
 
 def list_supported_languages() -> tuple[str, ...]:
-    """Return the sorted tuple of built-in supported language codes."""
+    """Return the sorted tuple of built-in supported language codes.
+
+    Returns:
+        Sorted tuple of supported language codes (e.g., ``("en", "ko")``).
+    """
     return tuple(sorted(BUILTIN_PROMPT_PACKS.keys()))
 
 
@@ -60,6 +71,12 @@ def normalize_language_code(language: str) -> str:
 
     Args:
         language: Raw language code or locale tag (e.g., ``"en_US"``, ``"ko-KR"``).
+
+    Returns:
+        Normalized lowercase hyphen-separated language tag.
+
+    Raises:
+        ConfigurationError: If ``language`` is not a non-empty string.
     """
     if not isinstance(language, str) or not language.strip():
         raise ConfigurationError("Language code must be a non-empty string.")
@@ -71,6 +88,9 @@ def get_prompt_pack(language: str) -> PromptPack:
 
     Args:
         language: Exact or regional language tag (e.g., ``"en"``, ``"ko-KR"``).
+
+    Returns:
+        Matching built-in :class:`PromptPack`.
 
     Raises:
         ConfigurationError: If ``language`` is empty or unsupported.
@@ -101,8 +121,12 @@ def resolve_prompt_pack(
         language: Built-in language tag; defaults to ``DEFAULT_LANGUAGE`` when omitted.
         prompt_pack: Custom :class:`PromptPack` that takes precedence over ``language``.
 
+    Returns:
+        Validated active :class:`PromptPack`.
+
     Raises:
-        ConfigurationError: If ``prompt_pack`` is invalid or violates length bounds, or if ``language`` is unsupported.
+        ConfigurationError: If ``prompt_pack`` is invalid or violates length bounds,
+            or if ``language`` is unsupported.
     """
     if prompt_pack is not None:
         if not isinstance(prompt_pack, PromptPack):

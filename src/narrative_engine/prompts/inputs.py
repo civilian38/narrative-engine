@@ -61,6 +61,8 @@ class NarrativeContextInput:
     world_description: str
     situation: str
     user_note: str | None = None
+    background_id: int | None = None
+    background_name: str | None = None
     available_backdrops: tuple[str, ...] = ()
     current_backdrop: str | None = None
     story_cutoff_index: int = 0
@@ -76,6 +78,8 @@ class CharacterPromptInput:
     name: str
     background_description: str
     status: str
+    background_id: int | None = None
+    background_name: str | None = None
     available_emotions: tuple[str, ...] = ()
     current_emotion: str | None = None
     memory_cutoff_index: int = 0
@@ -134,3 +138,32 @@ class StorySummaryInput:
     story_cutoff_index: int = 0
     pre_cutoff_story_summary: str | None = None
     turns: tuple[TurnInput, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundTransitionCandidateInput:
+    """One outgoing background transition candidate (excluding target background prose)."""
+
+    target_background_id: int
+    target_background_name: str
+    condition: str
+
+
+@dataclass(frozen=True, slots=True)
+class NarrativeBackgroundTransitionPromptInput:
+    """Complete snapshot for evaluating outgoing narrative background transitions."""
+
+    narrative: NarrativeContextInput
+    current_background_name: str
+    candidates: tuple[BackgroundTransitionCandidateInput, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterBackgroundTransitionPromptInput:
+    """Complete snapshot for evaluating outgoing character background transitions."""
+
+    narrative: NarrativeContextInput
+    character: CharacterPromptInput
+    other_characters: tuple[CharacterIdentityInput, ...]
+    current_background_name: str
+    candidates: tuple[BackgroundTransitionCandidateInput, ...]

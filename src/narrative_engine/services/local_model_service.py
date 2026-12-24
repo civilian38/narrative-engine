@@ -1,3 +1,5 @@
+"""Local GGUF inference worker, incremental JSON stream parser, and ``llama-server`` client."""
+
 from collections import deque
 import inspect
 import json
@@ -13,7 +15,13 @@ import socket
 import httpx
 from openai import AsyncOpenAI
 
-from narrative_engine.config import MAX_TOKENS, MAX_CONCURRENCY
+from narrative_engine.config import (
+    BACKGROUND_TRANSITION_OUTPUT_TOKENS,
+    BACKGROUND_TRANSITION_TEMPERATURE,
+    BACKGROUND_TRANSITION_THINKING_BUDGET_CAP,
+    MAX_CONCURRENCY,
+    MAX_TOKENS,
+)
 from narrative_engine.exceptions import (
     ConfigurationError,
     InvalidModelResponseError,
@@ -22,6 +30,10 @@ from narrative_engine.exceptions import (
 from narrative_engine.domain.schemas.llm_io import (
     BackdropOutput,
     BackdropValidationPayload,
+    BackgroundTransitionResponse,
+    DialogueOutput,
+    LLMDialogueOutput,
+    LLMStoryContentItem,
     StoryContentItem,
     StoryCreationResponse,
     CharacterUpdateResponse,
@@ -29,10 +41,11 @@ from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItem,
     CharacterMemorySummaryResponse,
     StorySummaryResponse,
+    TransitionBackgroundDecision,
 )
 from narrative_engine.domain.database import Database
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
-from narrative_engine.services.llm_service import LLMService
+from narrative_engine.services.llm_service import LLMService, StoryStreamBackgroundMetadata
 
 from narrative_engine.llama_server_manager import ensure_llama_server
 
@@ -47,6 +60,9 @@ def find_free_port(host: str = "127.0.0.1") -> int:
 
     Args:
         host: Host interface address to probe for a free port.
+
+    Returns:
+        Available TCP port number assigned by the OS.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
@@ -61,12 +77,15 @@ class StreamJsonParser:
     def __init__(
         self,
         validation_context: Any | None = None,
+        background_metadata: StoryStreamBackgroundMetadata | None = None,
     ):
         """Initialize the parser with an optional Pydantic validation context.
 
         Args:
             validation_context: Context dictionary forwarded to Pydantic validators
                 (e.g., ``allowed_ids``, ``allowed_character_names``, and length limits).
+            background_metadata: Optional active narrative/character background snapshot
+                used to enrich yielded ``BackdropOutput`` and ``DialogueOutput`` objects.
         """
         self.stack: list[str] = []
         self.raw_response: list[str] = []
@@ -74,11 +93,24 @@ class StreamJsonParser:
         self.escaped = False
         self._backdrop_emitted = False
 
-        self.content_adapter = TypeAdapter(StoryContentItem)
+        self.content_adapter = TypeAdapter(LLMStoryContentItem)
         self.validation_context = validation_context
+        self.background_metadata = background_metadata
 
     def _try_extract_backdrop(self, candidate_json: str) -> BackdropOutput | None:
-        """Parse and validate the top-level ``backdrop`` marker once it completes."""
+        """Parse and validate the top-level ``backdrop`` marker once it completes.
+
+        Args:
+            candidate_json: Synthetic JSON object string containing the completed
+                ``backdrop`` field.
+
+        Returns:
+            Enriched :class:`BackdropOutput` when a non-null backdrop marker is present,
+            or ``None`` when ``backdrop`` is absent or ``None``.
+
+        Raises:
+            InvalidModelResponseError: If JSON is malformed or backdrop validation fails.
+        """
         try:
             data = json.loads(candidate_json)
         except json.JSONDecodeError as exc:
@@ -106,7 +138,19 @@ class StreamJsonParser:
 
         if validated.backdrop is None:
             return None
-        return BackdropOutput(backdrop=validated.backdrop)
+        return BackdropOutput(
+            backdrop=validated.backdrop,
+            background_id=(
+                self.background_metadata.narrative_background_id
+                if self.background_metadata is not None
+                else None
+            ),
+            background_name=(
+                self.background_metadata.narrative_background_name
+                if self.background_metadata is not None
+                else None
+            ),
+        )
 
     def stream_in(
         self,
@@ -116,6 +160,9 @@ class StreamJsonParser:
 
         Args:
             chunk: Next text fragment streamed from the LLM response.
+
+        Yields:
+            Validated :class:`BackdropOutput` or :class:`StoryContentItem` objects as they complete.
 
         Raises:
             InvalidModelResponseError: On malformed JSON or an invalid backdrop/content item.
@@ -201,7 +248,7 @@ class StreamJsonParser:
 
                         if kind in {"Narration", "Dialogue"}:
                             try:
-                                yield self.content_adapter.validate_python(
+                                parsed_item = self.content_adapter.validate_python(
                                     data,
                                     context=self.validation_context,
                                 )
@@ -214,6 +261,30 @@ class StreamJsonParser:
                                     f"The model returned invalid story content: {error_summary}"
                                 ) from exc
 
+                            if isinstance(parsed_item, LLMDialogueOutput):
+                                speaker_bg = (
+                                    self.background_metadata.character_backgrounds.get(
+                                        parsed_item.speaker_id
+                                    )
+                                    if self.background_metadata is not None
+                                    else None
+                                )
+                                yield DialogueOutput.model_construct(
+                                    kind=parsed_item.kind,
+                                    speaker_name=parsed_item.speaker_name,
+                                    speaker_id=parsed_item.speaker_id,
+                                    emotion=parsed_item.emotion,
+                                    content=parsed_item.content,
+                                    speaker_background_id=(
+                                        speaker_bg[0] if speaker_bg is not None else None
+                                    ),
+                                    speaker_background_name=(
+                                        speaker_bg[1] if speaker_bg is not None else None
+                                    ),
+                                )
+                            else:
+                                yield parsed_item
+
                 continue
 
             # Append ordinary characters to the current structure.
@@ -222,6 +293,9 @@ class StreamJsonParser:
 
     def finish(self) -> StoryCreationResponse:
         """Validate and return the buffered story response.
+
+        Returns:
+            Validated :class:`StoryCreationResponse` parsed from the complete stream.
 
         Raises:
             InvalidModelResponseError: If the JSON document is incomplete or no
@@ -264,6 +338,9 @@ class QueueTask:
 
         Args:
             other: Another :class:`QueueTask` to compare against.
+
+        Returns:
+            ``True`` if this task should be dequeued before ``other``.
         """
         return (self.priority, self.sequence) < (other.priority, other.sequence)
 
@@ -295,6 +372,7 @@ class StoryCreationTask(LLMTask):
     session_narrative_id: int
     prompt: str | None
     stream_queue: asyncio.Queue[StreamQueueItem]
+    background_metadata: StoryStreamBackgroundMetadata | None = None
 
     async def fail(self, exc: Exception) -> None:
         """Emit a terminal ``error_fail`` event to the consumer stream queue.
@@ -366,8 +444,9 @@ class LocalModelService:
     shared ``n_ctx * max_concurrency`` KV-cache pool. Story creation runs solo on the
     worker and automatically enables bounded reasoning when spare context remains
     beyond the prompt, safety margin, and output limit; involved character updates
-    and post-turn compaction summaries run concurrently up to ``max_concurrency``
-    with reasoning disabled and commit atomically after validation.
+    (with reasoning disabled) and post-turn dynamic background transition evaluations
+    (with bounded per-slot reasoning) run concurrently up to ``max_concurrency`` and
+    commit atomically after validation.
     """
 
     def __init__(
@@ -407,6 +486,10 @@ class LocalModelService:
             prompt_pack: Optional custom :class:`PromptPack` taking precedence over ``language``.
             bin_dir: Optional directory for caching the ``llama-server`` binary.
             llama_server_path: Optional explicit path to an existing ``llama-server`` executable.
+
+        Raises:
+            ValueError: If ``max_concurrency`` is not a positive integer.
+            ConfigurationError: If ``language`` or ``prompt_pack`` is invalid.
         """
         if (
             isinstance(max_concurrency, bool)
@@ -453,7 +536,11 @@ class LocalModelService:
 
     @property
     def model_path(self) -> str | None:
-        """Local filesystem path to the configured ``.gguf`` model, or ``None`` if not yet resolved."""
+        """Return the local filesystem path to the configured ``.gguf`` model.
+
+        Returns:
+            Expanded model file path string, or ``None`` if not yet resolved.
+        """
         return self._model_path
 
     @model_path.setter
@@ -484,6 +571,10 @@ class LocalModelService:
 
         Args:
             timeout: Maximum number of seconds to wait for server startup.
+
+        Raises:
+            ExternalServiceError: If ``llama-server`` exits early or does not become
+                healthy within ``timeout`` seconds.
         """
         async with httpx.AsyncClient() as client:
             deadline = asyncio.get_running_loop().time() + timeout
@@ -514,6 +605,12 @@ class LocalModelService:
 
         Args:
             text: Input text to tokenize.
+
+        Returns:
+            Token count returned by ``llama-server``.
+
+        Raises:
+            httpx.HTTPStatusError: If the ``/tokenize`` request returns an error status.
         """
         resp = self._sync_http.post(
             "/tokenize",
@@ -523,7 +620,11 @@ class LocalModelService:
         return len(resp.json()["tokens"])
 
     def make_token_counter(self) -> Callable[[str], int]:
-        """Return a token-counting callback backed by :meth:`count_tokens`."""
+        """Return a token-counting callback backed by :meth:`count_tokens`.
+
+        Returns:
+            Callable accepting a string and returning its token count.
+        """
         return self.count_tokens
 
     async def _start_server(self) -> None:
@@ -597,7 +698,11 @@ class LocalModelService:
             self._stderr_task = None
 
     def is_worker_running(self) -> bool:
-        """Return whether the background queue worker task is currently running."""
+        """Return whether the background queue worker task is currently running.
+
+        Returns:
+            ``True`` if the worker task exists and has not finished, otherwise ``False``.
+        """
         return self._worker_task is not None and not self._worker_task.done()
 
     async def join_task_queue(self) -> None:
@@ -634,6 +739,7 @@ class LocalModelService:
         max_retries: int = 3,
         validation_context: Any | None = None,
         enable_thinking: bool = False,
+        thinking_budget_tokens: int | None = None,
     ) -> T:
         """Execute a schema-constrained LLM completion with automatic validation retries.
 
@@ -647,9 +753,32 @@ class LocalModelService:
             validation_context: Optional context dictionary passed to Pydantic validation.
             enable_thinking: Whether to enable per-request reasoning via
                 ``chat_template_kwargs`` (defaults to ``False``).
+            thinking_budget_tokens: Optional reasoning token cap forwarded in
+                ``extra_body["thinking_budget_tokens"]`` when ``enable_thinking`` is ``True``.
+
+        Returns:
+            Validated instance of ``response_model``.
+
+        Raises:
+            ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
         """
         error_history = ""
         for retry_count in range(max_retries + 1):
+            extra_body: dict[str, Any] = {
+                "repeat_penalty": (
+                    self.repeat_penalty if repeat_penalty is None else repeat_penalty
+                ),
+                "chat_template_kwargs": {
+                    "enable_thinking": enable_thinking
+                },
+            }
+            if (
+                enable_thinking
+                and thinking_budget_tokens is not None
+                and thinking_budget_tokens > 0
+            ):
+                extra_body["thinking_budget_tokens"] = thinking_budget_tokens
+
             response = await self.client.chat.completions.create(
                 model="local-model",
                 messages=[{"role": "user", "content": user_input + error_history}],
@@ -662,14 +791,7 @@ class LocalModelService:
                 },
                 max_tokens=self.max_tokens if max_tokens is None else max_tokens,
                 temperature=self.temperature if temperature is None else temperature,
-                extra_body={
-                    "repeat_penalty": (
-                        self.repeat_penalty if repeat_penalty is None else repeat_penalty
-                    ),
-                    "chat_template_kwargs": {
-                        "enable_thinking": enable_thinking
-                    }
-                },
+                extra_body=extra_body,
             )
             response_text = response.choices[0].message.content or ""
 
@@ -710,6 +832,9 @@ class LocalModelService:
             validation_context: Pydantic validation context for allowed targets and limits.
             semaphore: Concurrency limiter shared across the turn's character batch.
             max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Tuple of ``(session_character_id, CharacterUpdateResponse)``.
         """
         async with semaphore:
             update_result = await self.generate_structured_output(
@@ -720,6 +845,162 @@ class LocalModelService:
             )
 
         return session_character_id, update_result
+
+    async def _compute_slot_thinking_budget(
+        self,
+        prompt: str,
+        *,
+        output_tokens: int,
+        cap: int,
+    ) -> int:
+        """Compute a safe per-slot thinking budget bounded within one ``n_ctx`` slice.
+
+        Because background transition evaluations run concurrently alongside character
+        updates and sibling transition checks (up to ``max_concurrency`` active slots),
+        bounding each request inside a single ``n_ctx`` slice prevents unified KV-cache
+        overflow regardless of what runs in the remaining slots.
+
+        Args:
+            prompt: Prompt text whose token count is subtracted from the slot budget.
+            output_tokens: Reserved JSON output token allowance.
+            cap: Upper cap on the returned thinking token budget.
+
+        Returns:
+            Non-negative thinking token budget (``0`` if no spare context remains).
+        """
+        safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
+            self.n_ctx
+        )
+        max_possible_budget = self.n_ctx - safety_margin - output_tokens
+        if max_possible_budget <= 0:
+            return 0
+
+        prompt_tokens = await asyncio.to_thread(self.count_tokens, prompt)
+        available_tokens = max_possible_budget - prompt_tokens
+        return max(0, min(available_tokens, cap))
+
+    async def _evaluate_background_transition(
+        self,
+        prompt: str,
+        validation_context: dict[str, object] | None,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> int | None:
+        """Run one background transition evaluation guarded by ``semaphore``.
+
+        Args:
+            prompt: Assembled background transition evaluation prompt.
+            validation_context: Pydantic validation context containing ``allowed_target_backgrounds``.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Selected target background ID if a transition was triggered, otherwise ``None``.
+        """
+        thinking_budget = await self._compute_slot_thinking_budget(
+            prompt,
+            output_tokens=BACKGROUND_TRANSITION_OUTPUT_TOKENS,
+            cap=min(BACKGROUND_TRANSITION_THINKING_BUDGET_CAP, self.max_tokens),
+        )
+        enable_thinking = thinking_budget > 0
+        async with semaphore:
+            response = await self.generate_structured_output(
+                prompt,
+                BackgroundTransitionResponse,
+                max_tokens=BACKGROUND_TRANSITION_OUTPUT_TOKENS + thinking_budget,
+                temperature=BACKGROUND_TRANSITION_TEMPERATURE,
+                max_retries=max_retries,
+                validation_context=validation_context,
+                enable_thinking=enable_thinking,
+                thinking_budget_tokens=thinking_budget if enable_thinking else None,
+            )
+
+        if isinstance(response.decision, TransitionBackgroundDecision):
+            return response.decision.target_background_id
+        return None
+
+    async def _run_narrative_transition(
+        self,
+        session_narrative_id: int,
+        story_result: StoryCreationResponse,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> int | None:
+        """Evaluate outgoing narrative background transitions, skipping when none exist.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            story_result: Newly generated story output for the current turn.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Target ``SessionNarrativeBackground`` ID if transitioned, otherwise ``None``.
+        """
+        prepared = await asyncio.to_thread(
+            self.llm_service.create_narrative_transition_prompt_and_validation_context,
+            session_narrative_id,
+            story_result,
+        )
+        if prepared is None:
+            return None
+
+        prompt, validation_context = prepared
+        return await self._evaluate_background_transition(
+            prompt,
+            validation_context,
+            semaphore,
+            max_retries=max_retries,
+        )
+
+    async def _run_character_pipeline(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> tuple[int, CharacterUpdateResponse, int | None]:
+        """Run one character's update followed immediately by its transition check on the shared pool.
+
+        Args:
+            session_character_id: Target ``SessionCharacter`` ID.
+            story_result: Newly generated story output for the current turn.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Tuple of ``(session_character_id, CharacterUpdateResponse, next_background_id)``.
+        """
+        update_prompt, update_validation_context = await asyncio.to_thread(
+            self.llm_service.create_character_update_prompt_and_validation_context,
+            session_character_id,
+            story_result,
+        )
+        _, update_result = await self._generate_character_update(
+            session_character_id,
+            update_prompt,
+            update_validation_context,
+            semaphore,
+            max_retries,
+        )
+
+        prepared_transition = await asyncio.to_thread(
+            self.llm_service.create_character_transition_prompt_and_validation_context,
+            session_character_id,
+            story_result,
+            update_result,
+        )
+        if prepared_transition is None:
+            return session_character_id, update_result, None
+
+        transition_prompt, transition_validation_context = prepared_transition
+        next_background_id = await self._evaluate_background_transition(
+            transition_prompt,
+            transition_validation_context,
+            semaphore,
+            max_retries=max_retries,
+        )
+        return session_character_id, update_result, next_background_id
 
     async def _generate_summary_result(
         self,
@@ -734,6 +1015,9 @@ class LocalModelService:
         Args:
             task: Story or character-memory summary subtask to execute.
             semaphore: Concurrency limiter shared across the summary batch.
+
+        Returns:
+            Tuple pairing the executed subtask with its validated summary response.
         """
         async with semaphore:
             summary_result = await self.generate_structured_output(
@@ -755,6 +1039,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             sample_user_input: Representative user input text used for token projection.
+
+        Returns:
+            A :class:`StorySummaryTask` if compaction is needed, otherwise ``None``.
         """
         token_counter = self.make_token_counter()
         current_story_cutoff = await asyncio.to_thread(
@@ -796,6 +1083,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             session_character_ids: IDs of involved ``SessionCharacter`` rows to evaluate.
+
+        Returns:
+            List of :class:`CharacterMemorySummaryTask` items for characters needing compaction.
         """
         token_counter = self.make_token_counter()
         character_cutoff_indices = await asyncio.to_thread(
@@ -877,6 +1167,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             user_input: User action or direction text driving the turn.
+
+        Returns:
+            Async queue receiving :class:`StreamQueueItem` events for the turn.
         """
         stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
 
@@ -906,6 +1199,9 @@ class LocalModelService:
 
         Args:
             prompt: Full user prompt sent to the model, including any retry feedback.
+
+        Returns:
+            Non-negative thinking token budget (``0`` when no spare context remains).
         """
         total_ctx = self.n_ctx * self.max_concurrency
         safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
@@ -943,6 +1239,12 @@ class LocalModelService:
             validation_context: Optional context dictionary passed to Pydantic validation.
             enable_thinking: Whether to enable per-request reasoning via
                 ``chat_template_kwargs`` (defaults to ``False``).
+
+        Returns:
+            Validated instance of ``response_model``.
+
+        Raises:
+            ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
         """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
@@ -992,8 +1294,8 @@ class LocalModelService:
         if isinstance(task, StoryCreationTask):
             session_narrative_id = task.session_narrative_id
             if task.prompt is None:
-                prompt, validation_context = await asyncio.to_thread(
-                    lambda: self.llm_service.create_story_prompt_and_validation_context(
+                prompt, validation_context, background_metadata = await asyncio.to_thread(
+                    lambda: self.llm_service.create_story_prompt_and_stream_context(
                         session_narrative_id,
                         task.user_input,
                     )
@@ -1001,9 +1303,13 @@ class LocalModelService:
 
                 task.prompt = prompt
                 task.validation_context = validation_context
+                task.background_metadata = background_metadata
 
             try:
-                parser = StreamJsonParser(task.validation_context)
+                parser = StreamJsonParser(
+                    task.validation_context,
+                    background_metadata=task.background_metadata,
+                )
                 full_prompt = task.prompt + task.error_history
                 # Enable bounded thinking only when the unified KV cache has spare
                 # room beyond the prompt, safety margin, and JSON output allowance.
@@ -1050,7 +1356,7 @@ class LocalModelService:
                             await task.stream_queue.put(
                                 StreamQueueItem(
                                     type=item_type,
-                                    content=item
+                                    content=item,
                                 )
                             )
                 finally:
@@ -1096,6 +1402,7 @@ class LocalModelService:
                             error_history=task.error_history + "\n" + feedback,
                             stream_queue=task.stream_queue,
                             validation_context=task.validation_context,
+                            background_metadata=task.background_metadata,
                             retry_count=task.retry_count + 1,
                             max_retries=task.max_retries,
                             user_input=task.user_input
@@ -1114,51 +1421,78 @@ class LocalModelService:
 
             session_character_ids = list(story_result.involved_character_ids)
 
-            if session_character_ids:
-                character_update_inputs: list[tuple[int, str, dict[str, object] | None]] = []
-                for session_character_id in session_character_ids:
-                    prompt, validation_context = await asyncio.to_thread(
-                        self.llm_service.create_character_update_prompt_and_validation_context,
+            # Share one concurrency pool across narrative transition evaluation and
+            # per-character (update -> transition) pipelines, then commit everything
+            # atomically against pre-transition active background IDs BEFORE applying
+            # post-turn background transitions for subsequent turns.
+            semaphore = asyncio.Semaphore(self.max_concurrency)
+            narrative_transition_task = asyncio.create_task(
+                self._run_narrative_transition(
+                    session_narrative_id,
+                    story_result,
+                    semaphore,
+                    task.max_retries,
+                )
+            )
+            character_pipeline_tasks = [
+                asyncio.create_task(
+                    self._run_character_pipeline(
                         session_character_id,
                         story_result,
+                        semaphore,
+                        task.max_retries,
                     )
-                    character_update_inputs.append((session_character_id, prompt, validation_context))
+                )
+                for session_character_id in session_character_ids
+            ]
+            all_post_story_tasks: list[asyncio.Task[Any]] = [
+                narrative_transition_task,
+                *character_pipeline_tasks,
+            ]
 
-                semaphore = asyncio.Semaphore(self.max_concurrency)
-                character_update_tasks = [
-                    asyncio.create_task(
-                        self._generate_character_update(
-                            session_character_id,
-                            prompt,
-                            validation_context,
-                            semaphore,
-                            task.max_retries,
-                        )
+            try:
+                gathered = await asyncio.gather(*all_post_story_tasks)
+            except BaseException as exc:
+                for post_task in all_post_story_tasks:
+                    if not post_task.done():
+                        post_task.cancel()
+                await asyncio.gather(*all_post_story_tasks, return_exceptions=True)
+
+                if isinstance(exc, ExceedMaxRetriesError):
+                    await task.stream_queue.put(
+                        StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
                     )
-                    for session_character_id, prompt, validation_context in character_update_inputs
-                ]
-                try:
-                    character_updates = list(await asyncio.gather(*character_update_tasks))
-                except BaseException as exc:
-                    for update_task in character_update_tasks:
-                        if not update_task.done():
-                            update_task.cancel()
-                    await asyncio.gather(*character_update_tasks, return_exceptions=True)
+                    logger.error(f"Post-story update/transition validation failed: {exc}")
+                    return
+                raise
 
-                    if isinstance(exc, ExceedMaxRetriesError):
-                        await task.stream_queue.put(
-                            StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
-                        )
-                        logger.error(f"Character update validation failed: {exc}")
-                        return
-                    raise
+            narrative_next_background_id: int | None = gathered[0]
+            character_results: list[tuple[int, CharacterUpdateResponse, int | None]] = list(
+                gathered[1:]
+            )
+            character_updates = [
+                (session_character_id, update_result)
+                for session_character_id, update_result, _ in character_results
+            ]
+            character_next_background_ids = {
+                session_character_id: next_background_id
+                for session_character_id, _, next_background_id in character_results
+                if next_background_id is not None
+            }
 
+            if (
+                character_updates
+                or narrative_next_background_id is not None
+                or character_next_background_ids
+            ):
                 persisted_turn = await asyncio.to_thread(
                     self.llm_service.push_story_and_character_updates,
                     session_narrative_id,
                     task.user_input,
                     story_result,
                     character_updates,
+                    narrative_next_background_id=narrative_next_background_id,
+                    character_next_background_ids=character_next_background_ids or None,
                 )
             else:
                 persisted_turn = await asyncio.to_thread(
@@ -1300,6 +1634,9 @@ class LocalModelService:
 
         Args:
             stream_queue: Async queue populated by :meth:`process_task`.
+
+        Yields:
+            :class:`StreamQueueItem` events until ``done`` or ``error_fail``.
         """
         while True:
             item = await stream_queue.get()
@@ -1320,6 +1657,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             user_input: User action or direction text driving the turn.
+
+        Yields:
+            :class:`StreamQueueItem` events until ``done`` or ``error_fail``.
         """
         stream_queue = await self.schedule_story_creation(
             session_narrative_id,

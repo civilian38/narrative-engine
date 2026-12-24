@@ -1,10 +1,15 @@
+"""CRUD service for story turns within a session narrative."""
+
 from sqlalchemy import select, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from narrative_engine.domain.database import Database
 from narrative_engine.domain.models import (
+    DialogueType,
+    SessionCharacter,
     SessionDialogue,
     SessionNarrative,
+    SessionNarrativeBackground,
     SessionTurn,
 )
 from narrative_engine.domain.schemas.session_turn import (
@@ -13,7 +18,7 @@ from narrative_engine.domain.schemas.session_turn import (
     SessionTurnList,
     SessionTurnUpdate,
 )
-from narrative_engine.exceptions import ResourceNotFoundError
+from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
 
 class SessionTurnService:
     """CRUD service for :class:`SessionTurn` records."""
@@ -33,6 +38,7 @@ class SessionTurnService:
         session_dialogues: list[SessionDialogue],
         event_summary: str = "",
         backdrop: str | None = None,
+        background_id: int | None = None,
     ) -> SessionTurnRetrieve:
         """Append a new story turn with the next sequential ``turn_index``.
 
@@ -42,6 +48,18 @@ class SessionTurnService:
             session_dialogues: Attached ``SessionDialogue`` ORM instances.
             event_summary: Objective factual summary of the turn (<=400 chars).
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
+            background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
+                defaults to the session narrative's current ``background_id``.
+
+        Returns:
+            The created :class:`SessionTurnRetrieve` record with ordered dialogues.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
+            InvalidOperationError: If ``background_id`` belongs to another session or the session
+                has no active ``background_id``.
+            pydantic.ValidationError: If turn fields fail validation.
+            sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
@@ -50,6 +68,26 @@ class SessionTurnService:
                     resource="SessionNarrative",
                     resource_id=session_narrative_id,
                 )
+
+            if background_id is None:
+                if session_narrative.background_id is None:
+                    raise InvalidOperationError(
+                        f"SessionNarrative id={session_narrative_id} has no active background_id."
+                    )
+                resolved_background_id = session_narrative.background_id
+            else:
+                target_bg = session.get(SessionNarrativeBackground, background_id)
+                if target_bg is None:
+                    raise ResourceNotFoundError(
+                        resource="SessionNarrativeBackground",
+                        resource_id=background_id,
+                    )
+                if target_bg.session_narrative_id != session_narrative_id:
+                    raise InvalidOperationError(
+                        f"SessionNarrativeBackground id={background_id} does not belong to "
+                        f"SessionNarrative id={session_narrative_id}."
+                    )
+                resolved_background_id = background_id
 
             next_turn_index = session.scalar(
                 select(func.max(SessionTurn.turn_index))
@@ -70,7 +108,18 @@ class SessionTurnService:
                 event_summary=event_summary,
                 backdrop=backdrop,
                 session_narrative_id=session_narrative_id,
+                background_id=resolved_background_id,
             )
+
+            for dialogue in session_dialogues:
+                if (
+                    dialogue.kind == DialogueType.Dialogue
+                    and dialogue.speaker_id is not None
+                    and dialogue.speaker_background_id is None
+                ):
+                    speaker = session.get(SessionCharacter, dialogue.speaker_id)
+                    if speaker is not None and speaker.background_id is not None:
+                        dialogue.speaker_background_id = speaker.background_id
 
             session_turn = SessionTurn(
                 **data.model_dump(),
@@ -80,8 +129,21 @@ class SessionTurnService:
             session.add(session_turn)
             session.flush()
 
+            session.expire(session_turn, ["background", "session_dialogues"])
+            loaded = session.get(
+                SessionTurn,
+                session_turn.id,
+                options=[
+                    joinedload(SessionTurn.background),
+                    selectinload(SessionTurn.session_dialogues).joinedload(
+                        SessionDialogue.speaker_background
+                    ),
+                ],
+            )
+            assert loaded is not None
+
             result = SessionTurnRetrieve.model_validate(
-                session_turn
+                loaded
             )
 
         return result
@@ -91,13 +153,22 @@ class SessionTurnService:
 
         Args:
             resource_id: Primary key of the ``SessionTurn``.
+
+        Returns:
+            The matching :class:`SessionTurnRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_turn = session.get(
                 SessionTurn,
                 resource_id,
                 options=[
-                    selectinload(SessionTurn.session_dialogues)
+                    joinedload(SessionTurn.background),
+                    selectinload(SessionTurn.session_dialogues).joinedload(
+                        SessionDialogue.speaker_background
+                    ),
                 ],
             )
 
@@ -121,8 +192,13 @@ class SessionTurnService:
         Args:
             search_term: Optional substring filter matched against ``user_input``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionTurnList` summaries.
         """
-        statement = select(SessionTurn)
+        statement = select(SessionTurn).options(
+            joinedload(SessionTurn.background)
+        )
 
         if session_narrative_id is not None:
             statement = statement.where(
@@ -159,6 +235,13 @@ class SessionTurnService:
         Args:
             resource_id: Primary key of the ``SessionTurn`` to update.
             **kwargs: Fields accepted by :class:`SessionTurnUpdate`.
+
+        Returns:
+            The updated :class:`SessionTurnRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = SessionTurnUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -168,7 +251,10 @@ class SessionTurnService:
                 SessionTurn,
                 resource_id,
                 options=[
-                    selectinload(SessionTurn.session_dialogues)
+                    joinedload(SessionTurn.background),
+                    selectinload(SessionTurn.session_dialogues).joinedload(
+                        SessionDialogue.speaker_background
+                    ),
                 ],
             )
 
@@ -192,6 +278,9 @@ class SessionTurnService:
 
         Args:
             resource_id: Primary key of the ``SessionTurn`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_turn = session.get(SessionTurn, resource_id)

@@ -1,3 +1,5 @@
+"""Discovery, CUDA matching, and automatic download for ``llama-server`` binaries."""
+
 import platform
 import re
 import shutil
@@ -15,7 +17,12 @@ ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz")
 
 
 def _detect_nvidia_cuda_version() -> tuple[int, int] | None:
-    """Return ``(major, minor)`` CUDA version reported by ``nvidia-smi``, or ``None`` if unavailable."""
+    """Return the ``(major, minor)`` CUDA version reported by ``nvidia-smi``.
+
+    Returns:
+        ``(major, minor)`` CUDA version tuple, or ``None`` if no NVIDIA GPU or
+        ``nvidia-smi`` is available.
+    """
     if shutil.which("nvidia-smi") is None:
         return None
     try:
@@ -37,15 +44,22 @@ def _detect_nvidia_cuda_version() -> tuple[int, int] | None:
 
 
 def _has_nvidia_gpu() -> bool:
-    """Return whether an NVIDIA GPU is detected via ``nvidia-smi``."""
+    """Return whether an NVIDIA GPU is detected via ``nvidia-smi``.
+
+    Returns:
+        ``True`` if an NVIDIA GPU is detected, otherwise ``False``.
+    """
     return _detect_nvidia_cuda_version() is not None
 
 
 def _parse_cuda_version_from_asset_name(asset_name: str) -> tuple[int, int] | None:
-    """Extract ``(major, minor)`` CUDA version from a release asset filename.
+    """Extract the ``(major, minor)`` CUDA version from a release asset filename.
 
     Args:
         asset_name: Release asset filename to parse.
+
+    Returns:
+        ``(major, minor)`` CUDA version tuple, or ``None`` if no CUDA tag is present.
     """
     match = re.search(r"cuda-(\d+)\.(\d+)", asset_name.lower())
     if not match:
@@ -54,7 +68,11 @@ def _parse_cuda_version_from_asset_name(asset_name: str) -> tuple[int, int] | No
 
 
 def _select_asset_keywords() -> list[str]:
-    """Build ordered release-asset filename keywords for the current OS, CPU, and GPU."""
+    """Build ordered release-asset filename keywords for the current OS, CPU, and GPU.
+
+    Returns:
+        Priority-ordered list of platform/backend filename substrings.
+    """
     system_name = platform.system().lower()
     machine = platform.machine().lower()
     is_arm = machine in ("arm64", "aarch64")
@@ -79,6 +97,9 @@ def _find_binary(bin_dir: Path) -> Path | None:
 
     Args:
         bin_dir: Directory to search for the executable.
+
+    Returns:
+        Path to the discovered ``llama-server`` executable, or ``None`` if not found.
     """
     executable_name = "llama-server.exe" if platform.system().lower() == "windows" else "llama-server"
     if not bin_dir.exists():
@@ -94,13 +115,20 @@ def _binary_has_cuda_backend(server_binary: Path) -> bool:
 
     Args:
         server_binary: Path to an existing ``llama-server`` executable.
+
+    Returns:
+        ``True`` if a ``*ggml-cuda*`` library exists in ``server_binary.parent``.
     """
     parent = server_binary.parent
     return any(parent.glob("*ggml-cuda*"))
 
 
 def _needs_cuda_binary() -> bool:
-    """Return whether this platform should prefer a CUDA-enabled ``llama-server`` binary."""
+    """Return whether this platform should prefer a CUDA-enabled ``llama-server`` binary.
+
+    Returns:
+        ``True`` on Linux or Windows with a detected NVIDIA GPU, otherwise ``False``.
+    """
     system_name = platform.system().lower()
     return system_name in ("linux", "windows") and _has_nvidia_gpu()
 
@@ -120,6 +148,10 @@ def _select_release_assets(
         arch: Target CPU architecture label (e.g., ``"x64"`` or ``"arm64"``).
         driver_cuda_version: Installed NVIDIA driver ``(major, minor)`` CUDA version,
             or ``None`` when unavailable.
+
+    Returns:
+        Tuple of ``(server_asset, cudart_asset)`` metadata dicts, where either entry
+        is ``None`` if not matched or not required.
     """
     for release in releases:
         assets = release.get("assets", [])
@@ -165,6 +197,9 @@ def _find_matching_cudart_asset(assets: list[dict], server_asset_name: str) -> d
     Args:
         assets: Release asset metadata dicts from a single GitHub release.
         server_asset_name: Filename of the selected ``llama-*`` CUDA server archive.
+
+    Returns:
+        Matching ``cudart-*`` asset metadata dict, or ``None`` if unavailable.
     """
     lower_server = server_asset_name.lower()
     bin_idx = lower_server.find("-bin-")
@@ -244,6 +279,14 @@ async def ensure_llama_server(
             Defaults to :func:`narrative_engine.config.get_default_bin_dir`.
         release_tag: Optional specific ``llama.cpp`` GitHub release tag; uses the
             latest compatible release when ``None``.
+
+    Returns:
+        Path to the local ``llama-server`` executable.
+
+    Raises:
+        RuntimeError: If no compatible release binary is found or the downloaded
+            archive does not contain a ``llama-server`` executable.
+        httpx.HTTPStatusError: If GitHub API or asset download requests fail.
     """
     resolved_bin_dir = (
         Path(bin_dir).expanduser()

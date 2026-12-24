@@ -2,21 +2,33 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
+from narrative_engine.config import (
+    MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH,
+    MAX_CHARACTER_BACKGROUND_LENGTH,
+)
 from narrative_engine.domain.models import (
     DialogueType,
     SessionCharacter,
+    SessionCharacterBackground,
+    SessionCharacterBackgroundTransition,
     SessionCharacterMemory,
     SessionCharacterOpinion,
     SessionDialogue,
     SessionNarrative,
+    SessionNarrativeBackground,
+    SessionNarrativeBackgroundTransition,
     SessionTurn,
     TemplateCharacter,
+    TemplateCharacterBackground,
+    TemplateCharacterBackgroundTransition,
+    TemplateNarrativeBackground,
+    TemplateNarrativeBackgroundTransition,
 )
 from narrative_engine.exceptions import InvalidOperationError, ResourceNotFoundError
 
 
 def story_data(engine):
-    template = engine.create_template_narrative("Quest", "World", "Start")
+    template = engine.create_template_narrative_with_background("Quest", "World", "Start")
     story = engine.create_session_narrative(template.id)
     alice = engine.create_session_character(story.id, "Alice", "A", "Well")
     bob = engine.create_session_character(story.id, "Bob", "B", "Well")
@@ -32,8 +44,8 @@ def test_sqlite_foreign_keys_are_enabled(engine):
 
 
 @pytest.mark.parametrize("invalid", [
-    lambda data: SessionTurn(session_narrative_id=data[1].id, turn_index=-1, user_input="x"),
-    lambda data: SessionTurn(session_narrative_id=data[1].id, turn_index=0, user_input="duplicate"),
+    lambda data: SessionTurn(session_narrative_id=data[1].id, background_id=data[1].background_id, turn_index=-1, user_input="x"),
+    lambda data: SessionTurn(session_narrative_id=data[1].id, background_id=data[1].background_id, turn_index=0, user_input="duplicate"),
 ])
 def test_turn_index_constraints(engine, invalid):
     data = story_data(engine)
@@ -120,24 +132,43 @@ def test_session_character_memories_are_ordered_by_turn_index(engine):
     with engine.database.session() as session:
         story = SessionNarrative(
             title="Quest",
-            world_description="World",
             situation="Start",
         )
         session.add(story)
         session.flush()
 
+        background = SessionNarrativeBackground(
+            session_narrative_id=story.id,
+            name="default",
+            background="World",
+        )
+        session.add(background)
+        session.flush()
+        story.background_id = background.id
+        session.flush()
+
         character = SessionCharacter(
             session_narrative_id=story.id,
             name="Mira",
-            background_description="Scout",
             status="Healthy",
         )
         session.add(character)
         session.flush()
 
+        char_bg = SessionCharacterBackground(
+            session_character_id=character.id,
+            name="default",
+            background="Scout",
+        )
+        session.add(char_bg)
+        session.flush()
+        character.background_id = char_bg.id
+        session.flush()
+
         turns = [
             SessionTurn(
                 session_narrative_id=story.id,
+                background_id=background.id,
                 turn_index=i,
                 user_input=f"Turn {i}",
             )
@@ -170,3 +201,319 @@ def test_session_character_memories_are_ordered_by_turn_index(engine):
 
     # Then
     assert actual_turn_indices == [0, 1, 2]
+
+
+def test_dynamic_background_and_transition_db_constraints(engine):
+    t1 = engine.create_template_narrative_with_background("T1", "World 1", "Start")
+    t1_bg2 = engine.create_template_narrative_background(t1.id, "alt", "World 1B")
+    t2 = engine.create_template_narrative_with_background("T2", "World 2", "Start")
+    s1 = engine.create_session_narrative(t1.id)
+    s2 = engine.create_session_narrative(t2.id)
+
+    s1_bgs = engine.list_session_narrative_backgrounds(session_narrative_id=s1.id)
+    s1_bg1 = s1.background_id
+    s1_bg2 = next(bg.id for bg in s1_bgs if bg.id != s1_bg1)
+
+    # Duplicate (from_background_id, to_background_id) on template transition violates unique constraint.
+    engine.create_template_narrative_background_transition(
+        t1.id, t1.initial_background_id, t1_bg2.id, "First"
+    )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateNarrativeBackgroundTransition(
+                    template_narrative_id=t1.id,
+                    from_background_id=t1.initial_background_id,
+                    to_background_id=t1_bg2.id,
+                    condition="Duplicate",
+                )
+            )
+            session.flush()
+
+    # SessionNarrativeBackgroundTransition DB constraints: self-loop, cross-session, condition length, duplicate pair.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrativeBackgroundTransition(
+                    session_narrative_id=s1.id,
+                    from_background_id=s1_bg1,
+                    to_background_id=s1_bg1,
+                    condition="Self",
+                )
+            )
+            session.flush()
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrativeBackgroundTransition(
+                    session_narrative_id=s1.id,
+                    from_background_id=s1_bg1,
+                    to_background_id=s2.background_id,
+                    condition="Cross session",
+                )
+            )
+            session.flush()
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrativeBackgroundTransition(
+                    session_narrative_id=s1.id,
+                    from_background_id=s1_bg1,
+                    to_background_id=s1_bg2,
+                    condition="c" * (MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH + 1),
+                )
+            )
+            session.flush()
+
+    with engine.database.session() as session:
+        session.add(
+            SessionNarrativeBackgroundTransition(
+                session_narrative_id=s1.id,
+                from_background_id=s1_bg1,
+                to_background_id=s1_bg2,
+                condition="Valid session transition",
+            )
+        )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionNarrativeBackgroundTransition(
+                    session_narrative_id=s1.id,
+                    from_background_id=s1_bg1,
+                    to_background_id=s1_bg2,
+                    condition="Duplicate session transition",
+                )
+            )
+            session.flush()
+
+    # Direct DB deletion of an actively referenced TemplateNarrativeBackground or SessionNarrativeBackground fails at commit.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            bg_row = session.get(TemplateNarrativeBackground, t1.initial_background_id)
+            assert bg_row is not None
+            session.delete(bg_row)
+
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            sbg_row = session.get(SessionNarrativeBackground, s1.background_id)
+            assert sbg_row is not None
+            session.delete(sbg_row)
+
+
+def test_dynamic_character_background_transition_and_dialogue_db_constraints(engine):
+    t = engine.create_template_narrative_with_background("T", "World", "Start")
+    tc1 = engine.create_template_character_with_background(t.id, "Alice", "Alice BG 1", "Calm")
+    tc1_bg2 = engine.create_template_character_background(tc1.id, "alt", "Alice BG 2")
+    tc2 = engine.create_template_character_with_background(t.id, "Bob", "Bob BG 1", "Calm")
+
+    s = engine.create_session_narrative(t.id)
+    alice, bob = s.session_characters
+    alice_bgs = engine.list_session_character_backgrounds(session_character_id=alice.id)
+    alice_bg1 = alice.background_id
+    alice_bg2 = next(bg.id for bg in alice_bgs if bg.id != alice_bg1)
+    turn = engine.create_session_turn(s.id, "Speak", [])
+
+    # Length & uniqueness constraints on template/session character backgrounds and transitions.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackground(
+                    template_character_id=tc1.id,
+                    name="too_long",
+                    background="b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackground(
+                    template_character_id=tc1.id,
+                    name="default",
+                    background="Duplicate name",
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackground(
+                    session_character_id=alice.id,
+                    name="too_long",
+                    background="b" * (MAX_CHARACTER_BACKGROUND_LENGTH + 1),
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackground(
+                    session_character_id=alice.id,
+                    name="default",
+                    background="Duplicate session name",
+                )
+            )
+            session.flush()
+
+    # TemplateCharacterBackgroundTransition: self-loop, cross-character, condition length, duplicate pair.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackgroundTransition(
+                    template_character_id=tc1.id,
+                    from_background_id=tc1.initial_background_id,
+                    to_background_id=tc1.initial_background_id,
+                    condition="Self",
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackgroundTransition(
+                    template_character_id=tc1.id,
+                    from_background_id=tc1.initial_background_id,
+                    to_background_id=tc2.initial_background_id,
+                    condition="Cross",
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackgroundTransition(
+                    template_character_id=tc1.id,
+                    from_background_id=tc1.initial_background_id,
+                    to_background_id=tc1_bg2.id,
+                    condition="c" * (MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH + 1),
+                )
+            )
+            session.flush()
+    engine.create_template_character_background_transition(
+        tc1.id, tc1.initial_background_id, tc1_bg2.id, "First"
+    )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                TemplateCharacterBackgroundTransition(
+                    template_character_id=tc1.id,
+                    from_background_id=tc1.initial_background_id,
+                    to_background_id=tc1_bg2.id,
+                    condition="Duplicate",
+                )
+            )
+            session.flush()
+
+    # SessionCharacterBackgroundTransition: self-loop, cross-character, condition length, duplicate pair.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackgroundTransition(
+                    session_character_id=alice.id,
+                    from_background_id=alice_bg1,
+                    to_background_id=alice_bg1,
+                    condition="Self",
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackgroundTransition(
+                    session_character_id=alice.id,
+                    from_background_id=alice_bg1,
+                    to_background_id=bob.background_id,
+                    condition="Cross",
+                )
+            )
+            session.flush()
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackgroundTransition(
+                    session_character_id=alice.id,
+                    from_background_id=alice_bg1,
+                    to_background_id=alice_bg2,
+                    condition="c" * (MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH + 1),
+                )
+            )
+            session.flush()
+    with engine.database.session() as session:
+        session.add(
+            SessionCharacterBackgroundTransition(
+                session_character_id=alice.id,
+                from_background_id=alice_bg1,
+                to_background_id=alice_bg2,
+                condition="Valid",
+            )
+        )
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            session.add(
+                SessionCharacterBackgroundTransition(
+                    session_character_id=alice.id,
+                    from_background_id=alice_bg1,
+                    to_background_id=alice_bg2,
+                    condition="Duplicate",
+                )
+            )
+            session.flush()
+
+    # Direct DB deletion of referenced character backgrounds fails at commit.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            row = session.get(TemplateCharacterBackground, tc1.initial_background_id)
+            assert row is not None
+            session.delete(row)
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            row = session.get(SessionCharacterBackground, alice.background_id)
+            assert row is not None
+            session.delete(row)
+
+    # Deferred composite FKs reject cross-character initial_background_id / background_id.
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            row = session.get(TemplateCharacter, tc1.id)
+            assert row is not None
+            row.initial_background_id = tc2.initial_background_id
+    with pytest.raises(IntegrityError):
+        with engine.database.session() as session:
+            row = session.get(SessionCharacter, alice.id)
+            assert row is not None
+            row.background_id = bob.background_id
+
+    # SessionDialogue.speaker_background_id DB constraints.
+    invalid_dialogues = [
+        SessionDialogue(
+            session_turn_id=turn.id,
+            position=0,
+            kind=DialogueType.Dialogue,
+            speaker_id=alice.id,
+            speaker_background_id=None,
+            content="Missing speaker bg",
+        ),
+        SessionDialogue(
+            session_turn_id=turn.id,
+            position=1,
+            kind=DialogueType.Narration,
+            speaker_id=None,
+            speaker_background_id=alice.background_id,
+            content="Narration with speaker bg",
+        ),
+        SessionDialogue(
+            session_turn_id=turn.id,
+            position=2,
+            kind=DialogueType.Dialogue,
+            speaker_id=alice.id,
+            speaker_background_id=bob.background_id,
+            content="Wrong speaker bg owner",
+        ),
+    ]
+    for bad in invalid_dialogues:
+        with pytest.raises(IntegrityError):
+            with engine.database.session() as session:
+                session.add(bad)
+                session.flush()

@@ -1,3 +1,5 @@
+"""Default paths, context-budget constants, and text length bounds for Narrative Engine."""
+
 import os
 from pathlib import Path
 
@@ -9,7 +11,11 @@ DEFAULT_BIN_DIR = DEFAULT_CACHE_DIR / "bin"
 
 
 def get_default_cache_dir() -> Path:
-    """Return the default cache root, honoring ``NARRATIVE_ENGINE_CACHE_DIR``."""
+    """Return the default cache root directory, honoring ``NARRATIVE_ENGINE_CACHE_DIR``.
+
+    Returns:
+        Expanded cache root :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_CACHE_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -17,7 +23,14 @@ def get_default_cache_dir() -> Path:
 
 
 def get_default_model_dir() -> Path:
-    """Return the default GGUF model cache directory, honoring env overrides."""
+    """Return the default GGUF model cache directory, honoring environment overrides.
+
+    Checks ``NARRATIVE_ENGINE_MODEL_DIR`` first, then ``NARRATIVE_ENGINE_CACHE_DIR``,
+    and falls back to ``MODEL_DIR``.
+
+    Returns:
+        Expanded GGUF model cache :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_MODEL_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -28,7 +41,14 @@ def get_default_model_dir() -> Path:
 
 
 def get_default_bin_dir() -> Path:
-    """Return the default ``llama-server`` cache directory, honoring env overrides."""
+    """Return the default ``llama-server`` cache directory, honoring environment overrides.
+
+    Checks ``NARRATIVE_ENGINE_BIN_DIR`` first, then ``NARRATIVE_ENGINE_CACHE_DIR``,
+    and falls back to ``DEFAULT_BIN_DIR``.
+
+    Returns:
+        Expanded binary cache :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_BIN_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -48,6 +68,10 @@ DEFAULT_LANGUAGE = "en"
 MAX_OPINION_LENGTH = 300
 MAX_MEMORY_LENGTH = 500
 MAX_TURN_EVENT_SUMMARY_LENGTH = 400
+MAX_WORLD_BACKGROUND_LENGTH = 1000
+MAX_BACKGROUND_NAME_LENGTH = 100
+MAX_BACKGROUND_TRANSITION_CONDITION_LENGTH = 500
+MAX_CHARACTER_BACKGROUND_LENGTH = 1000
 MAX_CHARACTER_STATUS_LENGTH = 500
 MAX_WORLD_SITUATION_LENGTH = 1000
 # Short visual marker tag limits (e.g. scene backdrop / character expression asset tags, <=30 chars).
@@ -79,6 +103,11 @@ CHARACTER_MIN_VERBATIM_MEMORIES = 3
 
 # Default output token cap for character-update context budgeting.
 CHARACTER_UPDATE_MAX_TOKENS_CAP = 1536
+
+# Dynamic background transition evaluation parameters.
+BACKGROUND_TRANSITION_OUTPUT_TOKENS = 128
+BACKGROUND_TRANSITION_THINKING_BUDGET_CAP = MAX_TOKENS
+BACKGROUND_TRANSITION_TEMPERATURE = 0.0
 
 # Safety margin for chat framing, JSON schema overhead, and retries:
 # max(CONTEXT_SAFETY_MARGIN_MIN_TOKENS, int(n_ctx * CONTEXT_SAFETY_MARGIN_RATIO)).
