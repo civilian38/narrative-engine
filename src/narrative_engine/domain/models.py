@@ -1,3 +1,5 @@
+"""SQLAlchemy ORM models and SQLite constraints for Narrative Engine."""
+
 from typing import List
 from enum import Enum
 
@@ -1267,6 +1269,11 @@ class SessionTurn(Base):
 
     @property
     def background_name(self) -> str:
+        """Return the name of the active narrative background recorded for this turn.
+
+        Returns:
+            Name of the associated :class:`SessionNarrativeBackground`.
+        """
         return self.background.name
 
     session_narrative_id: Mapped[int] = mapped_column(
@@ -1421,6 +1428,12 @@ class SessionDialogue(Base):
 
     @property
     def speaker_background_name(self) -> str | None:
+        """Return the name of the speaker's active character background for this entry.
+
+        Returns:
+            Name of the associated :class:`SessionCharacterBackground`, or ``None``
+            for narration entries.
+        """
         return self.speaker_background.name if self.speaker_background is not None else None
 
     session_turn_id: Mapped[int] = mapped_column(

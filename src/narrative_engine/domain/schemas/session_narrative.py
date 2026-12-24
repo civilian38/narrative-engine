@@ -1,3 +1,5 @@
+"""Pydantic CRUD and compaction schemas for playable session narratives."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -15,6 +17,17 @@ from .session_narrative_background import SessionNarrativeBackgroundList
 
 
 def _normalize_optional_backdrop(value: str | None) -> str | None:
+    """Trim and validate an optional scene backdrop marker string.
+
+    Args:
+        value: Raw backdrop marker string or ``None``.
+
+    Returns:
+        Trimmed backdrop marker string, or ``None`` if empty or ``None``.
+
+    Raises:
+        ValueError: If the trimmed marker exceeds ``MAX_BACKDROP_LENGTH``.
+    """
     if value is None:
         return None
     stripped = value.strip()
@@ -37,6 +50,14 @@ class SessionNarrativeBase(BaseModel):
     @field_validator("current_backdrop", mode="before")
     @classmethod
     def validate_current_backdrop(cls, value: str | None) -> str | None:
+        """Trim and validate ``current_backdrop`` when given as a string.
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+
+        Returns:
+            Normalized backdrop marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_backdrop(value)
         return value
@@ -71,6 +92,9 @@ class SessionNarrativeUpdate(BaseModel):
 
         Args:
             value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError("Fields in a session narrative update cannot be null.")
@@ -79,6 +103,14 @@ class SessionNarrativeUpdate(BaseModel):
     @field_validator("current_backdrop", mode="before")
     @classmethod
     def validate_current_backdrop(cls, value: str | None) -> str | None:
+        """Trim and validate ``current_backdrop`` when given as a string.
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+
+        Returns:
+            Normalized backdrop marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_backdrop(value)
         return value

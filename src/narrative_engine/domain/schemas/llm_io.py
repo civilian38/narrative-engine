@@ -1,3 +1,5 @@
+"""Pydantic structured-output schemas, validators, and streaming event types for LLM I/O."""
+
 from typing import Annotated, Any, Literal, Self
 from enum import Enum
 
@@ -29,6 +31,13 @@ def _extract_allowed_ids(info: ValidationInfo) -> set[int]:
 
     Args:
         info: Pydantic validation info containing the runtime ``context`` dict.
+
+    Returns:
+        Set of permitted character IDs.
+
+    Raises:
+        InvalidOperationError: If neither ``allowed_ids`` nor ``allowed_character_names``
+            is provided in ``info.context``.
     """
     if not info.context:
         raise InvalidOperationError("The validation context must include 'allowed_ids'.")
@@ -44,6 +53,9 @@ def _extract_allowed_character_names(info: ValidationInfo) -> dict[int, str] | N
 
     Args:
         info: Pydantic validation info containing the runtime ``context`` dict.
+
+    Returns:
+        Copy of the character ID-to-name mapping, or ``None`` if absent.
     """
     if not info.context:
         return None
@@ -62,6 +74,9 @@ def _format_allowed_character_pairs(
     Args:
         allowed_character_names: Mapping of character IDs to expected DB names.
         allowed_ids: Set of character IDs permitted in the current context.
+
+    Returns:
+        Comma-separated ``"name(id:N)"`` string sorted by character ID.
     """
     return ", ".join(
         f"{name}(id:{character_id})"
@@ -88,6 +103,10 @@ def _validate_character_name_matches_id(
         id_field: Field name for ``character_id`` shown in error messages.
         name_field: Field name for ``character_name`` shown in error messages.
         extra_hint: Optional corrective instruction appended on mismatch.
+
+    Raises:
+        ValueError: If ``character_id`` is not allowed or ``character_name`` does not
+            match the expected DB name.
     """
     allowed_character_names = _extract_allowed_character_names(info)
     if allowed_character_names is None:
@@ -122,6 +141,12 @@ def _validate_single_allowed_id(value: int, info: ValidationInfo) -> int:
     Args:
         value: Character ID value to validate.
         info: Pydantic validation info containing ``allowed_ids``.
+
+    Returns:
+        Validated integer ID.
+
+    Raises:
+        ValueError: If ``value`` is not in ``allowed_ids``.
     """
     allowed_ids = _extract_allowed_ids(info)
     if value not in allowed_ids:
@@ -139,6 +164,9 @@ def _resolve_max_length(info: ValidationInfo, key: str, default: int) -> int:
         info: Pydantic validation info carrying optional locale length overrides.
         key: Context dictionary key to look up.
         default: Fallback maximum character length when ``key`` is absent.
+
+    Returns:
+        Effective integer maximum character length.
     """
     if info.context and key in info.context:
         return int(info.context[key])
@@ -146,7 +174,14 @@ def _resolve_max_length(info: ValidationInfo, key: str, default: int) -> int:
 
 
 def _extract_allowed_backdrops(info: ValidationInfo) -> list[str] | None:
-    """Extract optional allowed backdrop markers from Pydantic validation context."""
+    """Extract optional allowed backdrop markers from Pydantic validation context.
+
+    Args:
+        info: Pydantic validation info containing the runtime ``context`` dict.
+
+    Returns:
+        List of allowed backdrop marker strings, or ``None`` if unconfigured.
+    """
     if not info.context or "allowed_backdrops" not in info.context:
         return None
     allowed = info.context["allowed_backdrops"]
@@ -156,7 +191,14 @@ def _extract_allowed_backdrops(info: ValidationInfo) -> list[str] | None:
 
 
 def _extract_allowed_character_emotions(info: ValidationInfo) -> dict[int, list[str]] | None:
-    """Extract optional per-character allowed emotion markers from validation context."""
+    """Extract optional per-character allowed emotion markers from validation context.
+
+    Args:
+        info: Pydantic validation info containing the runtime ``context`` dict.
+
+    Returns:
+        Mapping of ``{character_id: allowed_emotions}``, or ``None`` if unconfigured.
+    """
     if not info.context or "allowed_character_emotions" not in info.context:
         return None
     mapping = info.context["allowed_character_emotions"]
@@ -166,7 +208,17 @@ def _extract_allowed_character_emotions(info: ValidationInfo) -> dict[int, list[
 
 
 def _extract_allowed_target_backgrounds(info: ValidationInfo) -> dict[int, str]:
-    """Extract required ``{target_background_id: target_background_name}`` map from context."""
+    """Extract required ``{target_background_id: target_background_name}`` map from context.
+
+    Args:
+        info: Pydantic validation info containing ``allowed_target_backgrounds``.
+
+    Returns:
+        Dictionary mapping permitted destination background IDs to their names.
+
+    Raises:
+        InvalidOperationError: If ``allowed_target_backgrounds`` is missing or ``None``.
+    """
     if not info.context or "allowed_target_backgrounds" not in info.context:
         raise InvalidOperationError(
             "The validation context must include 'allowed_target_backgrounds'."
@@ -192,6 +244,17 @@ def _validate_marker_value(
     normalization is applied. When ``allowed_values`` is empty, only ``None``
     is accepted; otherwise the value must exactly match one of the configured
     markers.
+
+    Args:
+        value: Raw marker string or ``None`` returned by the model.
+        allowed_values: Allowed marker list, empty list (forbidding non-null), or ``None`` (unrestricted).
+        field_label: Human-readable field label used in validation errors.
+
+    Returns:
+        Normalized marker string or ``None``.
+
+    Raises:
+        ValueError: If ``value`` violates the configured ``allowed_values`` constraint.
     """
     normalized = value.strip() or None if isinstance(value, str) else value
 
@@ -214,7 +277,15 @@ def _validate_marker_value(
 
 
 def _validate_backdrop_from_context(value: str | None, info: ValidationInfo) -> str | None:
-    """Validate a scene backdrop marker against ``allowed_backdrops`` in context."""
+    """Validate a scene backdrop marker against ``allowed_backdrops`` in context.
+
+    Args:
+        value: Raw backdrop marker string or ``None``.
+        info: Pydantic validation info containing optional ``allowed_backdrops``.
+
+    Returns:
+        Validated backdrop marker string or ``None``.
+    """
     allowed_backdrops = _extract_allowed_backdrops(info)
     return _validate_marker_value(value, allowed_backdrops, field_label="backdrop")
 
@@ -245,6 +316,15 @@ class BackdropValidationPayload(BaseModel):
     @field_validator("backdrop")
     @classmethod
     def validate_backdrop(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Validate the streamed ``backdrop`` field against context-configured markers.
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+            info: Pydantic validation info containing optional ``allowed_backdrops``.
+
+        Returns:
+            Validated backdrop marker string or ``None``.
+        """
         return _validate_backdrop_from_context(value, info)
 
 
@@ -263,9 +343,20 @@ def _require_schema_fields(*field_names: str):
     Marking ``backdrop`` and ``emotion`` as required in the exported schema guarantees
     ``backdrop`` is generated before ``contents`` and ``emotion`` is generated before
     ``content`` without omission (using ``null`` when no markers are configured).
+
+    Args:
+        *field_names: Property names to enforce as required in the exported JSON Schema.
+
+    Returns:
+        Schema post-processing callback suitable for ``ConfigDict(json_schema_extra=...)``.
     """
 
     def _patch_schema(schema: dict[str, Any]) -> None:
+        """Mutate the exported JSON Schema in place to require configured fields.
+
+        Args:
+            schema: Mutable JSON Schema dictionary generated by Pydantic.
+        """
         properties = schema.get("properties", {})
         required_set = set(schema.get("required", [])) | set(field_names)
         schema["required"] = [name for name in properties if name in required_set]
@@ -303,6 +394,9 @@ class LLMDialogueOutput(BaseModel):
         Args:
             info: Pydantic validation info containing ``allowed_character_names``
                 and ``allowed_character_emotions``.
+
+        Returns:
+            The validated dialogue output instance.
         """
         _validate_character_name_matches_id(
             self.speaker_id,
@@ -377,7 +471,15 @@ class StoryCreationResponse(BaseModel):
     @field_validator("backdrop")
     @classmethod
     def validate_backdrop(cls, value: str | None, info: ValidationInfo) -> str | None:
-        """Ensure ``backdrop`` matches one of the allowed backdrop markers (or ``None`` if unconfigured)."""
+        """Ensure ``backdrop`` matches one of the allowed backdrop markers (or ``None`` if unconfigured).
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+            info: Pydantic validation info containing optional ``allowed_backdrops``.
+
+        Returns:
+            Validated backdrop marker string or ``None``.
+        """
         return _validate_backdrop_from_context(value, info)
 
     @field_validator("event_summary")
@@ -388,6 +490,9 @@ class StoryCreationResponse(BaseModel):
         Args:
             value: Raw ``event_summary`` text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated ``event_summary`` string.
         """
         max_length = _resolve_max_length(
             info,
@@ -411,6 +516,9 @@ class StoryCreationResponse(BaseModel):
         Args:
             value: Raw ``new_world_situation`` text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated ``new_world_situation`` string.
         """
         max_length = _resolve_max_length(
             info,
@@ -431,6 +539,9 @@ class StoryCreationResponse(BaseModel):
 
         Args:
             value: List of validated ``AllowedId`` integers.
+
+        Returns:
+            Deduplicated list of character IDs preserving first-seen order.
         """
         # Remove duplicates while preserving order after validating each AllowedId element
         return list(dict.fromkeys(value))
@@ -458,6 +569,9 @@ class OpinionAlter(BaseModel):
 
         Args:
             info: Pydantic validation info containing ``allowed_character_names``.
+
+        Returns:
+            The validated :class:`OpinionAlter` instance.
         """
         _validate_character_name_matches_id(
             self.target_character_id,
@@ -476,6 +590,9 @@ class OpinionAlter(BaseModel):
         Args:
             value: Raw ``new_opinion`` text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated ``new_opinion`` string.
         """
         # Validate length at the application level regardless of API JSON Schema maxLength support
         max_length = _resolve_max_length(
@@ -525,6 +642,9 @@ class CharacterUpdateResponse(BaseModel):
         Args:
             value: Raw ``new_memory`` text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated ``new_memory`` string.
         """
         max_length = _resolve_max_length(
             info,
@@ -548,6 +668,9 @@ class CharacterUpdateResponse(BaseModel):
         Args:
             value: Raw ``new_status`` text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated ``new_status`` string.
         """
         max_length = _resolve_max_length(
             info,
@@ -612,6 +735,9 @@ class StorySummaryResponse(BaseModel):
         Args:
             value: Raw story summary text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated story summary string.
         """
         max_length = _resolve_max_length(
             info,
@@ -647,6 +773,9 @@ class CharacterMemorySummaryResponse(BaseModel):
         Args:
             value: Raw character memory summary text to validate.
             info: Pydantic validation info with optional per-language limits.
+
+        Returns:
+            Validated character memory summary string.
         """
         max_length = _resolve_max_length(
             info,
@@ -695,7 +824,18 @@ class TransitionBackgroundDecision(BaseModel):
 
     @model_validator(mode="after")
     def validate_target_background(self, info: ValidationInfo) -> Self:
-        """Verify ``target_background_id`` is allowed and matches ``target_background_name``."""
+        """Verify ``target_background_id`` is allowed and matches ``target_background_name``.
+
+        Args:
+            info: Pydantic validation info containing ``allowed_target_backgrounds``.
+
+        Returns:
+            The validated :class:`TransitionBackgroundDecision` instance.
+
+        Raises:
+            ValueError: If no transitions are allowed, ``target_background_id`` is not
+                permitted, or ``target_background_name`` does not match the allowed target.
+        """
         allowed_targets = _extract_allowed_target_backgrounds(info)
         if not allowed_targets:
             raise ValueError(

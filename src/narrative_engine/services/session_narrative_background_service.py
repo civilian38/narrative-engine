@@ -1,3 +1,5 @@
+"""Read-only query service for cloned session narrative backgrounds and transitions."""
+
 from __future__ import annotations
 
 from sqlalchemy import or_, select
@@ -30,7 +32,17 @@ class SessionNarrativeBackgroundService:
         self.database = database
 
     def get(self, resource_id: int) -> SessionNarrativeBackgroundRetrieve:
-        """Fetch a session narrative background by ID with its transitions."""
+        """Fetch a session narrative background by ID with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrativeBackground``.
+
+        Returns:
+            The matching :class:`SessionNarrativeBackgroundRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             bg_row = session.get(
                 SessionNarrativeBackground,
@@ -52,7 +64,15 @@ class SessionNarrativeBackgroundService:
         session_narrative_id: int | None = None,
         search_term: str | None = None,
     ) -> list[SessionNarrativeBackgroundList]:
-        """List session narrative backgrounds ordered by ID."""
+        """List session narrative backgrounds ordered by ID.
+
+        Args:
+            session_narrative_id: Optional parent ``SessionNarrative`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeBackgroundList` snapshots.
+        """
         statement = select(SessionNarrativeBackground)
 
         if session_narrative_id is not None:
@@ -82,7 +102,17 @@ class SessionNarrativeBackgroundService:
         self,
         resource_id: int,
     ) -> SessionNarrativeBackgroundTransitionRetrieve:
-        """Fetch a session narrative background transition by ID."""
+        """Fetch a session narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrativeBackgroundTransition``.
+
+        Returns:
+            The matching :class:`SessionNarrativeBackgroundTransitionRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(SessionNarrativeBackgroundTransition, resource_id)
             if tr_row is None:
@@ -98,7 +128,20 @@ class SessionNarrativeBackgroundService:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[SessionNarrativeBackgroundTransitionList]:
-        """List cloned transitions in a session narrative ordered by ID."""
+        """List cloned transitions in a session narrative ordered by ID.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeBackgroundTransitionList` snapshots.
+
+        Raises:
+            ResourceNotFoundError: If the session or a filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another session.
+        """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
             if session_narrative is None:

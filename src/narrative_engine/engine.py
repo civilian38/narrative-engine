@@ -260,7 +260,11 @@ class NarrativeEngine:
         self.database.close()
 
     async def __aenter__(self) -> Self:
-        """Enter the async context and return this engine instance."""
+        """Enter the async context and return this engine instance.
+
+        Returns:
+            This :class:`NarrativeEngine` instance.
+        """
         return self
 
     async def __aexit__(
@@ -298,6 +302,9 @@ class NarrativeEngine:
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
 
+        Returns:
+            The created :class:`TemplateNarrativeRetrieve` record.
+
         Raises:
             pydantic.ValidationError: If any field fails validation.
         """
@@ -328,6 +335,9 @@ class NarrativeEngine:
             available_backdrops: Optional list of allowed scene backdrop markers for the initial
                 background (each <=30 chars).
 
+        Returns:
+            The created :class:`TemplateNarrativeRetrieve` with ``initial_background`` populated.
+
         Raises:
             pydantic.ValidationError: If any field fails validation.
         """
@@ -349,6 +359,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateNarrative``.
 
+        Returns:
+            The matching :class:`TemplateNarrativeRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -361,7 +374,10 @@ class NarrativeEngine:
         """List narrative templates ordered by ID.
 
         Args:
-            search_term: Optional case-sensitive substring filter matched against ``name``.
+            search_term: Optional substring filter matched against ``name``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeList` summaries.
         """
         return self.template_narrative_service.list(search_term)
 
@@ -377,6 +393,9 @@ class NarrativeEngine:
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_situation`` (<=1000 chars),
                 ``template_description`` (nullable),
                 ``initial_background_id`` (positive int belonging to this template).
+
+        Returns:
+            The updated :class:`TemplateNarrativeRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If the template or ``initial_background_id`` does not exist.
@@ -425,6 +444,10 @@ class NarrativeEngine:
             transitions: Optional sequence of :class:`TemplateNarrativeBackgroundTransitionSpec` or matching dicts.
             initial_name: Optional node name to set as ``TemplateNarrative.initial_background_id``.
 
+        Returns:
+            :class:`TemplateNarrativeBackgroundGraphResult` containing created backgrounds,
+            transitions, and a ``background_ids_by_name`` lookup map.
+
         Raises:
             ResourceNotFoundError: If ``template_narrative_id`` does not exist.
             InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
@@ -456,6 +479,14 @@ class NarrativeEngine:
             available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
             set_as_initial: When ``True``, assigns this background as the template's
                 ``initial_background_id``.
+
+        Returns:
+            The created :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If ``name`` already exists in this template.
+            pydantic.ValidationError: If any field fails validation.
         """
         return self.template_narrative_background_service.create(
             template_narrative_id=template_narrative_id,
@@ -469,7 +500,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateNarrativeBackgroundRetrieve:
-        """Return a template narrative background with its outgoing and incoming transitions."""
+        """Return a template narrative background with its outgoing and incoming transitions.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground``.
+
+        Returns:
+            The matching :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.template_narrative_background_service.get(resource_id)
 
     def list_template_narrative_backgrounds(
@@ -477,7 +518,15 @@ class NarrativeEngine:
         template_narrative_id: int | None = None,
         search_term: str | None = None,
     ) -> list[TemplateNarrativeBackgroundList]:
-        """List template narrative backgrounds ordered by ID."""
+        """List template narrative backgrounds ordered by ID.
+
+        Args:
+            template_narrative_id: Optional parent ``TemplateNarrative`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeBackgroundList` summaries.
+        """
         return self.template_narrative_background_service.list(
             template_narrative_id=template_narrative_id,
             search_term=search_term,
@@ -488,7 +537,23 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateNarrativeBackgroundRetrieve:
-        """Partially update a template narrative background (does not mutate existing session snapshots)."""
+        """Partially update a template narrative background without mutating existing session snapshots.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground`` to update.
+            **kwargs: Updatable fields: ``name`` (1-100 chars, unique per template),
+                ``background`` (1-1000 chars), ``available_backdrops`` (list of markers,
+                each 1-30 chars); none nullable.
+
+        Returns:
+            The updated :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If the new ``name`` conflicts with another background
+                in the same template.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         return self.template_narrative_background_service.update(resource_id, **kwargs)
 
     def delete_template_narrative_background(
@@ -498,6 +563,13 @@ class NarrativeEngine:
         """Delete a template narrative background and cascade its transitions.
 
         Blocked if currently referenced as ``TemplateNarrative.initial_background_id``.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If referenced as ``TemplateNarrative.initial_background_id``.
         """
         self.template_narrative_background_service.delete(resource_id)
 
@@ -508,7 +580,24 @@ class NarrativeEngine:
         to_background_id: int,
         condition: str,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Create a directed transition between two backgrounds within the same template."""
+        """Create a directed transition between two backgrounds within the same template.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            from_background_id: Source ``TemplateNarrativeBackground`` ID.
+            to_background_id: Destination ``TemplateNarrativeBackground`` ID (must differ from
+                ``from_background_id``).
+            condition: Transition trigger condition description (1-500 chars).
+
+        Returns:
+            The created :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the template or either background does not exist.
+            InvalidOperationError: If either background belongs to another template or the
+                directed pair already exists.
+            pydantic.ValidationError: If IDs are non-positive, identical, or ``condition`` is invalid.
+        """
         return self.template_narrative_background_service.create_transition(
             template_narrative_id=template_narrative_id,
             from_background_id=from_background_id,
@@ -520,7 +609,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Return a template narrative background transition by ID."""
+        """Return a template narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition``.
+
+        Returns:
+            The matching :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.template_narrative_background_service.get_transition(resource_id)
 
     def list_template_narrative_background_transitions(
@@ -529,7 +628,20 @@ class NarrativeEngine:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[TemplateNarrativeBackgroundTransitionList]:
-        """List background transitions for a template narrative ordered by ID."""
+        """List background transitions for a template narrative ordered by ID.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeBackgroundTransitionList` records.
+
+        Raises:
+            ResourceNotFoundError: If the template or either filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another template.
+        """
         return self.template_narrative_background_service.list_transitions(
             template_narrative_id=template_narrative_id,
             from_background_id=from_background_id,
@@ -541,7 +653,19 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Partially update a template narrative background transition condition."""
+        """Partially update a template narrative background transition condition.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition`` to update.
+            **kwargs: Updatable field: ``condition`` (1-500 chars, non-null).
+
+        Returns:
+            The updated :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         return self.template_narrative_background_service.update_transition(
             resource_id,
             **kwargs,
@@ -551,7 +675,14 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a template narrative background transition by ID."""
+        """Delete a template narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         self.template_narrative_background_service.delete_transition(resource_id)
 
     # Character templates
@@ -573,6 +704,9 @@ class NarrativeEngine:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             name: Character name (1-100 chars).
             initial_status: Starting character state (<=500 chars).
+
+        Returns:
+            The created :class:`TemplateCharacterRetrieve` record.
 
         Raises:
             pydantic.ValidationError: If any field fails validation.
@@ -605,6 +739,9 @@ class NarrativeEngine:
             available_emotions: Optional list of allowed character emotion/expression markers
                 for the initial background (each <=30 chars).
 
+        Returns:
+            The created :class:`TemplateCharacterRetrieve` with ``initial_background`` populated.
+
         Raises:
             pydantic.ValidationError: If any field fails validation.
             sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does not exist.
@@ -627,6 +764,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``TemplateCharacter``.
 
+        Returns:
+            The matching :class:`TemplateCharacterRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -640,6 +780,9 @@ class NarrativeEngine:
 
         Args:
             search_term: Optional substring filter matched against ``name``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterList` summaries.
         """
         return self.template_character_service.list(search_term)
 
@@ -654,6 +797,9 @@ class NarrativeEngine:
             resource_id: Primary key of the ``TemplateCharacter`` to update.
             **kwargs: Updatable fields: ``name`` (1-100 chars), ``initial_status`` (<=500 chars),
                 ``initial_background_id`` (positive int belonging to this character template); none nullable.
+
+        Returns:
+            The updated :class:`TemplateCharacterRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If the character template or ``initial_background_id`` does not exist.
@@ -702,6 +848,10 @@ class NarrativeEngine:
             transitions: Optional sequence of :class:`TemplateCharacterBackgroundTransitionSpec` or matching dicts.
             initial_name: Optional node name to set as ``TemplateCharacter.initial_background_id``.
 
+        Returns:
+            :class:`TemplateCharacterBackgroundGraphResult` containing created backgrounds,
+            transitions, and a ``background_ids_by_name`` lookup map.
+
         Raises:
             ResourceNotFoundError: If ``template_character_id`` does not exist.
             InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
@@ -733,6 +883,14 @@ class NarrativeEngine:
             available_emotions: Optional list of allowed emotion/expression markers (each <=30 chars).
             set_as_initial: When ``True``, assigns this background as the character template's
                 ``initial_background_id``.
+
+        Returns:
+            The created :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``template_character_id`` does not exist.
+            InvalidOperationError: If ``name`` already exists on this character template.
+            pydantic.ValidationError: If any field fails validation.
         """
         return self.template_character_background_service.create(
             template_character_id=template_character_id,
@@ -746,7 +904,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateCharacterBackgroundRetrieve:
-        """Return a template character background with its outgoing and incoming transitions."""
+        """Return a template character background with its outgoing and incoming transitions.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground``.
+
+        Returns:
+            The matching :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.template_character_background_service.get(resource_id)
 
     def list_template_character_backgrounds(
@@ -754,7 +922,15 @@ class NarrativeEngine:
         template_character_id: int | None = None,
         search_term: str | None = None,
     ) -> list[TemplateCharacterBackgroundList]:
-        """List template character backgrounds ordered by ID."""
+        """List template character backgrounds ordered by ID.
+
+        Args:
+            template_character_id: Optional parent ``TemplateCharacter`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterBackgroundList` summaries.
+        """
         return self.template_character_background_service.list(
             template_character_id=template_character_id,
             search_term=search_term,
@@ -765,7 +941,23 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateCharacterBackgroundRetrieve:
-        """Partially update a template character background (does not mutate existing session snapshots)."""
+        """Partially update a template character background without mutating existing session snapshots.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground`` to update.
+            **kwargs: Updatable fields: ``name`` (1-100 chars, unique per character template),
+                ``background`` (1-1000 chars), ``available_emotions`` (list of markers,
+                each 1-30 chars); none nullable.
+
+        Returns:
+            The updated :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If the new ``name`` conflicts with another background
+                on the same character template.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         return self.template_character_background_service.update(resource_id, **kwargs)
 
     def delete_template_character_background(
@@ -775,6 +967,13 @@ class NarrativeEngine:
         """Delete a template character background and cascade its transitions.
 
         Blocked if currently referenced as ``TemplateCharacter.initial_background_id``.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If referenced as ``TemplateCharacter.initial_background_id``.
         """
         self.template_character_background_service.delete(resource_id)
 
@@ -785,7 +984,24 @@ class NarrativeEngine:
         to_background_id: int,
         condition: str,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Create a directed transition between two backgrounds within the same character template."""
+        """Create a directed transition between two backgrounds within the same character template.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            from_background_id: Source ``TemplateCharacterBackground`` ID.
+            to_background_id: Destination ``TemplateCharacterBackground`` ID (must differ from
+                ``from_background_id``).
+            condition: Transition trigger condition description (1-500 chars).
+
+        Returns:
+            The created :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the character template or either background does not exist.
+            InvalidOperationError: If either background belongs to another character template
+                or the directed pair already exists.
+            pydantic.ValidationError: If IDs are non-positive, identical, or ``condition`` is invalid.
+        """
         return self.template_character_background_service.create_transition(
             template_character_id=template_character_id,
             from_background_id=from_background_id,
@@ -797,7 +1013,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Return a template character background transition by ID."""
+        """Return a template character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition``.
+
+        Returns:
+            The matching :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.template_character_background_service.get_transition(resource_id)
 
     def list_template_character_background_transitions(
@@ -806,7 +1032,20 @@ class NarrativeEngine:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[TemplateCharacterBackgroundTransitionList]:
-        """List background transitions for a character template ordered by ID."""
+        """List background transitions for a character template ordered by ID.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterBackgroundTransitionList` records.
+
+        Raises:
+            ResourceNotFoundError: If the character template or either filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another character template.
+        """
         return self.template_character_background_service.list_transitions(
             template_character_id=template_character_id,
             from_background_id=from_background_id,
@@ -818,7 +1057,19 @@ class NarrativeEngine:
         resource_id: int,
         **kwargs,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Partially update a template character background transition condition."""
+        """Partially update a template character background transition condition.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition`` to update.
+            **kwargs: Updatable field: ``condition`` (1-500 chars, non-null).
+
+        Returns:
+            The updated :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         return self.template_character_background_service.update_transition(
             resource_id,
             **kwargs,
@@ -828,7 +1079,14 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> None:
-        """Delete a template character background transition by ID."""
+        """Delete a template character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         self.template_character_background_service.delete_transition(resource_id)
 
     # Session narratives
@@ -840,7 +1098,10 @@ class NarrativeEngine:
         user_note: str | None = None,
         current_backdrop: str | None = None,
     ) -> SessionNarrativeRetrieve:
-        """Create a playable session snapshot from a template and clone its characters.
+        """Create a playable session snapshot from a template and clone its characters and background graphs.
+
+        Deep-clones the template's narrative background graph, character background graphs,
+        state names, visual marker lists, and transition conditions into read-only session snapshots.
 
         Args:
             template_narrative_id: Source ``TemplateNarrative`` ID.
@@ -848,8 +1109,13 @@ class NarrativeEngine:
             user_note: Optional guidance injected into story and character-update prompts.
             current_backdrop: Optional initial backdrop marker for the session (<=30 chars).
 
+        Returns:
+            The created :class:`SessionNarrativeRetrieve` snapshot with cloned characters.
+
         Raises:
             ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If the template or any of its characters has no
+                ``initial_background_id`` configured.
             pydantic.ValidationError: If any field fails validation.
         """
         return self.session_narrative_service.create(
@@ -863,10 +1129,13 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionNarrativeRetrieve:
-        """Return a session narrative along with its session characters.
+        """Return a session narrative along with its active background and session characters.
 
         Args:
             resource_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            The matching :class:`SessionNarrativeRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -881,6 +1150,9 @@ class NarrativeEngine:
 
         Args:
             search_term: Optional substring filter matched against ``title``.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeList` summaries.
         """
         return self.session_narrative_service.list(search_term)
 
@@ -900,6 +1172,9 @@ class NarrativeEngine:
             **kwargs: Updatable fields: ``title`` (1-100 chars),
                 ``situation`` (<=1000 chars), ``user_note`` (nullable),
                 ``current_backdrop`` (<=30 chars, nullable).
+
+        Returns:
+            The updated :class:`SessionNarrativeRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -925,6 +1200,9 @@ class NarrativeEngine:
             resource_id: Primary key of the ``SessionNarrative`` to update.
             story_cutoff_index: Non-negative compaction boundary turn index.
             pre_cutoff_story_summary: Consolidated summary before the cutoff (<=1200 chars or ``None``).
+
+        Returns:
+            The updated :class:`SessionNarrativeRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -956,7 +1234,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionNarrativeBackgroundRetrieve:
-        """Return a cloned session narrative background snapshot with its transitions."""
+        """Return a cloned session narrative background snapshot with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrativeBackground``.
+
+        Returns:
+            The matching :class:`SessionNarrativeBackgroundRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.session_narrative_background_service.get(resource_id)
 
     def list_session_narrative_backgrounds(
@@ -964,7 +1252,15 @@ class NarrativeEngine:
         session_narrative_id: int | None = None,
         search_term: str | None = None,
     ) -> list[SessionNarrativeBackgroundList]:
-        """List cloned session narrative background snapshots ordered by ID."""
+        """List cloned session narrative background snapshots ordered by ID.
+
+        Args:
+            session_narrative_id: Optional parent ``SessionNarrative`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeBackgroundList` snapshots.
+        """
         return self.session_narrative_background_service.list(
             session_narrative_id=session_narrative_id,
             search_term=search_term,
@@ -974,7 +1270,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionNarrativeBackgroundTransitionRetrieve:
-        """Return a cloned session narrative background transition by ID."""
+        """Return a cloned session narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionNarrativeBackgroundTransition``.
+
+        Returns:
+            The matching :class:`SessionNarrativeBackgroundTransitionRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.session_narrative_background_service.get_transition(resource_id)
 
     def list_session_narrative_background_transitions(
@@ -983,7 +1289,20 @@ class NarrativeEngine:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[SessionNarrativeBackgroundTransitionList]:
-        """List cloned background transitions for a session narrative ordered by ID."""
+        """List cloned background transitions for a session narrative ordered by ID.
+
+        Args:
+            session_narrative_id: Parent ``SessionNarrative`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeBackgroundTransitionList` snapshots.
+
+        Raises:
+            ResourceNotFoundError: If the session or either filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another session.
+        """
         return self.session_narrative_background_service.list_transitions(
             session_narrative_id=session_narrative_id,
             from_background_id=from_background_id,
@@ -1022,6 +1341,9 @@ class NarrativeEngine:
             available_emotions: Optional list of allowed character emotion/expression markers
                 for the initial background (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
+
+        Returns:
+            The created :class:`SessionCharacterRetrieve` with its initial background snapshot.
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
@@ -1073,6 +1395,9 @@ class NarrativeEngine:
             initial_name: Required node name (when not using ``graph``) selecting the active starting background.
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
 
+        Returns:
+            The created :class:`SessionCharacterRetrieve` with its starting background active.
+
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
             InvalidOperationError: If graph arguments are missing, ambiguous, or omit ``initial_name``.
@@ -1095,6 +1420,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacter``.
 
+        Returns:
+            The matching :class:`SessionCharacterRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -1110,6 +1438,9 @@ class NarrativeEngine:
         Args:
             search_term: Optional substring filter matched against ``name``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterList` summaries.
         """
         return self.session_character_service.list(
             search_term=search_term,
@@ -1129,6 +1460,9 @@ class NarrativeEngine:
             **kwargs: Updatable fields: ``name`` (1-100 chars),
                 ``status`` (<=500 chars),
                 ``current_emotion`` (<=30 chars, nullable).
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -1152,6 +1486,9 @@ class NarrativeEngine:
             resource_id: Primary key of the ``SessionCharacter`` to update.
             memory_cutoff_index: Non-negative compaction boundary turn index.
             pre_cutoff_memory_summary: Consolidated memory summary before the cutoff (<=900 chars or ``None``).
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -1183,7 +1520,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionCharacterBackgroundRetrieve:
-        """Return a cloned session character background snapshot with its transitions."""
+        """Return a cloned session character background snapshot with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterBackground``.
+
+        Returns:
+            The matching :class:`SessionCharacterBackgroundRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.session_character_background_service.get(resource_id)
 
     def list_session_character_backgrounds(
@@ -1191,7 +1538,15 @@ class NarrativeEngine:
         session_character_id: int | None = None,
         search_term: str | None = None,
     ) -> list[SessionCharacterBackgroundList]:
-        """List cloned session character background snapshots ordered by ID."""
+        """List cloned session character background snapshots ordered by ID.
+
+        Args:
+            session_character_id: Optional parent ``SessionCharacter`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterBackgroundList` snapshots.
+        """
         return self.session_character_background_service.list(
             session_character_id=session_character_id,
             search_term=search_term,
@@ -1201,7 +1556,17 @@ class NarrativeEngine:
         self,
         resource_id: int,
     ) -> SessionCharacterBackgroundTransitionRetrieve:
-        """Return a cloned session character background transition by ID."""
+        """Return a cloned session character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterBackgroundTransition``.
+
+        Returns:
+            The matching :class:`SessionCharacterBackgroundTransitionRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         return self.session_character_background_service.get_transition(resource_id)
 
     def list_session_character_background_transitions(
@@ -1210,7 +1575,20 @@ class NarrativeEngine:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[SessionCharacterBackgroundTransitionList]:
-        """List cloned background transitions for a session character ordered by ID."""
+        """List cloned background transitions for a session character ordered by ID.
+
+        Args:
+            session_character_id: Parent ``SessionCharacter`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterBackgroundTransitionList` snapshots.
+
+        Raises:
+            ResourceNotFoundError: If the character or either filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another character.
+        """
         return self.session_character_background_service.list_transitions(
             session_character_id=session_character_id,
             from_background_id=from_background_id,
@@ -1234,6 +1612,9 @@ class NarrativeEngine:
             to_character_id: ID of the target character (must differ from ``from_character_id``).
             opinion: Opinion text (1-300 chars).
 
+        Returns:
+            The created :class:`SessionCharacterOpinionRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If the session or either character does not exist.
             InvalidOperationError: On self-opinion, cross-session character, or duplicate pair.
@@ -1255,6 +1636,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacterOpinion``.
 
+        Returns:
+            The matching :class:`SessionCharacterOpinionRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -1272,6 +1656,9 @@ class NarrativeEngine:
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             character_id: Optional ``SessionCharacter`` ID to filter opinions involving that character.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterOpinionList` records.
 
         Raises:
             ResourceNotFoundError: If the session or ``character_id`` does not exist.
@@ -1292,6 +1679,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacterOpinion`` to update.
             **kwargs: Updatable field: ``opinion`` (1-300 chars, non-null).
+
+        Returns:
+            The updated :class:`SessionCharacterOpinionRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -1333,6 +1723,9 @@ class NarrativeEngine:
             session_turn_id: ID of the ``SessionTurn`` remembered.
             memory: Subjective memory text (1-500 chars).
 
+        Returns:
+            The created :class:`SessionCharacterMemoryRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If the character or turn does not exist.
             InvalidOperationError: On cross-session reference or duplicate ``(character, turn)`` pair.
@@ -1353,6 +1746,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacterMemory``.
 
+        Returns:
+            The matching :class:`SessionCharacterMemoryRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -1366,6 +1762,9 @@ class NarrativeEngine:
 
         Args:
             session_character_id: Primary key of the ``SessionCharacter``.
+
+        Returns:
+            Ordered list of :class:`SessionCharacterMemoryList` records for the character.
 
         Raises:
             ResourceNotFoundError: If ``session_character_id`` does not exist.
@@ -1382,6 +1781,9 @@ class NarrativeEngine:
 
         Args:
             session_turn_id: Primary key of the ``SessionTurn``.
+
+        Returns:
+            Ordered list of :class:`SessionCharacterMemoryList` records for the turn.
 
         Raises:
             ResourceNotFoundError: If ``session_turn_id`` does not exist.
@@ -1400,6 +1802,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionCharacterMemory`` to update.
             **kwargs: Updatable field: ``memory`` (1-500 chars, non-null).
+
+        Returns:
+            The updated :class:`SessionCharacterMemoryRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -1446,9 +1851,13 @@ class NarrativeEngine:
             background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
                 defaults to the session narrative's current ``background_id``.
 
+        Returns:
+            The created :class:`SessionTurnRetrieve` with ordered dialogues and background metadata.
+
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
-            InvalidOperationError: If ``background_id`` belongs to another session.
+            InvalidOperationError: If ``background_id`` belongs to another session or the session
+                has no active ``background_id``.
             pydantic.ValidationError: If turn fields fail validation.
             sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
@@ -1470,6 +1879,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionTurn``.
 
+        Returns:
+            The matching :class:`SessionTurnRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -1485,6 +1897,9 @@ class NarrativeEngine:
         Args:
             search_term: Optional substring filter matched against ``user_input``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionTurnList` summaries.
         """
         return self.session_turn_service.list(
             search_term=search_term,
@@ -1502,6 +1917,9 @@ class NarrativeEngine:
             resource_id: Primary key of the ``SessionTurn`` to update.
             **kwargs: Updatable fields: ``user_input``, ``event_summary`` (<=400 chars),
                 ``backdrop`` (<=30 chars, nullable).
+
+        Returns:
+            The updated :class:`SessionTurnRetrieve` record.
 
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
@@ -1553,10 +1971,13 @@ class NarrativeEngine:
             speaker_background_id: Optional ``SessionCharacterBackground`` ID for dialogue; defaults to
                 the speaker's current ``background_id``.
 
+        Returns:
+            The created :class:`SessionDialogueRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If the turn, speaker, or ``speaker_background_id`` does not exist.
-            InvalidOperationError: If the speaker belongs to another session or ``speaker_background_id``
-                does not belong to ``speaker_id``.
+            InvalidOperationError: If the speaker belongs to another session, has no active
+                ``background_id``, or ``speaker_background_id`` does not belong to ``speaker_id``.
             pydantic.ValidationError: If ``position < 0`` or ``kind``/``speaker_id``/``emotion``/``speaker_background_id`` mismatch.
             sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
@@ -1579,6 +2000,9 @@ class NarrativeEngine:
         Args:
             resource_id: Primary key of the ``SessionDialogue``.
 
+        Returns:
+            The matching :class:`SessionDialogueRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If ``resource_id`` does not exist.
         """
@@ -1594,6 +2018,9 @@ class NarrativeEngine:
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
             search_term: Optional substring filter matched against ``content``.
+
+        Returns:
+            Ordered list of matching :class:`SessionDialogueList` entries.
         """
         return self.session_dialogue_service.list_for_session_turn(
             session_turn_id=session_turn_id,
@@ -1610,6 +2037,9 @@ class NarrativeEngine:
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             search_term: Optional substring filter matched against ``content``.
+
+        Returns:
+            Ordered list of matching :class:`SessionDialogueList` entries.
         """
         return self.session_dialogue_service.list_for_session_narrative(
             session_narrative_id=session_narrative_id,
@@ -1623,14 +2053,20 @@ class NarrativeEngine:
     ) -> SessionDialogueRetrieve:
         """Partially update a dialogue entry and validate the merged ``kind``/``speaker_id`` state.
 
+        Switching ``kind`` to ``Narration`` clears ``speaker_background_id``; changing
+        ``speaker_id`` resolves ``speaker_background_id`` to the new speaker's active background.
+
         Args:
             resource_id: Primary key of the ``SessionDialogue`` to update.
             **kwargs: Updatable fields: ``content``, ``position`` (>=0), ``kind``,
                 ``speaker_id`` (nullable), ``emotion`` (<=30 chars, nullable).
 
+        Returns:
+            The updated :class:`SessionDialogueRetrieve` record.
+
         Raises:
             ResourceNotFoundError: If the dialogue, parent turn, or speaker does not exist.
-            InvalidOperationError: If the speaker belongs to another session.
+            InvalidOperationError: If the speaker belongs to another session or has no active background.
             pydantic.ValidationError: On unknown keys or invalid resulting state.
             sqlalchemy.exc.IntegrityError: If ``position`` conflicts within the turn.
         """
@@ -1663,13 +2099,21 @@ class NarrativeEngine:
 
         Automatically enables bounded reasoning when the unified KV cache has spare
         context beyond the prompt, safety margin, and ``max_tokens`` output limit.
-        Yields provisional ``content`` items, ``error_retry`` notices, and a
-        terminal ``done`` (turn, world situation, and involved character updates
-        committed atomically) or ``error_fail`` (nothing persisted) event.
+        Emits a provisional ``backdrop`` event (:class:`BackdropOutput`, when
+        ``available_backdrops`` is configured), provisional ``content`` items
+        (:class:`NarrationOutput` or :class:`DialogueOutput` enriched with
+        ``speaker_background_id`` and ``speaker_background_name``), ``error_retry``
+        notices on validation retry, and a terminal ``done`` (:class:`SessionTurnRetrieve`
+        committed atomically with updated world situation, character states/memories/opinions,
+        and any triggered post-turn world/character background transitions) or
+        ``error_fail`` (nothing persisted) event.
 
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             user_input: User action or event driving the next story turn.
+
+        Yields:
+            :class:`StreamQueueItem` events until a terminal ``done`` or ``error_fail`` arrives.
         """
         service = self.local_model_service
 
@@ -1701,6 +2145,9 @@ class NarrativeEngine:
             validation_context: Optional context dictionary passed to Pydantic validation.
             enable_thinking: Whether to enable per-request reasoning via
                 ``chat_template_kwargs`` (defaults to ``False``).
+
+        Returns:
+            Validated instance of ``response_model``.
 
         Raises:
             ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.

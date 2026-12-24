@@ -1,3 +1,5 @@
+"""Pydantic CRUD and compaction schemas for playable session characters."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -19,6 +21,17 @@ from .session_character_opinion import (
 
 
 def _normalize_optional_emotion(value: str | None) -> str | None:
+    """Trim and validate an optional character emotion marker string.
+
+    Args:
+        value: Raw emotion marker string or ``None``.
+
+    Returns:
+        Trimmed emotion marker string, or ``None`` if empty or ``None``.
+
+    Raises:
+        ValueError: If the trimmed marker exceeds ``MAX_EMOTION_LENGTH``.
+    """
     if value is None:
         return None
     stripped = value.strip()
@@ -40,6 +53,14 @@ class SessionCharacterBase(BaseModel):
     @field_validator("current_emotion", mode="before")
     @classmethod
     def validate_current_emotion(cls, value: str | None) -> str | None:
+        """Trim and validate ``current_emotion`` when given as a string.
+
+        Args:
+            value: Raw emotion marker string or ``None``.
+
+        Returns:
+            Normalized emotion marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_emotion(value)
         return value
@@ -73,6 +94,9 @@ class SessionCharacterUpdate(BaseModel):
 
         Args:
             value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError("Fields in a session character update cannot be null.")
@@ -81,6 +105,14 @@ class SessionCharacterUpdate(BaseModel):
     @field_validator("current_emotion", mode="before")
     @classmethod
     def validate_current_emotion(cls, value: str | None) -> str | None:
+        """Trim and validate ``current_emotion`` when given as a string.
+
+        Args:
+            value: Raw emotion marker string or ``None``.
+
+        Returns:
+            Normalized emotion marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_emotion(value)
         return value

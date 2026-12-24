@@ -1,3 +1,4 @@
+"""CRUD service for narration and dialogue entries within story turns."""
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
@@ -45,6 +46,13 @@ class SessionDialogueService:
             session: Active SQLAlchemy session.
             session_turn: Parent ``SessionTurn`` ORM instance.
             speaker_id: Optional speaking ``SessionCharacter`` ID; returns ``None`` when ``None``.
+
+        Returns:
+            Validated :class:`SessionCharacter` instance, or ``None`` if ``speaker_id`` is ``None``.
+
+        Raises:
+            ResourceNotFoundError: If ``speaker_id`` does not exist.
+            InvalidOperationError: If the speaker belongs to a different session.
         """
         if speaker_id is None:
             return None
@@ -74,7 +82,22 @@ class SessionDialogueService:
         speaker: SessionCharacter | None,
         speaker_background_id: int | None,
     ) -> int | None:
-        """Resolve and validate ``speaker_background_id`` for a dialogue or narration entry."""
+        """Resolve and validate ``speaker_background_id`` for a dialogue or narration entry.
+
+        Args:
+            session: Active SQLAlchemy session.
+            speaker: Resolved :class:`SessionCharacter` for dialogue, or ``None`` for narration.
+            speaker_background_id: Explicit ``SessionCharacterBackground`` ID, or ``None`` to
+                default to ``speaker.background_id``.
+
+        Returns:
+            Validated ``SessionCharacterBackground`` ID for dialogue, or ``None`` for narration.
+
+        Raises:
+            ResourceNotFoundError: If an explicit ``speaker_background_id`` does not exist.
+            InvalidOperationError: If narration specifies a background ID, the speaker lacks an
+                active background, or ``speaker_background_id`` belongs to another character.
+        """
         if speaker is None:
             if speaker_background_id is not None:
                 raise InvalidOperationError("Narration cannot have a speaker_background_id.")
@@ -122,6 +145,16 @@ class SessionDialogueService:
             speaker_background_id: Optional ``SessionCharacterBackground`` ID recorded for dialogue;
                 defaults to the speaker's current ``background_id`` when ``kind`` is ``Dialogue``,
                 and must be ``None`` when ``kind`` is ``Narration``.
+
+        Returns:
+            The created :class:`SessionDialogueRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the turn, speaker, or ``speaker_background_id`` does not exist.
+            InvalidOperationError: If the speaker belongs to another session, lacks an active
+                background, or ``speaker_background_id`` does not belong to the speaker.
+            pydantic.ValidationError: If entry fields fail validation.
+            sqlalchemy.exc.IntegrityError: If ``position`` is duplicated within the turn.
         """
         data = SessionDialogueCreate(
             session_turn_id=session_turn_id,
@@ -179,6 +212,12 @@ class SessionDialogueService:
 
         Args:
             resource_id: Primary key of the ``SessionDialogue``.
+
+        Returns:
+            The matching :class:`SessionDialogueRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_dialogue = session.get(
@@ -207,6 +246,9 @@ class SessionDialogueService:
         Args:
             session_turn_id: Parent ``SessionTurn`` ID.
             search_term: Optional substring filter matched against ``content``.
+
+        Returns:
+            Ordered list of matching :class:`SessionDialogueList` entries.
         """
         statement = (
             select(SessionDialogue)
@@ -244,6 +286,9 @@ class SessionDialogueService:
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             search_term: Optional substring filter matched against ``content``.
+
+        Returns:
+            Ordered list of matching :class:`SessionDialogueList` entries.
         """
         statement = (
             select(SessionDialogue)
@@ -289,6 +334,15 @@ class SessionDialogueService:
         Args:
             resource_id: Primary key of the ``SessionDialogue`` to update.
             **kwargs: Fields accepted by :class:`SessionDialogueUpdate`.
+
+        Returns:
+            The updated :class:`SessionDialogueRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the dialogue, parent turn, or speaker does not exist.
+            InvalidOperationError: If the speaker belongs to another session or lacks an active background.
+            pydantic.ValidationError: On unknown keys or invalid merged state.
+            sqlalchemy.exc.IntegrityError: If ``position`` conflicts within the turn.
         """
         data = SessionDialogueUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -375,6 +429,9 @@ class SessionDialogueService:
 
         Args:
             resource_id: Primary key of the ``SessionDialogue`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_dialogue = session.get(SessionDialogue, resource_id)

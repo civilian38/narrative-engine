@@ -1,3 +1,5 @@
+"""Hugging Face Hub GGUF model validation, resolution, download, and cache management."""
+
 import json
 import logging
 import re
@@ -17,13 +19,27 @@ _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _sanitize_segment(value: str) -> str:
-    """Sanitize an identifier into a filesystem-safe single path segment."""
+    """Sanitize an identifier into a filesystem-safe single path segment.
+
+    Args:
+        value: Raw repository or revision string to sanitize.
+
+    Returns:
+        Filesystem-safe segment string (or ``"default"`` if empty after sanitization).
+    """
     cleaned = _SAFE_SEGMENT_RE.sub("_", value).strip("._")
     return cleaned or "default"
 
 
 def _metadata_path_for(target_path: Path) -> Path:
-    """Return the sidecar metadata JSON path for a cached GGUF file."""
+    """Return the sidecar metadata JSON path for a cached GGUF file.
+
+    Args:
+        target_path: Path to the cached ``.gguf`` file.
+
+    Returns:
+        Path to the sibling ``<filename>.metadata.json`` file.
+    """
     return target_path.with_name(f"{target_path.name}.metadata.json")
 
 
@@ -50,6 +66,14 @@ def resolve_model_path(
             :func:`narrative_engine.config.get_default_model_dir`.
         prune_other_models: If ``True``, remove other cached ``.gguf`` files in
             ``model_dir`` after confirming the requested model is available.
+
+    Returns:
+        Absolute or expanded string path to the cached local ``.gguf`` file.
+
+    Raises:
+        ValueError: If ``repo_id`` or ``model_filename`` is invalid, or if the
+            repository contains zero or multiple GGUF files when ``model_filename``
+            is omitted.
     """
     validate_repo_id(repo_id)
     if model_filename is not None:
@@ -184,7 +208,12 @@ def resolve_model_path(
 
 
 def _prune_other_models(base_dir: Path, *, keep_target: Path) -> None:
-    """Delete other cached ``.gguf`` files and sidecar metadata under ``base_dir``."""
+    """Delete other cached ``.gguf`` files and sidecar metadata under ``base_dir``.
+
+    Args:
+        base_dir: Root model cache directory to scan recursively.
+        keep_target: Cached ``.gguf`` file path to preserve.
+    """
     if not base_dir.is_dir():
         return
     resolved_keep = keep_target.resolve()
@@ -202,7 +231,14 @@ def _prune_other_models(base_dir: Path, *, keep_target: Path) -> None:
 
 
 def _read_model_state(metadata_path: Path) -> dict[str, Any] | None:
-    """Read and return cached model metadata, or ``None`` if unavailable."""
+    """Read and return cached model metadata, or ``None`` if unavailable.
+
+    Args:
+        metadata_path: Path to the sidecar metadata JSON file.
+
+    Returns:
+        Parsed metadata dictionary, or ``None`` if missing or unreadable.
+    """
     if not metadata_path.is_file():
         return None
     try:
@@ -214,7 +250,11 @@ def _read_model_state(metadata_path: Path) -> dict[str, Any] | None:
 
 
 def _delete_model_state(metadata_path: Path) -> None:
-    """Remove a cached model metadata file if it exists."""
+    """Remove a cached model metadata file if it exists.
+
+    Args:
+        metadata_path: Path to the sidecar metadata JSON file to delete.
+    """
     if metadata_path.is_file():
         logger.info("Deleting previous model metadata: %s", metadata_path)
         metadata_path.unlink()
@@ -225,6 +265,10 @@ def validate_repo_id(repo_id: str) -> None:
 
     Args:
         repo_id: Repository identifier to validate.
+
+    Raises:
+        ValueError: If ``repo_id`` does not contain exactly two non-empty,
+            non-traversal segments separated by ``"/"``.
     """
     parts = repo_id.split("/")
     if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
@@ -236,6 +280,10 @@ def validate_model_filename(model_filename: str) -> None:
 
     Args:
         model_filename: Relative GGUF filename to validate.
+
+    Raises:
+        ValueError: If ``model_filename`` is absolute, traverses parent directories,
+            or does not end with ``.gguf``.
     """
     path = Path(model_filename)
     if path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".gguf":

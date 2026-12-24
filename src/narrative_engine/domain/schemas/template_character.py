@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for character templates."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -45,6 +47,9 @@ class TemplateCharacterUpdate(BaseModel):
 
         Args:
             value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError("Fields in a template character update cannot be null.")

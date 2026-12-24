@@ -1,3 +1,5 @@
+"""CRUD service for story turns within a session narrative."""
+
 from sqlalchemy import select, func
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -48,6 +50,16 @@ class SessionTurnService:
             backdrop: Optional scene backdrop marker recorded for this turn (<=30 chars).
             background_id: Optional ``SessionNarrativeBackground`` ID recorded for this turn;
                 defaults to the session narrative's current ``background_id``.
+
+        Returns:
+            The created :class:`SessionTurnRetrieve` record with ordered dialogues.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` or ``background_id`` does not exist.
+            InvalidOperationError: If ``background_id`` belongs to another session or the session
+                has no active ``background_id``.
+            pydantic.ValidationError: If turn fields fail validation.
+            sqlalchemy.exc.IntegrityError: If attached dialogues violate DB constraints.
         """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, session_narrative_id)
@@ -141,6 +153,12 @@ class SessionTurnService:
 
         Args:
             resource_id: Primary key of the ``SessionTurn``.
+
+        Returns:
+            The matching :class:`SessionTurnRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_turn = session.get(
@@ -174,6 +192,9 @@ class SessionTurnService:
         Args:
             search_term: Optional substring filter matched against ``user_input``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionTurnList` summaries.
         """
         statement = select(SessionTurn).options(
             joinedload(SessionTurn.background)
@@ -214,6 +235,13 @@ class SessionTurnService:
         Args:
             resource_id: Primary key of the ``SessionTurn`` to update.
             **kwargs: Fields accepted by :class:`SessionTurnUpdate`.
+
+        Returns:
+            The updated :class:`SessionTurnRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = SessionTurnUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -250,6 +278,9 @@ class SessionTurnService:
 
         Args:
             resource_id: Primary key of the ``SessionTurn`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_turn = session.get(SessionTurn, resource_id)

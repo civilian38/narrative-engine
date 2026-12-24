@@ -1,3 +1,5 @@
+"""SQLite database engine, session management, and Alembic migration runner."""
+
 from contextlib import contextmanager
 from pathlib import Path
 import threading
@@ -74,12 +76,23 @@ class Database:
         )
 
     def create_session(self):
-        """Create and return a new unmanaged SQLAlchemy session."""
+        """Create and return a new unmanaged SQLAlchemy session.
+
+        Returns:
+            New :class:`sqlalchemy.orm.Session` bound to :attr:`engine`.
+        """
         return self.session_factory()
 
     @contextmanager
     def session(self):
-        """Return a transactional SQLAlchemy session context manager."""
+        """Provide a transactional SQLAlchemy session context manager.
+
+        Serializes transactions with an :class:`threading.RLock` when using a
+        shared in-memory SQLite connection.
+
+        Yields:
+            Active transactional :class:`sqlalchemy.orm.Session`.
+        """
         if self._session_lock is None:
             with self.session_factory.begin() as db_session:
                 yield db_session

@@ -1,3 +1,5 @@
+"""Authoring CRUD service for template narrative backgrounds and transitions."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -63,6 +65,15 @@ class TemplateNarrativeBackgroundService:
             transitions: Optional sequence of transition specs or dicts with ``from_name``,
                 ``to_name``, and ``condition``.
             initial_name: Optional node name to assign as ``TemplateNarrative.initial_background_id``.
+
+        Returns:
+            :class:`TemplateNarrativeBackgroundGraphResult` with created backgrounds,
+            transitions, and a ``background_ids_by_name`` lookup map.
+
+        Raises:
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
+            pydantic.ValidationError: If any node, name, condition, or transition fails validation.
         """
         if graph is not None and (
             backgrounds is not None or transitions is not None or initial_name is not None
@@ -186,6 +197,14 @@ class TemplateNarrativeBackgroundService:
             available_backdrops: Optional list of allowed scene backdrop markers (each <=30 chars).
             set_as_initial: When ``True``, updates ``TemplateNarrative.initial_background_id``
                 to the newly created background ID.
+
+        Returns:
+            The created :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If ``name`` already exists in this template.
+            pydantic.ValidationError: If any field fails validation.
         """
         data = TemplateNarrativeBackgroundCreate(
             template_narrative_id=template_narrative_id,
@@ -236,7 +255,17 @@ class TemplateNarrativeBackgroundService:
             return TemplateNarrativeBackgroundRetrieve.model_validate(loaded)
 
     def get(self, resource_id: int) -> TemplateNarrativeBackgroundRetrieve:
-        """Fetch a template narrative background by ID with its transitions."""
+        """Fetch a template narrative background by ID with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground``.
+
+        Returns:
+            The matching :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             bg_row = session.get(
                 TemplateNarrativeBackground,
@@ -259,7 +288,15 @@ class TemplateNarrativeBackgroundService:
         template_narrative_id: int | None = None,
         search_term: str | None = None,
     ) -> list[TemplateNarrativeBackgroundList]:
-        """List template narrative backgrounds ordered by ID."""
+        """List template narrative backgrounds ordered by ID.
+
+        Args:
+            template_narrative_id: Optional parent ``TemplateNarrative`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeBackgroundList` summaries.
+        """
         statement = select(TemplateNarrativeBackground)
 
         if template_narrative_id is not None:
@@ -290,7 +327,21 @@ class TemplateNarrativeBackgroundService:
         resource_id: int,
         **kwargs,
     ) -> TemplateNarrativeBackgroundRetrieve:
-        """Partially update a template narrative background (authoring only)."""
+        """Partially update a template narrative background (authoring only).
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground`` to update.
+            **kwargs: Fields accepted by :class:`TemplateNarrativeBackgroundUpdate`.
+
+        Returns:
+            The updated :class:`TemplateNarrativeBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If the new ``name`` duplicates another background
+                in the same template.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         data = TemplateNarrativeBackgroundUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
@@ -333,6 +384,13 @@ class TemplateNarrativeBackgroundService:
         """Delete a template narrative background and cascade its transitions.
 
         Blocked if the background is currently set as ``TemplateNarrative.initial_background_id``.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackground`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If referenced as ``TemplateNarrative.initial_background_id``.
         """
         with self.database.session() as session:
             bg_row = session.get(TemplateNarrativeBackground, resource_id)
@@ -367,7 +425,23 @@ class TemplateNarrativeBackgroundService:
         to_background_id: int,
         condition: str,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Create a directed transition between two backgrounds in the same template."""
+        """Create a directed transition between two backgrounds in the same template.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            from_background_id: Source ``TemplateNarrativeBackground`` ID.
+            to_background_id: Destination ``TemplateNarrativeBackground`` ID.
+            condition: Transition condition description (1-500 chars).
+
+        Returns:
+            The created :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the template or either background does not exist.
+            InvalidOperationError: If either background belongs to another template or the
+                transition pair already exists.
+            pydantic.ValidationError: If IDs are invalid/identical or ``condition`` fails validation.
+        """
         data = TemplateNarrativeBackgroundTransitionCreate(
             template_narrative_id=template_narrative_id,
             from_background_id=from_background_id,
@@ -426,7 +500,17 @@ class TemplateNarrativeBackgroundService:
         self,
         resource_id: int,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Fetch a template narrative background transition by ID."""
+        """Fetch a template narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition``.
+
+        Returns:
+            The matching :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(TemplateNarrativeBackgroundTransition, resource_id)
             if tr_row is None:
@@ -442,7 +526,20 @@ class TemplateNarrativeBackgroundService:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[TemplateNarrativeBackgroundTransitionList]:
-        """List transitions in a template narrative ordered by ID."""
+        """List transitions in a template narrative ordered by ID.
+
+        Args:
+            template_narrative_id: Parent ``TemplateNarrative`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeBackgroundTransitionList` records.
+
+        Raises:
+            ResourceNotFoundError: If the template or a filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another template.
+        """
         with self.database.session() as session:
             template_narrative = session.get(TemplateNarrative, template_narrative_id)
             if template_narrative is None:
@@ -500,7 +597,19 @@ class TemplateNarrativeBackgroundService:
         resource_id: int,
         **kwargs,
     ) -> TemplateNarrativeBackgroundTransitionRetrieve:
-        """Partially update a template narrative background transition (authoring only)."""
+        """Partially update a template narrative background transition (authoring only).
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition`` to update.
+            **kwargs: Fields accepted by :class:`TemplateNarrativeBackgroundTransitionUpdate`.
+
+        Returns:
+            The updated :class:`TemplateNarrativeBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         data = TemplateNarrativeBackgroundTransitionUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
@@ -519,7 +628,14 @@ class TemplateNarrativeBackgroundService:
             return TemplateNarrativeBackgroundTransitionRetrieve.model_validate(tr_row)
 
     def delete_transition(self, resource_id: int) -> None:
-        """Delete a template narrative background transition by ID."""
+        """Delete a template narrative background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateNarrativeBackgroundTransition`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(TemplateNarrativeBackgroundTransition, resource_id)
             if tr_row is None:

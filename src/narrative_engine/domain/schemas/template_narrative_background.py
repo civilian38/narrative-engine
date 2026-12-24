@@ -1,3 +1,5 @@
+"""Pydantic schemas and graph builder for template narrative backgrounds and transitions."""
+
 from __future__ import annotations
 
 from pydantic import (
@@ -17,6 +19,18 @@ from narrative_engine.config import (
 
 
 def _normalize_name(value: str, *, field_label: str) -> str:
+    """Strip and validate a background state name against length bounds.
+
+    Args:
+        value: Raw background state name string.
+        field_label: Field label used in validation error messages.
+
+    Returns:
+        Trimmed non-empty name string.
+
+    Raises:
+        ValueError: If blank or longer than ``MAX_BACKGROUND_NAME_LENGTH``.
+    """
     stripped = value.strip()
     if not stripped:
         raise ValueError(f"{field_label} must not be empty or blank.")
@@ -29,6 +43,17 @@ def _normalize_name(value: str, *, field_label: str) -> str:
 
 
 def _normalize_backdrop_list(values: list[str]) -> list[str]:
+    """Strip, validate, and deduplicate a list of backdrop marker strings.
+
+    Args:
+        values: Raw list of scene backdrop marker strings.
+
+    Returns:
+        Deduplicated list of trimmed backdrop markers preserving first-seen order.
+
+    Raises:
+        ValueError: If any marker is blank or exceeds ``MAX_BACKDROP_LENGTH``.
+    """
     normalized: list[str] = []
     for item in values:
         stripped = item.strip()
@@ -57,11 +82,27 @@ class TemplateNarrativeBackgroundBase(BaseModel):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
+        """Trim and validate the background state ``name``.
+
+        Args:
+            value: Raw background state name.
+
+        Returns:
+            Normalized non-empty name string.
+        """
         return _normalize_name(value, field_label="name")
 
     @field_validator("available_backdrops")
     @classmethod
     def validate_available_backdrops(cls, value: list[str]) -> list[str]:
+        """Trim, validate, and deduplicate ``available_backdrops``.
+
+        Args:
+            value: Raw list of backdrop markers.
+
+        Returns:
+            Normalized list of unique backdrop markers.
+        """
         return _normalize_backdrop_list(value)
 
 
@@ -87,6 +128,14 @@ class TemplateNarrativeBackgroundUpdate(BaseModel):
     @field_validator("name", "background", "available_backdrops")
     @classmethod
     def reject_none(cls, value):
+        """Reject explicit ``None`` values for non-nullable background update fields.
+
+        Args:
+            value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
+        """
         if value is None:
             raise ValueError("Fields in a template narrative background update cannot be null.")
         return value
@@ -94,6 +143,14 @@ class TemplateNarrativeBackgroundUpdate(BaseModel):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str | None) -> str | None:
+        """Trim and validate an updated background state ``name``.
+
+        Args:
+            value: Raw background state name or ``None``.
+
+        Returns:
+            Normalized name string, or ``None`` if omitted.
+        """
         if value is None:
             return None
         return _normalize_name(value, field_label="name")
@@ -101,6 +158,14 @@ class TemplateNarrativeBackgroundUpdate(BaseModel):
     @field_validator("available_backdrops")
     @classmethod
     def validate_available_backdrops(cls, value: list[str] | None) -> list[str] | None:
+        """Trim, validate, and deduplicate an updated ``available_backdrops`` list.
+
+        Args:
+            value: Raw list of backdrop markers or ``None``.
+
+        Returns:
+            Normalized list of unique backdrop markers, or ``None`` if omitted.
+        """
         if value is None:
             return None
         return _normalize_backdrop_list(value)
@@ -116,6 +181,11 @@ class TemplateNarrativeBackgroundTransitionBase(BaseModel):
 
     @model_validator(mode="after")
     def validate_distinct_backgrounds(self) -> TemplateNarrativeBackgroundTransitionBase:
+        """Ensure source and destination background IDs are distinct.
+
+        Returns:
+            The validated transition model instance.
+        """
         if self.from_background_id == self.to_background_id:
             raise ValueError(
                 "from_background_id and to_background_id must refer to different backgrounds."
@@ -139,6 +209,14 @@ class TemplateNarrativeBackgroundTransitionUpdate(BaseModel):
     @field_validator("condition")
     @classmethod
     def reject_none(cls, value):
+        """Reject explicit ``None`` values for ``condition``.
+
+        Args:
+            value: Condition text supplied to the partial update payload.
+
+        Returns:
+            The validated non-null condition string.
+        """
         if value is None:
             raise ValueError(
                 "Fields in a template narrative background transition update cannot be null."
@@ -194,11 +272,27 @@ class TemplateNarrativeBackgroundNodeSpec(BaseModel):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
+        """Trim and validate the background state ``name``.
+
+        Args:
+            value: Raw background state name.
+
+        Returns:
+            Normalized non-empty name string.
+        """
         return _normalize_name(value, field_label="name")
 
     @field_validator("available_backdrops")
     @classmethod
     def validate_available_backdrops(cls, value: list[str]) -> list[str]:
+        """Trim, validate, and deduplicate ``available_backdrops``.
+
+        Args:
+            value: Raw list of backdrop markers.
+
+        Returns:
+            Normalized list of unique backdrop markers.
+        """
         return _normalize_backdrop_list(value)
 
 
@@ -217,15 +311,36 @@ class TemplateNarrativeBackgroundTransitionSpec(BaseModel):
     @field_validator("from_name")
     @classmethod
     def validate_from_name(cls, value: str) -> str:
+        """Trim and validate ``from_name``.
+
+        Args:
+            value: Raw source background name.
+
+        Returns:
+            Normalized non-empty source name.
+        """
         return _normalize_name(value, field_label="from_name")
 
     @field_validator("to_name")
     @classmethod
     def validate_to_name(cls, value: str) -> str:
+        """Trim and validate ``to_name``.
+
+        Args:
+            value: Raw destination background name.
+
+        Returns:
+            Normalized non-empty destination name.
+        """
         return _normalize_name(value, field_label="to_name")
 
     @model_validator(mode="after")
     def validate_distinct_names(self) -> TemplateNarrativeBackgroundTransitionSpec:
+        """Ensure ``from_name`` and ``to_name`` refer to different backgrounds.
+
+        Returns:
+            The validated transition spec instance.
+        """
         if self.from_name == self.to_name:
             raise ValueError("from_name and to_name must refer to different backgrounds.")
         return self
@@ -235,6 +350,7 @@ class TemplateNarrativeBackgroundGraphBuilder:
     """Fluent builder for constructing a :class:`TemplateNarrativeBackgroundGraphSpec`."""
 
     def __init__(self) -> None:
+        """Initialize an empty narrative background graph builder."""
         self._backgrounds: list[TemplateNarrativeBackgroundNodeSpec] = []
         self._transitions: list[TemplateNarrativeBackgroundTransitionSpec] = []
         self._initial_name: str | None = None
@@ -247,7 +363,21 @@ class TemplateNarrativeBackgroundGraphBuilder:
         available_backdrops: list[str] | None = None,
         is_initial: bool = False,
     ) -> TemplateNarrativeBackgroundGraphBuilder:
-        """Append a background node and optionally mark its name as the template's initial background."""
+        """Append a background node and optionally mark its name as the initial background.
+
+        Args:
+            name: Unique background state name (1-100 chars).
+            background: World background description (1-1000 chars).
+            available_backdrops: Optional list of allowed backdrop markers (each <=30 chars).
+            is_initial: When ``True``, marks this node as the graph's initial background.
+
+        Returns:
+            This builder instance for method chaining.
+
+        Raises:
+            ValueError: If another node was already marked as initial.
+            pydantic.ValidationError: If node fields fail validation.
+        """
         node = TemplateNarrativeBackgroundNodeSpec(
             name=name,
             background=background,
@@ -269,7 +399,16 @@ class TemplateNarrativeBackgroundGraphBuilder:
         to_name: str,
         condition: str,
     ) -> TemplateNarrativeBackgroundGraphBuilder:
-        """Append a directed transition between two background node names."""
+        """Append a directed transition between two background node names.
+
+        Args:
+            from_name: Source background node name.
+            to_name: Destination background node name.
+            condition: Transition trigger condition (1-500 chars).
+
+        Returns:
+            This builder instance for method chaining.
+        """
         self._transitions.append(
             TemplateNarrativeBackgroundTransitionSpec(
                 from_name=from_name,
@@ -280,12 +419,26 @@ class TemplateNarrativeBackgroundGraphBuilder:
         return self
 
     def set_initial(self, name: str) -> TemplateNarrativeBackgroundGraphBuilder:
-        """Designate which node name should become ``TemplateNarrative.initial_background_id``."""
+        """Designate which node name should become ``TemplateNarrative.initial_background_id``.
+
+        Args:
+            name: Name of a background node added to this builder.
+
+        Returns:
+            This builder instance for method chaining.
+        """
         self._initial_name = _normalize_name(name, field_label="initial_name")
         return self
 
     def build(self) -> TemplateNarrativeBackgroundGraphSpec:
-        """Validate and return the immutable graph creation specification."""
+        """Validate and return the immutable graph creation specification.
+
+        Returns:
+            Validated :class:`TemplateNarrativeBackgroundGraphSpec`.
+
+        Raises:
+            pydantic.ValidationError: If graph integrity or node/transition checks fail.
+        """
         return TemplateNarrativeBackgroundGraphSpec(
             backgrounds=list(self._backgrounds),
             transitions=list(self._transitions),
@@ -310,18 +463,35 @@ class TemplateNarrativeBackgroundGraphSpec(BaseModel):
 
     @classmethod
     def builder(cls) -> TemplateNarrativeBackgroundGraphBuilder:
-        """Return a fluent :class:`TemplateNarrativeBackgroundGraphBuilder`."""
+        """Return a fluent :class:`TemplateNarrativeBackgroundGraphBuilder`.
+
+        Returns:
+            Fresh :class:`TemplateNarrativeBackgroundGraphBuilder` instance.
+        """
         return TemplateNarrativeBackgroundGraphBuilder()
 
     @field_validator("initial_name")
     @classmethod
     def validate_initial_name(cls, value: str | None) -> str | None:
+        """Trim and validate ``initial_name`` when provided.
+
+        Args:
+            value: Raw initial background name or ``None``.
+
+        Returns:
+            Normalized name string, or ``None`` if omitted.
+        """
         if value is None:
             return None
         return _normalize_name(value, field_label="initial_name")
 
     @model_validator(mode="after")
     def validate_graph_integrity(self) -> TemplateNarrativeBackgroundGraphSpec:
+        """Verify unique node names, valid ``initial_name``, and non-duplicate transition endpoints.
+
+        Returns:
+            The validated :class:`TemplateNarrativeBackgroundGraphSpec` instance.
+        """
         seen_names: set[str] = set()
         for node in self.backgrounds:
             if node.name in seen_names:

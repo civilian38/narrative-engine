@@ -1,3 +1,5 @@
+"""Pydantic read-only snapshot schemas for session character backgrounds and transitions."""
+
 from pydantic import BaseModel, ConfigDict, Field
 
 

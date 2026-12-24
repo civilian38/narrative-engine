@@ -1,3 +1,6 @@
+"""Domain, configuration, persistence, and external-service exception hierarchy."""
+
+
 class NarrativeEngineError(Exception):
     """Base exception for narrative engine errors."""
 

@@ -1,3 +1,5 @@
+"""CRUD and memory-compaction service for playable session characters."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -76,6 +78,13 @@ class SessionCharacterService:
             available_emotions: Optional list of allowed character emotion/expression markers
                 for the initial background (each <=30 chars).
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
+
+        Returns:
+            The created :class:`SessionCharacterRetrieve` with its initial background snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``session_narrative_id`` does not exist.
+            pydantic.ValidationError: If any field fails validation.
         """
         data = SessionCharacterCreate(
             session_narrative_id=session_narrative_id,
@@ -165,6 +174,9 @@ class SessionCharacterService:
                 ``to_name``, and ``condition``.
             initial_name: Required node name (when not using ``graph``) selecting the active starting background.
             current_emotion: Optional initial emotion/expression marker (<=30 chars).
+
+        Returns:
+            The created :class:`SessionCharacterRetrieve` with its starting background active.
 
         Raises:
             ResourceNotFoundError: If ``session_narrative_id`` does not exist.
@@ -263,6 +275,12 @@ class SessionCharacterService:
 
         Args:
             resource_id: Primary key of the ``SessionCharacter``.
+
+        Returns:
+            The matching :class:`SessionCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_character = session.get(
@@ -295,6 +313,9 @@ class SessionCharacterService:
         Args:
             search_term: Optional substring filter matched against ``name``.
             session_narrative_id: Optional ``SessionNarrative`` ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterList` summaries.
         """
         statement = select(SessionCharacter).options(
             joinedload(SessionCharacter.background)
@@ -331,6 +352,13 @@ class SessionCharacterService:
         Args:
             resource_id: Primary key of the ``SessionCharacter`` to update.
             **kwargs: Fields accepted by :class:`SessionCharacterUpdate`.
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = SessionCharacterUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -376,6 +404,13 @@ class SessionCharacterService:
             resource_id: Primary key of the ``SessionCharacter`` to update.
             memory_cutoff_index: Non-negative compaction boundary turn index.
             pre_cutoff_memory_summary: Consolidated memory summary before the cutoff, or ``None``.
+
+        Returns:
+            The updated :class:`SessionCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: If compaction fields fail validation.
         """
         data = SessionCharacterMemoryCompactionUpdate(
             memory_cutoff_index=memory_cutoff_index,
@@ -424,6 +459,10 @@ class SessionCharacterService:
 
         Args:
             resource_id: Primary key of the ``SessionCharacter`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If any ``SessionDialogue`` references this character as speaker.
         """
         with self.database.session() as session:
             session_character = session.get(SessionCharacter, resource_id)

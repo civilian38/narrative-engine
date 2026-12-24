@@ -1,3 +1,5 @@
+"""Local GGUF inference worker, incremental JSON stream parser, and ``llama-server`` client."""
+
 from collections import deque
 import inspect
 import json
@@ -58,6 +60,9 @@ def find_free_port(host: str = "127.0.0.1") -> int:
 
     Args:
         host: Host interface address to probe for a free port.
+
+    Returns:
+        Available TCP port number assigned by the OS.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
@@ -93,7 +98,19 @@ class StreamJsonParser:
         self.background_metadata = background_metadata
 
     def _try_extract_backdrop(self, candidate_json: str) -> BackdropOutput | None:
-        """Parse and validate the top-level ``backdrop`` marker once it completes."""
+        """Parse and validate the top-level ``backdrop`` marker once it completes.
+
+        Args:
+            candidate_json: Synthetic JSON object string containing the completed
+                ``backdrop`` field.
+
+        Returns:
+            Enriched :class:`BackdropOutput` when a non-null backdrop marker is present,
+            or ``None`` when ``backdrop`` is absent or ``None``.
+
+        Raises:
+            InvalidModelResponseError: If JSON is malformed or backdrop validation fails.
+        """
         try:
             data = json.loads(candidate_json)
         except json.JSONDecodeError as exc:
@@ -143,6 +160,9 @@ class StreamJsonParser:
 
         Args:
             chunk: Next text fragment streamed from the LLM response.
+
+        Yields:
+            Validated :class:`BackdropOutput` or :class:`StoryContentItem` objects as they complete.
 
         Raises:
             InvalidModelResponseError: On malformed JSON or an invalid backdrop/content item.
@@ -274,6 +294,9 @@ class StreamJsonParser:
     def finish(self) -> StoryCreationResponse:
         """Validate and return the buffered story response.
 
+        Returns:
+            Validated :class:`StoryCreationResponse` parsed from the complete stream.
+
         Raises:
             InvalidModelResponseError: If the JSON document is incomplete or no
                 content chunks were received (e.g., reasoning-only output).
@@ -315,6 +338,9 @@ class QueueTask:
 
         Args:
             other: Another :class:`QueueTask` to compare against.
+
+        Returns:
+            ``True`` if this task should be dequeued before ``other``.
         """
         return (self.priority, self.sequence) < (other.priority, other.sequence)
 
@@ -418,8 +444,9 @@ class LocalModelService:
     shared ``n_ctx * max_concurrency`` KV-cache pool. Story creation runs solo on the
     worker and automatically enables bounded reasoning when spare context remains
     beyond the prompt, safety margin, and output limit; involved character updates
-    and post-turn compaction summaries run concurrently up to ``max_concurrency``
-    with reasoning disabled and commit atomically after validation.
+    (with reasoning disabled) and post-turn dynamic background transition evaluations
+    (with bounded per-slot reasoning) run concurrently up to ``max_concurrency`` and
+    commit atomically after validation.
     """
 
     def __init__(
@@ -459,6 +486,10 @@ class LocalModelService:
             prompt_pack: Optional custom :class:`PromptPack` taking precedence over ``language``.
             bin_dir: Optional directory for caching the ``llama-server`` binary.
             llama_server_path: Optional explicit path to an existing ``llama-server`` executable.
+
+        Raises:
+            ValueError: If ``max_concurrency`` is not a positive integer.
+            ConfigurationError: If ``language`` or ``prompt_pack`` is invalid.
         """
         if (
             isinstance(max_concurrency, bool)
@@ -505,7 +536,11 @@ class LocalModelService:
 
     @property
     def model_path(self) -> str | None:
-        """Local filesystem path to the configured ``.gguf`` model, or ``None`` if not yet resolved."""
+        """Return the local filesystem path to the configured ``.gguf`` model.
+
+        Returns:
+            Expanded model file path string, or ``None`` if not yet resolved.
+        """
         return self._model_path
 
     @model_path.setter
@@ -536,6 +571,10 @@ class LocalModelService:
 
         Args:
             timeout: Maximum number of seconds to wait for server startup.
+
+        Raises:
+            ExternalServiceError: If ``llama-server`` exits early or does not become
+                healthy within ``timeout`` seconds.
         """
         async with httpx.AsyncClient() as client:
             deadline = asyncio.get_running_loop().time() + timeout
@@ -566,6 +605,12 @@ class LocalModelService:
 
         Args:
             text: Input text to tokenize.
+
+        Returns:
+            Token count returned by ``llama-server``.
+
+        Raises:
+            httpx.HTTPStatusError: If the ``/tokenize`` request returns an error status.
         """
         resp = self._sync_http.post(
             "/tokenize",
@@ -575,7 +620,11 @@ class LocalModelService:
         return len(resp.json()["tokens"])
 
     def make_token_counter(self) -> Callable[[str], int]:
-        """Return a token-counting callback backed by :meth:`count_tokens`."""
+        """Return a token-counting callback backed by :meth:`count_tokens`.
+
+        Returns:
+            Callable accepting a string and returning its token count.
+        """
         return self.count_tokens
 
     async def _start_server(self) -> None:
@@ -649,7 +698,11 @@ class LocalModelService:
             self._stderr_task = None
 
     def is_worker_running(self) -> bool:
-        """Return whether the background queue worker task is currently running."""
+        """Return whether the background queue worker task is currently running.
+
+        Returns:
+            ``True`` if the worker task exists and has not finished, otherwise ``False``.
+        """
         return self._worker_task is not None and not self._worker_task.done()
 
     async def join_task_queue(self) -> None:
@@ -702,6 +755,12 @@ class LocalModelService:
                 ``chat_template_kwargs`` (defaults to ``False``).
             thinking_budget_tokens: Optional reasoning token cap forwarded in
                 ``extra_body["thinking_budget_tokens"]`` when ``enable_thinking`` is ``True``.
+
+        Returns:
+            Validated instance of ``response_model``.
+
+        Raises:
+            ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
         """
         error_history = ""
         for retry_count in range(max_retries + 1):
@@ -773,6 +832,9 @@ class LocalModelService:
             validation_context: Pydantic validation context for allowed targets and limits.
             semaphore: Concurrency limiter shared across the turn's character batch.
             max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Tuple of ``(session_character_id, CharacterUpdateResponse)``.
         """
         async with semaphore:
             update_result = await self.generate_structured_output(
@@ -797,6 +859,14 @@ class LocalModelService:
         updates and sibling transition checks (up to ``max_concurrency`` active slots),
         bounding each request inside a single ``n_ctx`` slice prevents unified KV-cache
         overflow regardless of what runs in the remaining slots.
+
+        Args:
+            prompt: Prompt text whose token count is subtracted from the slot budget.
+            output_tokens: Reserved JSON output token allowance.
+            cap: Upper cap on the returned thinking token budget.
+
+        Returns:
+            Non-negative thinking token budget (``0`` if no spare context remains).
         """
         safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
             self.n_ctx
@@ -816,7 +886,17 @@ class LocalModelService:
         semaphore: asyncio.Semaphore,
         max_retries: int = 3,
     ) -> int | None:
-        """Run one background transition evaluation guarded by ``semaphore``."""
+        """Run one background transition evaluation guarded by ``semaphore``.
+
+        Args:
+            prompt: Assembled background transition evaluation prompt.
+            validation_context: Pydantic validation context containing ``allowed_target_backgrounds``.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Selected target background ID if a transition was triggered, otherwise ``None``.
+        """
         thinking_budget = await self._compute_slot_thinking_budget(
             prompt,
             output_tokens=BACKGROUND_TRANSITION_OUTPUT_TOKENS,
@@ -846,7 +926,17 @@ class LocalModelService:
         semaphore: asyncio.Semaphore,
         max_retries: int = 3,
     ) -> int | None:
-        """Evaluate outgoing narrative background transitions, skipping when none exist."""
+        """Evaluate outgoing narrative background transitions, skipping when none exist.
+
+        Args:
+            session_narrative_id: Target ``SessionNarrative`` ID.
+            story_result: Newly generated story output for the current turn.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Target ``SessionNarrativeBackground`` ID if transitioned, otherwise ``None``.
+        """
         prepared = await asyncio.to_thread(
             self.llm_service.create_narrative_transition_prompt_and_validation_context,
             session_narrative_id,
@@ -870,7 +960,17 @@ class LocalModelService:
         semaphore: asyncio.Semaphore,
         max_retries: int = 3,
     ) -> tuple[int, CharacterUpdateResponse, int | None]:
-        """Run one character's update followed immediately by its transition check on the shared pool."""
+        """Run one character's update followed immediately by its transition check on the shared pool.
+
+        Args:
+            session_character_id: Target ``SessionCharacter`` ID.
+            story_result: Newly generated story output for the current turn.
+            semaphore: Concurrency limiter shared across post-story tasks.
+            max_retries: Maximum validation retry attempts.
+
+        Returns:
+            Tuple of ``(session_character_id, CharacterUpdateResponse, next_background_id)``.
+        """
         update_prompt, update_validation_context = await asyncio.to_thread(
             self.llm_service.create_character_update_prompt_and_validation_context,
             session_character_id,
@@ -915,6 +1015,9 @@ class LocalModelService:
         Args:
             task: Story or character-memory summary subtask to execute.
             semaphore: Concurrency limiter shared across the summary batch.
+
+        Returns:
+            Tuple pairing the executed subtask with its validated summary response.
         """
         async with semaphore:
             summary_result = await self.generate_structured_output(
@@ -936,6 +1039,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             sample_user_input: Representative user input text used for token projection.
+
+        Returns:
+            A :class:`StorySummaryTask` if compaction is needed, otherwise ``None``.
         """
         token_counter = self.make_token_counter()
         current_story_cutoff = await asyncio.to_thread(
@@ -977,6 +1083,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Parent ``SessionNarrative`` ID.
             session_character_ids: IDs of involved ``SessionCharacter`` rows to evaluate.
+
+        Returns:
+            List of :class:`CharacterMemorySummaryTask` items for characters needing compaction.
         """
         token_counter = self.make_token_counter()
         character_cutoff_indices = await asyncio.to_thread(
@@ -1058,6 +1167,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             user_input: User action or direction text driving the turn.
+
+        Returns:
+            Async queue receiving :class:`StreamQueueItem` events for the turn.
         """
         stream_queue: asyncio.Queue[StreamQueueItem] = asyncio.Queue()
 
@@ -1087,6 +1199,9 @@ class LocalModelService:
 
         Args:
             prompt: Full user prompt sent to the model, including any retry feedback.
+
+        Returns:
+            Non-negative thinking token budget (``0`` when no spare context remains).
         """
         total_ctx = self.n_ctx * self.max_concurrency
         safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
@@ -1124,6 +1239,12 @@ class LocalModelService:
             validation_context: Optional context dictionary passed to Pydantic validation.
             enable_thinking: Whether to enable per-request reasoning via
                 ``chat_template_kwargs`` (defaults to ``False``).
+
+        Returns:
+            Validated instance of ``response_model``.
+
+        Raises:
+            ExceedMaxRetriesError: If output fails validation after ``max_retries`` retries.
         """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
@@ -1513,6 +1634,9 @@ class LocalModelService:
 
         Args:
             stream_queue: Async queue populated by :meth:`process_task`.
+
+        Yields:
+            :class:`StreamQueueItem` events until ``done`` or ``error_fail``.
         """
         while True:
             item = await stream_queue.get()
@@ -1533,6 +1657,9 @@ class LocalModelService:
         Args:
             session_narrative_id: Target ``SessionNarrative`` ID.
             user_input: User action or direction text driving the turn.
+
+        Yields:
+            :class:`StreamQueueItem` events until ``done`` or ``error_fail``.
         """
         stream_queue = await self.schedule_story_creation(
             session_narrative_id,

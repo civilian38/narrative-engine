@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for story turns within a session narrative."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -13,6 +15,17 @@ from .session_dialogue import SessionDialogueList
 
 
 def _normalize_optional_backdrop(value: str | None) -> str | None:
+    """Trim and validate an optional scene backdrop marker string.
+
+    Args:
+        value: Raw backdrop marker string or ``None``.
+
+    Returns:
+        Trimmed backdrop marker string, or ``None`` if empty or ``None``.
+
+    Raises:
+        ValueError: If the trimmed marker exceeds ``MAX_BACKDROP_LENGTH``.
+    """
     if value is None:
         return None
     stripped = value.strip()
@@ -38,6 +51,14 @@ class SessionTurnBase(BaseModel):
     @field_validator("backdrop", mode="before")
     @classmethod
     def validate_backdrop(cls, value: str | None) -> str | None:
+        """Trim and validate ``backdrop`` when given as a string.
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+
+        Returns:
+            Normalized backdrop marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_backdrop(value)
         return value
@@ -66,6 +87,9 @@ class SessionTurnUpdate(BaseModel):
         Args:
             value: Field value supplied to the partial update payload.
             info: Pydantic validation info providing ``field_name``.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError(f"{info.field_name} cannot be null.")
@@ -74,6 +98,14 @@ class SessionTurnUpdate(BaseModel):
     @field_validator("backdrop", mode="before")
     @classmethod
     def validate_backdrop(cls, value: str | None) -> str | None:
+        """Trim and validate ``backdrop`` when given as a string.
+
+        Args:
+            value: Raw backdrop marker string or ``None``.
+
+        Returns:
+            Normalized backdrop marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_backdrop(value)
         return value

@@ -1,3 +1,5 @@
+"""Authoring CRUD service for template character backgrounds and transitions."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -63,6 +65,15 @@ class TemplateCharacterBackgroundService:
             transitions: Optional sequence of transition specs or dicts with ``from_name``,
                 ``to_name``, and ``condition``.
             initial_name: Optional node name to assign as ``TemplateCharacter.initial_background_id``.
+
+        Returns:
+            :class:`TemplateCharacterBackgroundGraphResult` with created backgrounds,
+            transitions, and a ``background_ids_by_name`` lookup map.
+
+        Raises:
+            ResourceNotFoundError: If ``template_character_id`` does not exist.
+            InvalidOperationError: If arguments are missing, ambiguous, or duplicate an existing name.
+            pydantic.ValidationError: If any node, name, condition, or transition fails validation.
         """
         if graph is not None and (
             backgrounds is not None or transitions is not None or initial_name is not None
@@ -186,6 +197,14 @@ class TemplateCharacterBackgroundService:
             available_emotions: Optional list of allowed emotion/expression markers (each <=30 chars).
             set_as_initial: When ``True``, updates ``TemplateCharacter.initial_background_id``
                 to the newly created background ID.
+
+        Returns:
+            The created :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``template_character_id`` does not exist.
+            InvalidOperationError: If ``name`` already exists on this character template.
+            pydantic.ValidationError: If any field fails validation.
         """
         data = TemplateCharacterBackgroundCreate(
             template_character_id=template_character_id,
@@ -236,7 +255,17 @@ class TemplateCharacterBackgroundService:
             return TemplateCharacterBackgroundRetrieve.model_validate(loaded)
 
     def get(self, resource_id: int) -> TemplateCharacterBackgroundRetrieve:
-        """Fetch a template character background by ID with its transitions."""
+        """Fetch a template character background by ID with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground``.
+
+        Returns:
+            The matching :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             bg_row = session.get(
                 TemplateCharacterBackground,
@@ -259,7 +288,15 @@ class TemplateCharacterBackgroundService:
         template_character_id: int | None = None,
         search_term: str | None = None,
     ) -> list[TemplateCharacterBackgroundList]:
-        """List template character backgrounds ordered by ID."""
+        """List template character backgrounds ordered by ID.
+
+        Args:
+            template_character_id: Optional parent ``TemplateCharacter`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterBackgroundList` summaries.
+        """
         statement = select(TemplateCharacterBackground)
 
         if template_character_id is not None:
@@ -290,7 +327,21 @@ class TemplateCharacterBackgroundService:
         resource_id: int,
         **kwargs,
     ) -> TemplateCharacterBackgroundRetrieve:
-        """Partially update a template character background (authoring only)."""
+        """Partially update a template character background (authoring only).
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground`` to update.
+            **kwargs: Fields accepted by :class:`TemplateCharacterBackgroundUpdate`.
+
+        Returns:
+            The updated :class:`TemplateCharacterBackgroundRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If the new ``name`` duplicates another background
+                on the same character template.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         data = TemplateCharacterBackgroundUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
@@ -333,6 +384,13 @@ class TemplateCharacterBackgroundService:
         """Delete a template character background and cascade its transitions.
 
         Blocked if the background is currently set as ``TemplateCharacter.initial_background_id``.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackground`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            InvalidOperationError: If referenced as ``TemplateCharacter.initial_background_id``.
         """
         with self.database.session() as session:
             bg_row = session.get(TemplateCharacterBackground, resource_id)
@@ -367,7 +425,23 @@ class TemplateCharacterBackgroundService:
         to_background_id: int,
         condition: str,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Create a directed transition between two backgrounds of the same template character."""
+        """Create a directed transition between two backgrounds of the same template character.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            from_background_id: Source ``TemplateCharacterBackground`` ID.
+            to_background_id: Destination ``TemplateCharacterBackground`` ID.
+            condition: Transition condition description (1-500 chars).
+
+        Returns:
+            The created :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the character template or either background does not exist.
+            InvalidOperationError: If either background belongs to another character template
+                or the transition pair already exists.
+            pydantic.ValidationError: If IDs are invalid/identical or ``condition`` fails validation.
+        """
         data = TemplateCharacterBackgroundTransitionCreate(
             template_character_id=template_character_id,
             from_background_id=from_background_id,
@@ -426,7 +500,17 @@ class TemplateCharacterBackgroundService:
         self,
         resource_id: int,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Fetch a template character background transition by ID."""
+        """Fetch a template character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition``.
+
+        Returns:
+            The matching :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(TemplateCharacterBackgroundTransition, resource_id)
             if tr_row is None:
@@ -442,7 +526,20 @@ class TemplateCharacterBackgroundService:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[TemplateCharacterBackgroundTransitionList]:
-        """List transitions in a template character ordered by ID."""
+        """List transitions in a template character ordered by ID.
+
+        Args:
+            template_character_id: Parent ``TemplateCharacter`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterBackgroundTransitionList` records.
+
+        Raises:
+            ResourceNotFoundError: If the character template or a filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another character template.
+        """
         with self.database.session() as session:
             template_character = session.get(TemplateCharacter, template_character_id)
             if template_character is None:
@@ -500,7 +597,19 @@ class TemplateCharacterBackgroundService:
         resource_id: int,
         **kwargs,
     ) -> TemplateCharacterBackgroundTransitionRetrieve:
-        """Partially update a template character background transition (authoring only)."""
+        """Partially update a template character background transition (authoring only).
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition`` to update.
+            **kwargs: Fields accepted by :class:`TemplateCharacterBackgroundTransitionUpdate`.
+
+        Returns:
+            The updated :class:`TemplateCharacterBackgroundTransitionRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
+        """
         data = TemplateCharacterBackgroundTransitionUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
 
@@ -519,7 +628,14 @@ class TemplateCharacterBackgroundService:
             return TemplateCharacterBackgroundTransitionRetrieve.model_validate(tr_row)
 
     def delete_transition(self, resource_id: int) -> None:
-        """Delete a template character background transition by ID."""
+        """Delete a template character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``TemplateCharacterBackgroundTransition`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(TemplateCharacterBackgroundTransition, resource_id)
             if tr_row is None:

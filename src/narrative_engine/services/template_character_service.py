@@ -1,3 +1,5 @@
+"""CRUD service for character templates."""
+
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -45,6 +47,13 @@ class TemplateCharacterService:
             template_narrative_id: Parent ``TemplateNarrative`` ID.
             name: Character name (1-100 chars).
             initial_status: Starting character state (<=500 chars).
+
+        Returns:
+            The created :class:`TemplateCharacterRetrieve` record.
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
+            sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does not exist.
         """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
@@ -91,6 +100,13 @@ class TemplateCharacterService:
                 (1-100 chars; defaults to ``"default"``).
             available_emotions: Optional list of allowed character emotion/expression markers
                 for the initial background (each <=30 chars).
+
+        Returns:
+            The created :class:`TemplateCharacterRetrieve` with ``initial_background`` populated.
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
+            sqlalchemy.exc.IntegrityError: If ``template_narrative_id`` does not exist.
         """
         data = TemplateCharacterCreate(
             template_narrative_id=template_narrative_id,
@@ -141,6 +157,12 @@ class TemplateCharacterService:
 
         Args:
             resource_id: Primary key of the ``TemplateCharacter``.
+
+        Returns:
+            The matching :class:`TemplateCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             template_character = session.get(
@@ -170,6 +192,9 @@ class TemplateCharacterService:
 
         Args:
             search_term: Optional substring filter matched against ``name``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateCharacterList` summaries.
         """
         statement = select(TemplateCharacter).options(
             joinedload(TemplateCharacter.initial_background)
@@ -202,6 +227,14 @@ class TemplateCharacterService:
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to update.
             **kwargs: Fields accepted by :class:`TemplateCharacterUpdate`.
+
+        Returns:
+            The updated :class:`TemplateCharacterRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the character template or ``initial_background_id`` does not exist.
+            InvalidOperationError: If ``initial_background_id`` belongs to another character template.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = TemplateCharacterUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -262,6 +295,9 @@ class TemplateCharacterService:
 
         Args:
             resource_id: Primary key of the ``TemplateCharacter`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             template_character = session.get(TemplateCharacter, resource_id)

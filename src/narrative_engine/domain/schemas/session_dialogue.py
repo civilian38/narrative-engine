@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for narration and dialogue entries within story turns."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -11,6 +13,17 @@ from narrative_engine.domain.models import DialogueType
 
 
 def _normalize_optional_emotion(value: str | None) -> str | None:
+    """Trim and validate an optional character emotion marker string.
+
+    Args:
+        value: Raw emotion marker string or ``None``.
+
+    Returns:
+        Trimmed emotion marker string, or ``None`` if empty or ``None``.
+
+    Raises:
+        ValueError: If the trimmed marker exceeds ``MAX_EMOTION_LENGTH``.
+    """
     if value is None:
         return None
     stripped = value.strip()
@@ -33,6 +46,14 @@ class SessionDialogueBase(BaseModel):
     @field_validator("emotion", mode="before")
     @classmethod
     def validate_emotion(cls, value: str | None) -> str | None:
+        """Trim and validate ``emotion`` when given as a string.
+
+        Args:
+            value: Raw emotion marker string or ``None``.
+
+        Returns:
+            Normalized emotion marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_emotion(value)
         return value
@@ -45,7 +66,11 @@ class SessionDialogueCreate(SessionDialogueBase):
 
     @model_validator(mode="after")
     def validate_speaker(self):
-        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves speaker, emotion, and speaker_background_id ``None``."""
+        """Ensure ``Dialogue`` specifies ``speaker_id`` and ``Narration`` leaves speaker, emotion, and ``speaker_background_id`` ``None``.
+
+        Returns:
+            The validated :class:`SessionDialogueCreate` instance.
+        """
         if self.kind == DialogueType.Dialogue:
             if self.speaker_id is None:
                 raise ValueError("A dialogue must have a speaker.")
@@ -84,6 +109,9 @@ class SessionDialogueUpdate(BaseModel):
 
         Args:
             value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError("This field cannot be null.")
@@ -92,13 +120,25 @@ class SessionDialogueUpdate(BaseModel):
     @field_validator("emotion", mode="before")
     @classmethod
     def validate_emotion(cls, value: str | None) -> str | None:
+        """Trim and validate ``emotion`` when given as a string.
+
+        Args:
+            value: Raw emotion marker string or ``None``.
+
+        Returns:
+            Normalized emotion marker string or ``None``.
+        """
         if isinstance(value, str):
             return _normalize_optional_emotion(value)
         return value
 
     @model_validator(mode="after")
     def validate_speaker(self):
-        """Validate ``kind``, ``speaker_id``, and ``emotion`` consistency when updated together."""
+        """Validate ``kind``, ``speaker_id``, and ``emotion`` consistency when updated together.
+
+        Returns:
+            The validated :class:`SessionDialogueUpdate` instance.
+        """
         if {"kind", "emotion"}.issubset(self.model_fields_set):
             if self.kind == DialogueType.Narration and self.emotion is not None:
                 raise ValueError("Narration cannot have an emotion.")

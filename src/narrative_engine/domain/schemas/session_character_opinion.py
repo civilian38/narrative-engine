@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for directed opinions between session characters."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -24,6 +26,9 @@ class SessionCharacterOpinionCreate(SessionCharacterOpinionBase):
 
         Args:
             value: Character ID value to validate.
+
+        Returns:
+            Validated positive integer character ID.
         """
         if value <= 0:
             raise ValueError("Character IDs must be positive integers.")
@@ -46,6 +51,9 @@ class SessionCharacterOpinionUpdate(BaseModel):
 
         Args:
             value: Opinion text supplied to the update payload.
+
+        Returns:
+            Validated non-null opinion string.
         """
         if value is None:
             raise ValueError("The opinion cannot be null.")

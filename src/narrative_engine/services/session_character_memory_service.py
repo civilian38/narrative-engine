@@ -1,3 +1,5 @@
+"""CRUD service for per-turn session character memories."""
+
 from sqlalchemy import select
 
 from narrative_engine.domain.database import Database
@@ -41,6 +43,14 @@ class SessionCharacterMemoryService:
             session_character_id: Owning ``SessionCharacter`` ID.
             session_turn_id: Referenced ``SessionTurn`` ID in the same session.
             memory: Character memory text (1-500 chars).
+
+        Returns:
+            The created :class:`SessionCharacterMemoryRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the character or turn does not exist.
+            InvalidOperationError: On cross-session reference or duplicate ``(character, turn)`` pair.
+            pydantic.ValidationError: If input fields fail validation.
         """
         data = SessionCharacterMemoryCreate(
             session_character_id=session_character_id,
@@ -91,6 +101,12 @@ class SessionCharacterMemoryService:
 
         Args:
             resource_id: Primary key of the ``SessionCharacterMemory``.
+
+        Returns:
+            The matching :class:`SessionCharacterMemoryRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             memory_record = session.get(SessionCharacterMemory, resource_id)
@@ -109,6 +125,12 @@ class SessionCharacterMemoryService:
 
         Args:
             session_character_id: Primary key of the ``SessionCharacter``.
+
+        Returns:
+            Ordered list of :class:`SessionCharacterMemoryList` records.
+
+        Raises:
+            ResourceNotFoundError: If ``session_character_id`` does not exist.
         """
         with self.database.session() as session:
             session_character = session.get(SessionCharacter, session_character_id)
@@ -137,6 +159,12 @@ class SessionCharacterMemoryService:
 
         Args:
             session_turn_id: Primary key of the ``SessionTurn``.
+
+        Returns:
+            Ordered list of :class:`SessionCharacterMemoryList` records.
+
+        Raises:
+            ResourceNotFoundError: If ``session_turn_id`` does not exist.
         """
         with self.database.session() as session:
             session_turn = session.get(SessionTurn, session_turn_id)
@@ -169,6 +197,13 @@ class SessionCharacterMemoryService:
         Args:
             resource_id: Primary key of the ``SessionCharacterMemory`` to update.
             **kwargs: Fields accepted by :class:`SessionCharacterMemoryUpdate`.
+
+        Returns:
+            The updated :class:`SessionCharacterMemoryRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = SessionCharacterMemoryUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -190,6 +225,9 @@ class SessionCharacterMemoryService:
 
         Args:
             resource_id: Primary key of the ``SessionCharacterMemory`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             memory_record = session.get(SessionCharacterMemory, resource_id)

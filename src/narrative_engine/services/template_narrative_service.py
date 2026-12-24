@@ -1,3 +1,5 @@
+"""CRUD service for narrative templates."""
+
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -45,6 +47,12 @@ class TemplateNarrativeService:
             name: Template display name (1-100 chars).
             initial_situation: Starting world situation (<=1000 chars).
             template_description: Optional authoring notes for the template.
+
+        Returns:
+            The created :class:`TemplateNarrativeRetrieve` record.
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
         """
         data = TemplateNarrativeCreate(
             name=name,
@@ -95,6 +103,12 @@ class TemplateNarrativeService:
                 defaults to ``"default"``).
             available_backdrops: Optional list of allowed scene backdrop markers for the initial
                 background (each <=30 chars).
+
+        Returns:
+            The created :class:`TemplateNarrativeRetrieve` with ``initial_background`` populated.
+
+        Raises:
+            pydantic.ValidationError: If any field fails validation.
         """
         data = TemplateNarrativeCreate(
             name=name,
@@ -149,6 +163,12 @@ class TemplateNarrativeService:
 
         Args:
             resource_id: Primary key of the ``TemplateNarrative``.
+
+        Returns:
+            The matching :class:`TemplateNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             template_narrative = session.get(
@@ -182,6 +202,9 @@ class TemplateNarrativeService:
 
         Args:
             search_term: Optional substring filter matched against ``name``.
+
+        Returns:
+            Ordered list of matching :class:`TemplateNarrativeList` summaries.
         """
         statement = select(TemplateNarrative)
 
@@ -212,6 +235,14 @@ class TemplateNarrativeService:
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to update.
             **kwargs: Fields accepted by :class:`TemplateNarrativeUpdate`.
+
+        Returns:
+            The updated :class:`TemplateNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If the template or ``initial_background_id`` does not exist.
+            InvalidOperationError: If ``initial_background_id`` belongs to another template.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = TemplateNarrativeUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -280,6 +311,9 @@ class TemplateNarrativeService:
 
         Args:
             resource_id: Primary key of the ``TemplateNarrative`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             template_narrative = session.get(TemplateNarrative, resource_id)

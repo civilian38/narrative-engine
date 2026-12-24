@@ -1,3 +1,5 @@
+"""CRUD and story-compaction service for playable session narratives."""
+
 import logging
 
 from sqlalchemy import select
@@ -52,6 +54,15 @@ class SessionNarrativeService:
             title: Optional session title (1-100 chars); defaults to template ``name``.
             user_note: Optional user-authored guidance injected into prompts.
             current_backdrop: Optional initial backdrop marker for the session (<=30 chars).
+
+        Returns:
+            The created :class:`SessionNarrativeRetrieve` snapshot with cloned characters.
+
+        Raises:
+            ResourceNotFoundError: If ``template_narrative_id`` does not exist.
+            InvalidOperationError: If the template or any template character lacks an
+                ``initial_background_id``.
+            pydantic.ValidationError: If any field fails validation.
         """
         with self.database.session() as session:
             template_narrative = session.get(
@@ -218,6 +229,12 @@ class SessionNarrativeService:
 
         Args:
             resource_id: Primary key of the ``SessionNarrative``.
+
+        Returns:
+            The matching :class:`SessionNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_narrative = session.get(
@@ -249,6 +266,9 @@ class SessionNarrativeService:
 
         Args:
             search_term: Optional substring filter matched against ``title``.
+
+        Returns:
+            Ordered list of matching :class:`SessionNarrativeList` summaries.
         """
         statement = select(SessionNarrative)
 
@@ -279,6 +299,13 @@ class SessionNarrativeService:
         Args:
             resource_id: Primary key of the ``SessionNarrative`` to update.
             **kwargs: Fields accepted by :class:`SessionNarrativeUpdate`.
+
+        Returns:
+            The updated :class:`SessionNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: On unknown keys or invalid values.
         """
         data = SessionNarrativeUpdate(**kwargs)
         update_data = data.model_dump(exclude_unset=True)
@@ -323,6 +350,13 @@ class SessionNarrativeService:
             resource_id: Primary key of the ``SessionNarrative`` to update.
             story_cutoff_index: Non-negative compaction boundary turn index.
             pre_cutoff_story_summary: Consolidated summary before the cutoff, or ``None``.
+
+        Returns:
+            The updated :class:`SessionNarrativeRetrieve` record.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+            pydantic.ValidationError: If compaction fields fail validation.
         """
         data = SessionNarrativeStoryCompactionUpdate(
             story_cutoff_index=story_cutoff_index,
@@ -370,6 +404,9 @@ class SessionNarrativeService:
 
         Args:
             resource_id: Primary key of the ``SessionNarrative`` to delete.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
         """
         with self.database.session() as session:
             session_narrative = session.get(SessionNarrative, resource_id)

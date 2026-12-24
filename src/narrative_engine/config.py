@@ -1,3 +1,5 @@
+"""Default paths, context-budget constants, and text length bounds for Narrative Engine."""
+
 import os
 from pathlib import Path
 
@@ -9,7 +11,11 @@ DEFAULT_BIN_DIR = DEFAULT_CACHE_DIR / "bin"
 
 
 def get_default_cache_dir() -> Path:
-    """Return the default cache root, honoring ``NARRATIVE_ENGINE_CACHE_DIR``."""
+    """Return the default cache root directory, honoring ``NARRATIVE_ENGINE_CACHE_DIR``.
+
+    Returns:
+        Expanded cache root :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_CACHE_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -17,7 +23,14 @@ def get_default_cache_dir() -> Path:
 
 
 def get_default_model_dir() -> Path:
-    """Return the default GGUF model cache directory, honoring env overrides."""
+    """Return the default GGUF model cache directory, honoring environment overrides.
+
+    Checks ``NARRATIVE_ENGINE_MODEL_DIR`` first, then ``NARRATIVE_ENGINE_CACHE_DIR``,
+    and falls back to ``MODEL_DIR``.
+
+    Returns:
+        Expanded GGUF model cache :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_MODEL_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -28,7 +41,14 @@ def get_default_model_dir() -> Path:
 
 
 def get_default_bin_dir() -> Path:
-    """Return the default ``llama-server`` cache directory, honoring env overrides."""
+    """Return the default ``llama-server`` cache directory, honoring environment overrides.
+
+    Checks ``NARRATIVE_ENGINE_BIN_DIR`` first, then ``NARRATIVE_ENGINE_CACHE_DIR``,
+    and falls back to ``DEFAULT_BIN_DIR``.
+
+    Returns:
+        Expanded binary cache :class:`~pathlib.Path`.
+    """
     env_dir = os.environ.get("NARRATIVE_ENGINE_BIN_DIR")
     if env_dir:
         return Path(env_dir).expanduser()

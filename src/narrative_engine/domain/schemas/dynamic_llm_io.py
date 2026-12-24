@@ -1,3 +1,5 @@
+"""Dynamic Pydantic LLM output schema factories constrained to runtime allowed IDs."""
+
 from enum import IntEnum
 from typing import Annotated, Literal
 
@@ -32,6 +34,12 @@ def get_dialogue_output_model(
 
     Args:
         allowed_ids: Non-empty list of unique permitted speaker character IDs.
+
+    Returns:
+        Dynamically constructed Pydantic ``BaseModel`` subclass for dialogue items.
+
+    Raises:
+        InvalidOperationError: If ``allowed_ids`` is empty or contains duplicates.
     """
     if not allowed_ids:
         raise InvalidOperationError(
@@ -73,6 +81,9 @@ def get_dialogue_output_item(allowed_ids: list[int]):
 
     Args:
         allowed_ids: Non-empty list of unique permitted speaker character IDs.
+
+    Returns:
+        Union type annotation combining :class:`NarrationOutput` and the dynamic dialogue model.
     """
     dialogue_output = get_dialogue_output_model(allowed_ids)
     return NarrationOutput | dialogue_output
@@ -85,6 +96,9 @@ def get_story_creation_response_model(
 
     Args:
         allowed_ids: Non-empty list of unique permitted speaker character IDs.
+
+    Returns:
+        Dynamically constructed Pydantic ``BaseModel`` subclass for story creation responses.
     """
     dialogue_output_item = get_dialogue_output_item(allowed_ids)
 
@@ -114,6 +128,12 @@ def get_opinion_alter_model(
 
     Args:
         allowed_ids: Non-empty list of unique permitted target character IDs.
+
+    Returns:
+        Dynamically constructed Pydantic ``BaseModel`` subclass for opinion changes.
+
+    Raises:
+        InvalidOperationError: If ``allowed_ids`` is empty or contains duplicates.
     """
     if not allowed_ids:
         raise InvalidOperationError(
@@ -166,6 +186,9 @@ def get_opinion_alter_list_model(
 
     Args:
         allowed_ids: Non-empty list of unique permitted target character IDs.
+
+    Returns:
+        Dynamically constructed Pydantic ``BaseModel`` subclass wrapping opinion changes.
     """
     opinion_alter_item = get_opinion_alter_model(allowed_ids)
 
@@ -186,6 +209,9 @@ def get_character_change_response_model(
 
     Args:
         allowed_ids: Non-empty list of unique permitted target character IDs.
+
+    Returns:
+        Dynamically constructed Pydantic ``BaseModel`` subclass for character-change responses.
     """
     opinion_alter_list = get_opinion_alter_list_model(
         allowed_ids

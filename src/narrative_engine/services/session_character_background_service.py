@@ -1,3 +1,5 @@
+"""Read-only query service for cloned session character backgrounds and transitions."""
+
 from __future__ import annotations
 
 from sqlalchemy import or_, select
@@ -30,7 +32,17 @@ class SessionCharacterBackgroundService:
         self.database = database
 
     def get(self, resource_id: int) -> SessionCharacterBackgroundRetrieve:
-        """Fetch a session character background by ID with its transitions."""
+        """Fetch a session character background by ID with its transitions.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterBackground``.
+
+        Returns:
+            The matching :class:`SessionCharacterBackgroundRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             bg_row = session.get(
                 SessionCharacterBackground,
@@ -52,7 +64,15 @@ class SessionCharacterBackgroundService:
         session_character_id: int | None = None,
         search_term: str | None = None,
     ) -> list[SessionCharacterBackgroundList]:
-        """List session character backgrounds ordered by ID."""
+        """List session character backgrounds ordered by ID.
+
+        Args:
+            session_character_id: Optional parent ``SessionCharacter`` ID filter.
+            search_term: Optional substring filter matched against ``name`` or ``background``.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterBackgroundList` snapshots.
+        """
         statement = select(SessionCharacterBackground)
 
         if session_character_id is not None:
@@ -82,7 +102,17 @@ class SessionCharacterBackgroundService:
         self,
         resource_id: int,
     ) -> SessionCharacterBackgroundTransitionRetrieve:
-        """Fetch a session character background transition by ID."""
+        """Fetch a session character background transition by ID.
+
+        Args:
+            resource_id: Primary key of the ``SessionCharacterBackgroundTransition``.
+
+        Returns:
+            The matching :class:`SessionCharacterBackgroundTransitionRetrieve` snapshot.
+
+        Raises:
+            ResourceNotFoundError: If ``resource_id`` does not exist.
+        """
         with self.database.session() as session:
             tr_row = session.get(SessionCharacterBackgroundTransition, resource_id)
             if tr_row is None:
@@ -98,7 +128,20 @@ class SessionCharacterBackgroundService:
         from_background_id: int | None = None,
         to_background_id: int | None = None,
     ) -> list[SessionCharacterBackgroundTransitionList]:
-        """List cloned background transitions for a session character ordered by ID."""
+        """List cloned background transitions for a session character ordered by ID.
+
+        Args:
+            session_character_id: Parent ``SessionCharacter`` ID.
+            from_background_id: Optional source background ID filter.
+            to_background_id: Optional destination background ID filter.
+
+        Returns:
+            Ordered list of matching :class:`SessionCharacterBackgroundTransitionList` snapshots.
+
+        Raises:
+            ResourceNotFoundError: If the character or a filtered background ID does not exist.
+            InvalidOperationError: If a filtered background belongs to another character.
+        """
         with self.database.session() as session:
             session_character = session.get(SessionCharacter, session_character_id)
             if session_character is None:

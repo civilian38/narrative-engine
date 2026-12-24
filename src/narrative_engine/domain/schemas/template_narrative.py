@@ -1,3 +1,5 @@
+"""Pydantic CRUD schemas for narrative templates."""
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -49,6 +51,9 @@ class TemplateNarrativeUpdate(BaseModel):
 
         Args:
             value: Field value supplied to the partial update payload.
+
+        Returns:
+            The validated non-null value.
         """
         if value is None:
             raise ValueError("Fields in a template narrative update cannot be null.")
