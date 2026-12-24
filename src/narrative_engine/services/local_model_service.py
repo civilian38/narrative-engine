@@ -13,7 +13,13 @@ import socket
 import httpx
 from openai import AsyncOpenAI
 
-from narrative_engine.config import MAX_TOKENS, MAX_CONCURRENCY
+from narrative_engine.config import (
+    BACKGROUND_TRANSITION_OUTPUT_TOKENS,
+    BACKGROUND_TRANSITION_TEMPERATURE,
+    BACKGROUND_TRANSITION_THINKING_BUDGET_CAP,
+    MAX_CONCURRENCY,
+    MAX_TOKENS,
+)
 from narrative_engine.exceptions import (
     ConfigurationError,
     InvalidModelResponseError,
@@ -22,6 +28,7 @@ from narrative_engine.exceptions import (
 from narrative_engine.domain.schemas.llm_io import (
     BackdropOutput,
     BackdropValidationPayload,
+    BackgroundTransitionResponse,
     DialogueOutput,
     LLMDialogueOutput,
     LLMStoryContentItem,
@@ -32,6 +39,7 @@ from narrative_engine.domain.schemas.llm_io import (
     StreamQueueItem,
     CharacterMemorySummaryResponse,
     StorySummaryResponse,
+    TransitionBackgroundDecision,
 )
 from narrative_engine.domain.database import Database
 from narrative_engine.prompts import PromptPack, resolve_prompt_pack
@@ -678,6 +686,7 @@ class LocalModelService:
         max_retries: int = 3,
         validation_context: Any | None = None,
         enable_thinking: bool = False,
+        thinking_budget_tokens: int | None = None,
     ) -> T:
         """Execute a schema-constrained LLM completion with automatic validation retries.
 
@@ -691,9 +700,26 @@ class LocalModelService:
             validation_context: Optional context dictionary passed to Pydantic validation.
             enable_thinking: Whether to enable per-request reasoning via
                 ``chat_template_kwargs`` (defaults to ``False``).
+            thinking_budget_tokens: Optional reasoning token cap forwarded in
+                ``extra_body["thinking_budget_tokens"]`` when ``enable_thinking`` is ``True``.
         """
         error_history = ""
         for retry_count in range(max_retries + 1):
+            extra_body: dict[str, Any] = {
+                "repeat_penalty": (
+                    self.repeat_penalty if repeat_penalty is None else repeat_penalty
+                ),
+                "chat_template_kwargs": {
+                    "enable_thinking": enable_thinking
+                },
+            }
+            if (
+                enable_thinking
+                and thinking_budget_tokens is not None
+                and thinking_budget_tokens > 0
+            ):
+                extra_body["thinking_budget_tokens"] = thinking_budget_tokens
+
             response = await self.client.chat.completions.create(
                 model="local-model",
                 messages=[{"role": "user", "content": user_input + error_history}],
@@ -706,14 +732,7 @@ class LocalModelService:
                 },
                 max_tokens=self.max_tokens if max_tokens is None else max_tokens,
                 temperature=self.temperature if temperature is None else temperature,
-                extra_body={
-                    "repeat_penalty": (
-                        self.repeat_penalty if repeat_penalty is None else repeat_penalty
-                    ),
-                    "chat_template_kwargs": {
-                        "enable_thinking": enable_thinking
-                    }
-                },
+                extra_body=extra_body,
             )
             response_text = response.choices[0].message.content or ""
 
@@ -764,6 +783,124 @@ class LocalModelService:
             )
 
         return session_character_id, update_result
+
+    async def _compute_slot_thinking_budget(
+        self,
+        prompt: str,
+        *,
+        output_tokens: int,
+        cap: int,
+    ) -> int:
+        """Compute a safe per-slot thinking budget bounded within one ``n_ctx`` slice.
+
+        Because background transition evaluations run concurrently alongside character
+        updates and sibling transition checks (up to ``max_concurrency`` active slots),
+        bounding each request inside a single ``n_ctx`` slice prevents unified KV-cache
+        overflow regardless of what runs in the remaining slots.
+        """
+        safety_margin = self.llm_service.prompt_builder.calculate_context_safety_margin(
+            self.n_ctx
+        )
+        max_possible_budget = self.n_ctx - safety_margin - output_tokens
+        if max_possible_budget <= 0:
+            return 0
+
+        prompt_tokens = await asyncio.to_thread(self.count_tokens, prompt)
+        available_tokens = max_possible_budget - prompt_tokens
+        return max(0, min(available_tokens, cap))
+
+    async def _evaluate_background_transition(
+        self,
+        prompt: str,
+        validation_context: dict[str, object] | None,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> int | None:
+        """Run one background transition evaluation guarded by ``semaphore``."""
+        thinking_budget = await self._compute_slot_thinking_budget(
+            prompt,
+            output_tokens=BACKGROUND_TRANSITION_OUTPUT_TOKENS,
+            cap=min(BACKGROUND_TRANSITION_THINKING_BUDGET_CAP, self.max_tokens),
+        )
+        enable_thinking = thinking_budget > 0
+        async with semaphore:
+            response = await self.generate_structured_output(
+                prompt,
+                BackgroundTransitionResponse,
+                max_tokens=BACKGROUND_TRANSITION_OUTPUT_TOKENS + thinking_budget,
+                temperature=BACKGROUND_TRANSITION_TEMPERATURE,
+                max_retries=max_retries,
+                validation_context=validation_context,
+                enable_thinking=enable_thinking,
+                thinking_budget_tokens=thinking_budget if enable_thinking else None,
+            )
+
+        if isinstance(response.decision, TransitionBackgroundDecision):
+            return response.decision.target_background_id
+        return None
+
+    async def _run_narrative_transition(
+        self,
+        session_narrative_id: int,
+        story_result: StoryCreationResponse,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> int | None:
+        """Evaluate outgoing narrative background transitions, skipping when none exist."""
+        prepared = await asyncio.to_thread(
+            self.llm_service.create_narrative_transition_prompt_and_validation_context,
+            session_narrative_id,
+            story_result,
+        )
+        if prepared is None:
+            return None
+
+        prompt, validation_context = prepared
+        return await self._evaluate_background_transition(
+            prompt,
+            validation_context,
+            semaphore,
+            max_retries=max_retries,
+        )
+
+    async def _run_character_pipeline(
+        self,
+        session_character_id: int,
+        story_result: StoryCreationResponse,
+        semaphore: asyncio.Semaphore,
+        max_retries: int = 3,
+    ) -> tuple[int, CharacterUpdateResponse, int | None]:
+        """Run one character's update followed immediately by its transition check on the shared pool."""
+        update_prompt, update_validation_context = await asyncio.to_thread(
+            self.llm_service.create_character_update_prompt_and_validation_context,
+            session_character_id,
+            story_result,
+        )
+        _, update_result = await self._generate_character_update(
+            session_character_id,
+            update_prompt,
+            update_validation_context,
+            semaphore,
+            max_retries,
+        )
+
+        prepared_transition = await asyncio.to_thread(
+            self.llm_service.create_character_transition_prompt_and_validation_context,
+            session_character_id,
+            story_result,
+            update_result,
+        )
+        if prepared_transition is None:
+            return session_character_id, update_result, None
+
+        transition_prompt, transition_validation_context = prepared_transition
+        next_background_id = await self._evaluate_background_transition(
+            transition_prompt,
+            transition_validation_context,
+            semaphore,
+            max_retries=max_retries,
+        )
+        return session_character_id, update_result, next_background_id
 
     async def _generate_summary_result(
         self,
@@ -1163,55 +1300,78 @@ class LocalModelService:
 
             session_character_ids = list(story_result.involved_character_ids)
 
-            # Persistence ordering invariant for future dynamic background transitions:
-            # Always commit the turn, dialogues, and character updates against the pre-transition
-            # active background IDs captured for this turn BEFORE evaluating or applying any
-            # post-turn narrative/character background transitions for subsequent turns.
-            if session_character_ids:
-                character_update_inputs: list[tuple[int, str, dict[str, object] | None]] = []
-                for session_character_id in session_character_ids:
-                    prompt, validation_context = await asyncio.to_thread(
-                        self.llm_service.create_character_update_prompt_and_validation_context,
+            # Share one concurrency pool across narrative transition evaluation and
+            # per-character (update -> transition) pipelines, then commit everything
+            # atomically against pre-transition active background IDs BEFORE applying
+            # post-turn background transitions for subsequent turns.
+            semaphore = asyncio.Semaphore(self.max_concurrency)
+            narrative_transition_task = asyncio.create_task(
+                self._run_narrative_transition(
+                    session_narrative_id,
+                    story_result,
+                    semaphore,
+                    task.max_retries,
+                )
+            )
+            character_pipeline_tasks = [
+                asyncio.create_task(
+                    self._run_character_pipeline(
                         session_character_id,
                         story_result,
+                        semaphore,
+                        task.max_retries,
                     )
-                    character_update_inputs.append((session_character_id, prompt, validation_context))
+                )
+                for session_character_id in session_character_ids
+            ]
+            all_post_story_tasks: list[asyncio.Task[Any]] = [
+                narrative_transition_task,
+                *character_pipeline_tasks,
+            ]
 
-                semaphore = asyncio.Semaphore(self.max_concurrency)
-                character_update_tasks = [
-                    asyncio.create_task(
-                        self._generate_character_update(
-                            session_character_id,
-                            prompt,
-                            validation_context,
-                            semaphore,
-                            task.max_retries,
-                        )
+            try:
+                gathered = await asyncio.gather(*all_post_story_tasks)
+            except BaseException as exc:
+                for post_task in all_post_story_tasks:
+                    if not post_task.done():
+                        post_task.cancel()
+                await asyncio.gather(*all_post_story_tasks, return_exceptions=True)
+
+                if isinstance(exc, ExceedMaxRetriesError):
+                    await task.stream_queue.put(
+                        StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
                     )
-                    for session_character_id, prompt, validation_context in character_update_inputs
-                ]
-                try:
-                    character_updates = list(await asyncio.gather(*character_update_tasks))
-                except BaseException as exc:
-                    for update_task in character_update_tasks:
-                        if not update_task.done():
-                            update_task.cancel()
-                    await asyncio.gather(*character_update_tasks, return_exceptions=True)
+                    logger.error(f"Post-story update/transition validation failed: {exc}")
+                    return
+                raise
 
-                    if isinstance(exc, ExceedMaxRetriesError):
-                        await task.stream_queue.put(
-                            StreamQueueItem(type=StreamQueueItemType.error_fail, content=None)
-                        )
-                        logger.error(f"Character update validation failed: {exc}")
-                        return
-                    raise
+            narrative_next_background_id: int | None = gathered[0]
+            character_results: list[tuple[int, CharacterUpdateResponse, int | None]] = list(
+                gathered[1:]
+            )
+            character_updates = [
+                (session_character_id, update_result)
+                for session_character_id, update_result, _ in character_results
+            ]
+            character_next_background_ids = {
+                session_character_id: next_background_id
+                for session_character_id, _, next_background_id in character_results
+                if next_background_id is not None
+            }
 
+            if (
+                character_updates
+                or narrative_next_background_id is not None
+                or character_next_background_ids
+            ):
                 persisted_turn = await asyncio.to_thread(
                     self.llm_service.push_story_and_character_updates,
                     session_narrative_id,
                     task.user_input,
                     story_result,
                     character_updates,
+                    narrative_next_background_id=narrative_next_background_id,
+                    character_next_background_ids=character_next_background_ids or None,
                 )
             else:
                 persisted_turn = await asyncio.to_thread(

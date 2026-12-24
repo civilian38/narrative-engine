@@ -1,7 +1,9 @@
-"""Run one local-model story turn and report streaming and persistence timings."""
+"""Run local-model story turns and inspect streaming, transitions, compaction, and DB state."""
 
 import asyncio
+from dataclasses import dataclass
 import json
+import re
 import sys
 import time
 
@@ -42,13 +44,98 @@ MODEL_REPO_ID = "unsloth/gemma-4-E4B-it-GGUF"
 MODEL_FILENAME = "gemma-4-E4B-it-Q8_0.gguf"
 MODEL_REVISION = "main"
 
-# main.py 데모 세션(5턴)에서도 요약 파이프라인이 실제로 트리거되도록 낮춘 비율
+# main.py 데모 세션에서도 요약 파이프라인이 실제로 트리거되도록 낮춘 비율
 DEMO_SUMMARY_TRIGGER_RATIO = 0.05
 DEMO_SUMMARY_TARGET_RATIO = 0.01
 
 SUMMARY_SCHEMA_TITLES = frozenset(
     {"StorySummaryResponse", "CharacterMemorySummaryResponse"}
 )
+TRANSITION_SCHEMA_TITLE = "BackgroundTransitionResponse"
+
+
+@dataclass(frozen=True)
+class OutputConfig:
+    """main.py의 모든 진단/디버그 출력 옵션을 한곳에서 켜고 끄기 위한 설정.
+
+    True / False만 바꿔서 원하는 출력만 선택적으로 활성화할 수 있습니다.
+    """
+
+    # --- 1) Background Transition 진단 (기본 활성화) ---
+    show_transition_observer: bool = True           # 전이 LLM 호출 결과, thinking 파라미터, 소요 시간 출력
+    show_transition_prompts: bool = False           # 전이 판별 프롬프트 전문 출력 (show_transition_observer=True일 때 적용)
+    show_transition_reasoning: bool = True          # 전이 판별 모델의 reasoning_content(사고 과정) 출력 (지원 시)
+    show_transition_database_results: bool = True   # 턴 완료 후 DB 재조회로 전이 전/후 배경·마커 비교 출력
+
+    # --- 2) 세션 초기 상태 그래프 ---
+    show_narrative_background_graph: bool = False   # 세션에 복제된 Narrative Dynamic Background 그래프 출력
+    show_character_background_graphs: bool = False  # 세션에 복제된 Character Dynamic Background 그래프 출력
+
+    # --- 3) 전체 LLM 입출력 ---
+    show_all_prompts: bool = False                  # 모든 LLM 호출(스토리/캐릭터/전이/요약)의 프롬프트 전문 출력
+    show_all_raw_outputs: bool = False              # 모든 LLM 호출의 raw 출력 전문 출력
+
+    # --- 4) 스토리/캐릭터 DB & 토큰 진단 ---
+    show_turn_database_results: bool = False        # 턴별 DB 레코드 전체 재조회(턴/대사/기억/의견/캐릭터) 출력
+    show_prompt_token_diagnostics: bool = False     # 다음 턴 프롬프트 토큰 수 및 압축 진단 출력
+
+    # --- 5) 요약(Compaction) 데모 & 진단 ---
+    enable_demo_summary_trigger: bool = True        # 데모 세션에서 요약이 트리거되도록 낮은 비율 적용
+    show_demo_summary_config: bool = False          # 데모 요약 트리거/타깃 비율 안내 출력
+    show_summary_observer: bool = False             # 요약 프롬프트, LLM 출력, DB 반영 실시간 출력
+    show_summary_database_results: bool = False     # 요약 완료 후 DB 전/후 비교 출력
+    show_character_memory_summary_preview: bool = False  # 미라 캐릭터 기억 요약 프롬프트 미리보기 출력
+
+
+# ==============================================================================
+# [출력 제어 센터] 아래 값들을 True / False로 바꿔 원하는 출력만 켜고 끄세요.
+# ==============================================================================
+OUTPUT_CONFIG = OutputConfig(
+    # Background Transition 확인용
+    show_transition_observer=True,
+    show_transition_prompts=False,
+    show_transition_reasoning=True,
+    show_transition_database_results=True,
+    # 초기 배경 그래프 확인용
+    show_narrative_background_graph=False,
+    show_character_background_graphs=False,
+    # 전체 LLM 프롬프트 / Raw 출력 확인용
+    show_all_prompts=False,
+    show_all_raw_outputs=False,
+    # 턴 DB 전체 레코드 / 토큰 진단 확인용
+    show_turn_database_results=False,
+    show_prompt_token_diagnostics=False,
+    # 요약(Compaction) 진단 확인용
+    enable_demo_summary_trigger=True,
+    show_demo_summary_config=False,
+    show_summary_observer=False,
+    show_summary_database_results=False,
+    show_character_memory_summary_preview=False,
+)
+
+# 데모에서 순차 실행할 사용자 입력 목록 (원하는 턴만 주석 처리/해제하여 조절 가능)
+DEMO_USER_INPUTS: list[str] = [
+    # [Turn 1] 배신 & 포위 -> harbor_investigation -> canal_betrayal,
+    #          미라: harbor_cartographer -> betrayed_fugitive, 도윤: undercover_guard -> exposed_conspirator 전이 유도
+    (
+        "미라는 도윤이 밀수 조직과 한패이며 자신을 넘기려 했다는 사실을 방금 들었다. "
+        "그때 지하 수로에서 무장한 선원들이 나타나고, 도윤은 미라에게 열쇠를 내놓으라며 "
+        "그녀 앞을 막아선다. 미라는 한때 믿었던 동료의 배신과 맞닥뜨렸다."
+    ),
+    # [Turn 2] 전이된 새 배경(canal_betrayal / betrayed_fugitive / exposed_conspirator)이
+    #          실제로 다음 턴에 반영되는지 + 아직 탈출 미완료 상태에서 stay가 유지되는지 확인
+    (
+        "미라는 품 안의 황동 열쇠를 움켜쥔 채 등불을 수로 물에 던져 시야를 가리고, "
+        "안개 낀 비상 수로 입구 쪽으로 몸을 날려 도주를 시도한다. "
+        "아직 포위망을 완전히 벗어나지는 못했고, 도윤과 선원들이 곧장 뒤를 쫓는다."
+    ),
+    # [Turn 3] (선택) 주석을 해제하면 엔딩 전이(ending_truth_exposed / truth_whistleblower / disgraced_traitor)까지 확인 가능
+    # (
+    #     "미라는 끝까지 황동 열쇠를 지켜낸 채 비상 수로로 포위망을 돌파해 탈출하는 데 성공한다. "
+    #     "곧장 항구 왕실 경비 초소에 도착한 미라는 황동 열쇠와 밀수 증거를 내밀며 "
+    #     "도윤과 밀수 조직의 결탁을 모두 폭로한다."
+    # ),
+]
 
 def print_json_block(title: str, value: object) -> None:
     """Print a titled JSON value in a readable, Unicode-preserving format."""
@@ -588,6 +675,309 @@ def _extract_chunk_delta_content(chunk: object) -> str | None:
     return getattr(delta, "content", None) if delta is not None else None
 
 
+def _extract_completion_reasoning(response: object) -> str | None:
+    """Extract optional reasoning_content from an OpenAI ChatCompletion or dict response."""
+    if isinstance(response, dict):
+        choices = response.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        reasoning = message.get("reasoning_content")
+        return str(reasoning) if reasoning else None
+    choices = getattr(response, "choices", None)
+    if not choices:
+        return None
+    message = getattr(choices[0], "message", None)
+    if message is None:
+        return None
+    reasoning = getattr(message, "reasoning_content", None)
+    if not reasoning:
+        model_extra = getattr(message, "model_extra", None)
+        if isinstance(model_extra, dict):
+            reasoning = model_extra.get("reasoning_content")
+    return str(reasoning) if reasoning else None
+
+
+def _identify_transition_target_label(prompt: str) -> str:
+    """Identify whether a transition prompt targets the world or a specific character."""
+    char_match = re.search(r"==(?:등장인물|Character)\s+([^\n=]+?)(?:\s+정보)?==", prompt)
+    if char_match is not None:
+        return f"등장인물 배경 ({char_match.group(1).strip()})"
+    return "세계관 배경 (SessionNarrative)"
+
+
+def attach_transition_observer(
+    engine: NarrativeEngine,
+    *,
+    show_prompts: bool = False,
+    show_reasoning: bool = True,
+) -> None:
+    """Log background transition LLM calls, thinking parameters, reasoning, and decisions."""
+    completions = engine.local_model_service.client.chat.completions
+    token_counter = make_token_counter(engine)
+    original_create = completions.create
+    transition_call_count = 0
+
+    async def wrapped_create(*args, **kwargs):
+        nonlocal transition_call_count
+        schema_title = _extract_schema_title(kwargs)
+        if schema_title != TRANSITION_SCHEMA_TITLE:
+            return await original_create(*args, **kwargs)
+
+        transition_call_count += 1
+        current_call = transition_call_count
+
+        messages = kwargs.get("messages")
+        if messages is None and args:
+            messages = args[0]
+        prompt_text = "\n".join(
+            message.get("content", "") for message in (messages or [])
+        )
+        target_label = _identify_transition_target_label(prompt_text)
+
+        prompt_tokens = await asyncio.to_thread(token_counter, prompt_text)
+        extra_body = kwargs.get("extra_body") or {}
+        chat_kwargs = extra_body.get("chat_template_kwargs") or {}
+        enable_thinking = chat_kwargs.get("enable_thinking", False)
+        thinking_budget = extra_body.get("thinking_budget_tokens")
+        temperature = kwargs.get("temperature")
+        max_tokens = kwargs.get("max_tokens")
+
+        if show_prompts:
+            print(
+                f"\n========== [배경 전이 프롬프트 #{current_call} | {target_label} | "
+                f"{prompt_tokens} tokens | thinking={enable_thinking} "
+                f"(budget={thinking_budget}) | temp={temperature}] =========="
+            )
+            print(prompt_text)
+            print("=" * 72)
+
+        started_at = time.perf_counter()
+        response = await original_create(*args, **kwargs)
+        elapsed = time.perf_counter() - started_at
+
+        reasoning_text = _extract_completion_reasoning(response)
+        raw_text = _extract_completion_text(response) or ""
+        formatted_text, is_valid_json = format_raw_model_output(raw_text)
+        output_tokens = (
+            await asyncio.to_thread(token_counter, raw_text) if raw_text else 0
+        )
+        format_note = "" if is_valid_json else " | raw (invalid JSON)"
+
+        print(
+            f"\n========== [배경 전이 판별 #{current_call} | {target_label} | "
+            f"prompt={prompt_tokens}t, out={output_tokens}t, max={max_tokens} | "
+            f"thinking={enable_thinking}(budget={thinking_budget}), temp={temperature} | "
+            f"{elapsed:.3f}초{format_note}] =========="
+        )
+        if show_reasoning and reasoning_text:
+            print("[Thinking / Reasoning]")
+            print(reasoning_text.strip())
+            print("--- Decision JSON ---")
+        print(formatted_text)
+        print("=" * 72)
+
+        return response
+
+    completions.create = wrapped_create
+
+
+def snapshot_background_state(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+) -> dict[str, object]:
+    """Capture active narrative and character backgrounds/markers before a turn."""
+    narrative = engine.get_session_narrative(session_narrative_id)
+    characters: dict[int, dict[str, object]] = {}
+    for char_item in engine.list_session_characters(
+        session_narrative_id=session_narrative_id
+    ):
+        char = engine.get_session_character(char_item.id)
+        characters[char.id] = {
+            "name": char.name,
+            "background_id": char.background_id,
+            "background_name": char.background.name,
+            "current_emotion": char.current_emotion,
+            "available_emotions": list(char.background.available_emotions),
+        }
+    return {
+        "narrative": {
+            "background_id": narrative.background_id,
+            "background_name": narrative.background.name,
+            "current_backdrop": narrative.current_backdrop,
+            "available_backdrops": list(narrative.background.available_backdrops),
+        },
+        "characters": characters,
+    }
+
+
+def print_background_transition_results(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    turn_id: int,
+    before_state: dict[str, object],
+) -> None:
+    """Compare pre/post-turn active backgrounds and verify pre-transition turn snapshots."""
+    after_state = snapshot_background_state(engine, session_narrative_id)
+    narrative = engine.get_session_narrative(session_narrative_id)
+    turn = engine.get_session_turn(turn_id)
+
+    before_nar = before_state["narrative"]
+    after_nar = after_state["narrative"]
+    next_nar_transitions = engine.list_session_narrative_background_transitions(
+        session_narrative_id=session_narrative_id,
+        from_background_id=narrative.background_id,
+    )
+    nar_bg_names = {
+        bg.id: bg.name
+        for bg in engine.list_session_narrative_backgrounds(
+            session_narrative_id=session_narrative_id
+        )
+    }
+
+    character_reports = []
+    for char_id, after_char in sorted(after_state["characters"].items()):
+        before_char = before_state["characters"].get(char_id, {})
+        char_full = engine.get_session_character(char_id)
+        next_char_transitions = engine.list_session_character_background_transitions(
+            session_character_id=char_id,
+            from_background_id=char_full.background_id,
+        )
+        char_bg_names = {
+            bg.id: bg.name
+            for bg in engine.list_session_character_backgrounds(
+                session_character_id=char_id
+            )
+        }
+        character_reports.append(
+            {
+                "character_id": char_id,
+                "name": after_char["name"],
+                "transitioned": before_char.get("background_id") != after_char["background_id"],
+                "before_background": f"{before_char.get('background_name')}(id:{before_char.get('background_id')})",
+                "after_background": f"{after_char['background_name']}(id:{after_char['background_id']})",
+                "before_emotion": before_char.get("current_emotion"),
+                "after_emotion": after_char["current_emotion"],
+                "after_available_emotions": after_char["available_emotions"],
+                "active_background_text": char_full.background.background,
+                "next_possible_transitions": [
+                    f"{char_bg_names.get(tr.to_background_id, '?')}(id:{tr.to_background_id})"
+                    for tr in next_char_transitions
+                ],
+            }
+        )
+
+    print_json_block(
+        f"Dynamic Background 전이 결과 (Turn index={turn.turn_index}, turn_id={turn.id})",
+        {
+            "turn_recorded_pre_transition_snapshot": {
+                "turn_background": f"{turn.background_name}(id:{turn.background_id})",
+                "turn_backdrop": turn.backdrop,
+                "dialogue_speaker_backgrounds": [
+                    {
+                        "position": d.position,
+                        "speaker_id": d.speaker_id,
+                        "speaker_background": f"{d.speaker_background_name}(id:{d.speaker_background_id})",
+                        "emotion": d.emotion,
+                    }
+                    for d in turn.session_dialogues
+                    if d.kind == DialogueType.Dialogue
+                ],
+            },
+            "narrative": {
+                "transitioned": before_nar["background_id"] != after_nar["background_id"],
+                "before_background": f"{before_nar['background_name']}(id:{before_nar['background_id']})",
+                "after_background": f"{after_nar['background_name']}(id:{after_nar['background_id']})",
+                "before_backdrop": before_nar["current_backdrop"],
+                "after_backdrop": after_nar["current_backdrop"],
+                "after_available_backdrops": after_nar["available_backdrops"],
+                "active_background_text": narrative.background.background,
+                "next_possible_transitions": [
+                    f"{nar_bg_names.get(tr.to_background_id, '?')}(id:{tr.to_background_id})"
+                    for tr in next_nar_transitions
+                ],
+            },
+            "characters": character_reports,
+        },
+    )
+
+
+def configure_debug_observers(
+    engine: NarrativeEngine,
+    config: OutputConfig,
+) -> None:
+    """OUTPUT_CONFIG 설정에 따라 실시간 LLM/요약/전이 옵저버를 일괄 연결합니다."""
+    if config.show_all_prompts:
+        attach_prompt_printer(engine)
+    if config.show_all_raw_outputs:
+        attach_raw_output_printer(engine)
+    if config.show_transition_observer:
+        attach_transition_observer(
+            engine,
+            show_prompts=config.show_transition_prompts,
+            show_reasoning=config.show_transition_reasoning,
+        )
+    if config.enable_demo_summary_trigger:
+        enable_demo_summary_trigger(engine)
+    if config.show_summary_observer:
+        attach_summary_observer(engine)
+    if config.show_demo_summary_config:
+        print_demo_summary_config()
+
+
+def run_initial_session_outputs(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    config: OutputConfig,
+) -> None:
+    """OUTPUT_CONFIG 설정에 따라 세션 생성 직후 그래프 출력 함수들을 실행합니다."""
+    if config.show_narrative_background_graph:
+        print_session_narrative_background_graph(engine, session_narrative_id)
+    if config.show_character_background_graphs:
+        print_session_character_background_graphs(engine, session_narrative_id)
+
+
+def run_post_turn_outputs(
+    engine: NarrativeEngine,
+    session_narrative_id: int,
+    turn_id: int,
+    *,
+    previous_opinions: dict[int, str],
+    before_background_state: dict[str, object],
+    before_compaction_state: dict[str, object],
+    preview_character_id: int,
+    config: OutputConfig,
+) -> None:
+    """OUTPUT_CONFIG 설정에 따라 턴 완료 후 DB/전이/요약/토큰 진단 출력을 일괄 실행합니다."""
+    if config.show_transition_database_results:
+        print_background_transition_results(
+            engine,
+            session_narrative_id,
+            turn_id,
+            before_background_state,
+        )
+    if config.show_summary_database_results:
+        print_summary_database_results(
+            engine,
+            session_narrative_id,
+            before_compaction_state,
+        )
+    if config.show_turn_database_results:
+        print_database_results(
+            engine,
+            session_narrative_id,
+            turn_id,
+            previous_opinions,
+        )
+    if config.show_prompt_token_diagnostics:
+        print_prompt_token_diagnostics(engine, session_narrative_id)
+    if config.show_character_memory_summary_preview:
+        turn = engine.get_session_turn(turn_id)
+        print_character_memory_summary_prompt_preview(
+            engine,
+            preview_character_id,
+            target_turn_index=turn.turn_index,
+        )
+
+
 def attach_prompt_printer(engine: NarrativeEngine) -> None:
     """Wrap the local LLM call so every prompt sent to the model is printed."""
     completions = engine.local_model_service.client.chat.completions
@@ -1026,6 +1416,7 @@ async def main(
     repo_id: str = MODEL_REPO_ID,
     model_filename: str = MODEL_FILENAME,
     model_revision: str = MODEL_REVISION,
+    output_config: OutputConfig = OUTPUT_CONFIG,
 ) -> None:
     # An in-memory database keeps this diagnostic example repeatable.
     async with NarrativeEngine(
@@ -1037,16 +1428,8 @@ async def main(
     ) as engine:
         await engine.initialize()
 
-        # uncomment to see all prompts (story / character update / summary)
-        # attach_prompt_printer(engine)
-        # uncomment to see all formatted raw model outputs
-        # attach_raw_output_printer(engine)
-
-        enable_demo_summary_trigger(engine)
-        # uncomment to see summary prompts, raw outputs, and summary DB writes as they run
-        # attach_summary_observer(engine)
-        # uncomment to see demo summary trigger/target ratio settings
-        # print_demo_summary_config()
+        # 모든 실시간 출력 옵저버(프롬프트/raw/전이/요약)는 상단 OUTPUT_CONFIG에서 일괄 제어
+        configure_debug_observers(engine, output_config)
 
         template = engine.create_template_narrative(
             name="안개 낀 항구의 비밀",
@@ -1251,13 +1634,10 @@ async def main(
             ),
             current_backdrop="underground_canal",
         )
-        # uncomment to see the narrative dynamic background graph cloned into the session
-        # print_session_narrative_background_graph(engine, story.id)
         mira, doyoon = engine.list_session_characters(
             session_narrative_id=story.id
         )
-        # uncomment to see the character dynamic background graphs cloned into the session
-        # print_session_character_background_graphs(engine, story.id)
+        run_initial_session_outputs(engine, story.id, output_config)
         engine.update_session_character(mira.id, current_emotion="anxious")
         engine.update_session_character(doyoon.id, current_emotion="watchful")
         engine.create_session_character_opinion(
@@ -1474,46 +1854,46 @@ async def main(
             ),
         )
 
-        user_input = (
-            "미라는 도윤이 밀수 조직과 한패이며 자신을 넘기려 했다는 사실을 방금 들었다. "
-            "그때 지하 수로에서 무장한 선원들이 나타나고, 도윤은 미라에게 열쇠를 내놓으라며 "
-            "그녀 앞을 막아선다. 미라는 한때 믿었던 동료의 배신과 맞닥뜨렸다."
-        )
-        previous_opinions = {
-            opinion.id: opinion.opinion
-            for opinion in engine.list_session_character_opinions(
-                session_narrative_id=story.id
+        for demo_idx, user_input in enumerate(DEMO_USER_INPUTS, start=1):
+            print(f"\n==================== [데모 턴 #{demo_idx} 시작] ====================")
+            previous_opinions = {
+                opinion.id: opinion.opinion
+                for opinion in engine.list_session_character_opinions(
+                    session_narrative_id=story.id
+                )
+            }
+            before_background_state = snapshot_background_state(engine, story.id)
+            before_compaction_state = snapshot_compaction_state(engine, story.id)
+
+            turn_id, total_seconds = await stream_story_turn(
+                engine,
+                story.id,
+                user_input,
             )
-        }
-        before_compaction_state = snapshot_compaction_state(engine, story.id)
+            if turn_id is None:
+                print("\nDB 저장 결과: 생성된 이야기가 없어 확인할 SessionTurn이 없습니다.")
+                return
 
-        turn_id, total_seconds = await stream_story_turn(
-            engine,
-            story.id,
-            user_input,
-        )
-        if turn_id is None:
-            print("\nDB 저장 결과: 생성된 이야기가 없어 확인할 SessionTurn이 없습니다.")
-            return
+            print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
+            summary_wait_started = time.perf_counter()
+            await engine.local_model_service.join_task_queue()
+            summary_seconds = time.perf_counter() - summary_wait_started
+            print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
 
-        print("\n========== 백그라운드 요약 태스크 실행 (완료 대기 중...) ==========")
-        summary_wait_started = time.perf_counter()
-        await engine.local_model_service.join_task_queue()
-        summary_seconds = time.perf_counter() - summary_wait_started
-        print(f"[시간] 백그라운드 요약 태스크 완료 대기: {summary_seconds:.3f}초")
-
-        # uncomment to see before/after summary compaction DB results
-        # print_summary_database_results(engine, story.id, before_compaction_state)
-        # uncomment to see generated turn, dialogue, memory, opinion, and character DB rows
-        # print_database_results(engine, story.id, turn_id, previous_opinions)
-        # uncomment to see next-turn prompt token counts and compaction diagnostics
-        # print_prompt_token_diagnostics(engine, story.id)
-        # uncomment to inspect the live DB/tokenizer character memory summary prompt
-        # print_character_memory_summary_prompt_preview(engine, mira.id, target_turn_index=4)
-        print(
-            f"\n전체 처리 시간(입력 시작부터 캐릭터 업데이트 완료까지: {total_seconds:.3f}초 | "
-            f"백그라운드 요약 대기: {summary_seconds:.3f}초)"
-        )
+            run_post_turn_outputs(
+                engine,
+                story.id,
+                turn_id,
+                previous_opinions=previous_opinions,
+                before_background_state=before_background_state,
+                before_compaction_state=before_compaction_state,
+                preview_character_id=mira.id,
+                config=output_config,
+            )
+            print(
+                f"\n[데모 턴 #{demo_idx} 처리 시간] 입력 시작 → 스토리·캐릭터·배경 전이 완료: "
+                f"{total_seconds:.3f}초 | 백그라운드 요약 대기: {summary_seconds:.3f}초"
+            )
 
 
 if __name__ == "__main__":

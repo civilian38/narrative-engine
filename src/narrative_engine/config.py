@@ -84,6 +84,11 @@ CHARACTER_MIN_VERBATIM_MEMORIES = 3
 # Default output token cap for character-update context budgeting.
 CHARACTER_UPDATE_MAX_TOKENS_CAP = 1536
 
+# Dynamic background transition evaluation parameters.
+BACKGROUND_TRANSITION_OUTPUT_TOKENS = 128
+BACKGROUND_TRANSITION_THINKING_BUDGET_CAP = MAX_TOKENS
+BACKGROUND_TRANSITION_TEMPERATURE = 0.0
+
 # Safety margin for chat framing, JSON schema overhead, and retries:
 # max(CONTEXT_SAFETY_MARGIN_MIN_TOKENS, int(n_ctx * CONTEXT_SAFETY_MARGIN_RATIO)).
 CONTEXT_SAFETY_MARGIN_MIN_TOKENS = 512

@@ -201,4 +201,51 @@ EN_PROMPT_PACK = PromptPack(
     character_emotion_label="Current Emotion Marker",
     character_allowed_emotions_label="Allowed Emotion Markers",
     no_allowed_markers_label="(None - return null)",
+    # Dynamic background transition evaluation prompts (shared prefix first, target last)
+    background_transition_intro=(
+        "Evaluate whether any listed background transition condition has been strictly satisfied "
+        "based on the world context, story progression, and latest turn below.\n"
+        "Default rule: On most turns no background transition occurs, and returning action='stay' "
+        "is the normal, expected outcome. Because a background transition represents a major state "
+        "shift, always choose action='stay' unless a candidate's condition is unmistakably proven.\n"
+        "Strict verification rules:\n"
+        "- Treat intentions, plans, ongoing attempts, near-misses, foreshadowing, or mere mentions "
+        "of related keywords, places, or characters as NOT satisfied (choose 'stay').\n"
+        "- If a condition contains multiple requirements (e.g., A and B), EVERY requirement must "
+        "already be completed and confirmed.\n"
+        "- Base your decision strictly on concrete, confirmed events and updated state in the "
+        "provided context—never speculate or anticipate future turns.\n"
+        "Evaluation steps:\n"
+        "1. Break each candidate's condition into its essential concrete requirements.\n"
+        "2. Check each requirement against the confirmed events (especially the latest turn) and updated state.\n"
+        "3. If no candidate has all requirements clearly fulfilled, choose action='stay'.\n"
+        "4. If multiple candidates are clearly fulfilled, choose the single candidate most directly "
+        "triggered by the decisive event of this turn."
+    ),
+    background_transition_history_header="===Story So Far===",
+    background_transition_current_turn_header="===Latest Turn===",
+    background_transition_turn_event_summary_label="Turn Event Summary",
+    background_transition_new_world_situation_label="Updated World Situation",
+    narrative_transition_target_header="===Evaluation Target: World Background===",
+    character_transition_target_header="===Evaluation Target: Character Background===",
+    background_transition_current_name_label="Current Background Name",
+    character_transition_perspective_rule=(
+        "Character perspective rule: For conditions involving what this character knows, believes, "
+        "feels, or decides, rely strictly on this character's memories, updated status, and updated "
+        "opinions—do not assume they know secrets or events they could not witness."
+    ),
+    background_transition_candidates_header="===Transition Candidates===",
+    background_transition_candidate_template=(
+        "- Target: {target_name_id}\n"
+        "  Condition: {condition}"
+    ),
+    background_transition_allowed_targets_label="Allowed Transition Targets",
+    background_transition_output_instructions=(
+        "Write the output as a JSON object with a single `decision` field:\n"
+        '- If no candidate condition is unmistakably satisfied (default): {"decision": {"action": "stay"}}\n'
+        '- If a candidate condition is unmistakably satisfied: '
+        '{"decision": {"action": "transition", "target_background_name": name, "target_background_id": ID}}\n'
+        "When choosing 'transition', copy `target_background_name` and `target_background_id` verbatim "
+        "from the Allowed Transition Targets list."
+    ),
 )

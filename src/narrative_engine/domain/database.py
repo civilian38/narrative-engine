@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 from pathlib import Path
+import threading
 
 from alembic import command
 from alembic.config import Config
@@ -20,9 +22,13 @@ class Database:
                 shared in-memory database.
         """
         engine_options = {}
+        self._session_lock: threading.RLock | None = None
         if str(db_path) == ":memory:":
             # Keep one in-memory SQLite database shared by worker threads.
-            # LocalModelService builds prompts with asyncio.to_thread().
+            # StaticPool hands out a single sqlite3.Connection across threads, so
+            # serialize session transactions with an RLock to prevent concurrent
+            # cursor/transaction interleaving (sqlite3.InterfaceError).
+            self._session_lock = threading.RLock()
             db_target = ":memory:"
             engine_options = {
                 "connect_args": {"check_same_thread": False},
@@ -71,9 +77,17 @@ class Database:
         """Create and return a new unmanaged SQLAlchemy session."""
         return self.session_factory()
 
+    @contextmanager
     def session(self):
         """Return a transactional SQLAlchemy session context manager."""
-        return self.session_factory.begin()
+        if self._session_lock is None:
+            with self.session_factory.begin() as db_session:
+                yield db_session
+            return
+
+        with self._session_lock:
+            with self.session_factory.begin() as db_session:
+                yield db_session
 
     def migrate(self):
         """Run all pending Alembic migrations up to ``head``."""

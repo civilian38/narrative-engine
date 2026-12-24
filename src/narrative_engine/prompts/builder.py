@@ -29,6 +29,8 @@ from narrative_engine.domain.schemas.llm_io import (
 from narrative_engine.exceptions import InvalidOperationError
 from narrative_engine.prompts.base import PromptPack
 from narrative_engine.prompts.inputs import (
+    BackgroundTransitionCandidateInput,
+    CharacterBackgroundTransitionPromptInput,
     CharacterIdentityInput,
     CharacterMemoryInput,
     CharacterMemorySummaryInput,
@@ -36,6 +38,7 @@ from narrative_engine.prompts.inputs import (
     CharacterPromptInput,
     CharacterUpdatePromptInput,
     DialogueInput,
+    NarrativeBackgroundTransitionPromptInput,
     NarrativeContextInput,
     StoryPromptInput,
     StorySummaryInput,
@@ -645,6 +648,176 @@ class PromptBuilder:
             ]
         )
         return other_character_ids, "\n\n".join(sections)
+
+    def _build_background_transition_shared_sections(
+        self,
+        narrative: NarrativeContextInput,
+        story_result: StoryCreationResponse,
+    ) -> list[str]:
+        """Build the shared prefix sections reused by narrative and character transition prompts."""
+        pack = self.prompt_pack
+        history_parts: list[str] = []
+        prior_history = self.format_story_history(
+            narrative.turns,
+            cutoff_index=narrative.story_cutoff_index,
+            pre_cutoff_summary=narrative.pre_cutoff_story_summary,
+        )
+        if prior_history:
+            history_parts.append(prior_history)
+
+        current_turn_lines = [
+            self.format_story_content_item(content)
+            for content in story_result.contents
+        ]
+        current_turn_block = [pack.background_transition_current_turn_header]
+        if current_turn_lines:
+            current_turn_block.append("\n".join(current_turn_lines))
+        current_turn_block.append(
+            f"{pack.background_transition_turn_event_summary_label}: {story_result.event_summary}"
+        )
+        current_turn_block.append(
+            f"{pack.background_transition_new_world_situation_label}: {story_result.new_world_situation}"
+        )
+        history_parts.append("\n".join(current_turn_block))
+        history_text = "\n\n".join(history_parts) or pack.no_previous_story
+
+        sections = [
+            pack.background_transition_intro,
+            self.format_narrative(narrative),
+        ]
+        user_note_section = self.format_user_note(narrative)
+        if user_note_section is not None:
+            sections.append(user_note_section)
+        sections.append(f"{pack.background_transition_history_header}\n{history_text}")
+        return sections
+
+    def _format_background_transition_candidates(
+        self,
+        candidates: Sequence[BackgroundTransitionCandidateInput],
+    ) -> tuple[dict[int, str], str, str]:
+        """Format transition candidates (name, ID, and condition only) and return allowed target map."""
+        if not candidates:
+            raise InvalidOperationError(
+                "At least one background transition candidate is required to build a transition prompt."
+            )
+
+        pack = self.prompt_pack
+        allowed_targets: dict[int, str] = {}
+        candidate_lines: list[str] = []
+        allowed_pairs: list[str] = []
+
+        for candidate in candidates:
+            if candidate.target_background_id in allowed_targets:
+                raise InvalidOperationError(
+                    f"Duplicate transition candidate target_background_id={candidate.target_background_id}."
+                )
+            allowed_targets[candidate.target_background_id] = candidate.target_background_name
+            name_id = self.format_name_id(
+                candidate.target_background_name,
+                candidate.target_background_id,
+            )
+            allowed_pairs.append(name_id)
+            candidate_lines.append(
+                pack.background_transition_candidate_template.format(
+                    target_name_id=name_id,
+                    condition=candidate.condition,
+                )
+            )
+
+        candidates_section = (
+            f"{pack.background_transition_candidates_header}\n"
+            + "\n".join(candidate_lines)
+        )
+        allowed_targets_line = (
+            f"{pack.background_transition_allowed_targets_label}: {'|'.join(allowed_pairs)}"
+        )
+        return allowed_targets, candidates_section, allowed_targets_line
+
+    def build_narrative_background_transition_prompt(
+        self,
+        transition_input: NarrativeBackgroundTransitionPromptInput,
+        story_result: StoryCreationResponse,
+    ) -> tuple[dict[int, str], str]:
+        """Build a narrative background transition prompt and return ``(allowed_targets, prompt)``.
+
+        Shares the exact top-level world/history/latest-turn prefix with character transition
+        prompts for KV prefix cache reuse, and exposes only candidate ``id``, ``name``, and
+        ``condition`` (omitting target background descriptions).
+        """
+        pack = self.prompt_pack
+        allowed_targets, candidates_section, allowed_targets_line = (
+            self._format_background_transition_candidates(transition_input.candidates)
+        )
+
+        sections = self._build_background_transition_shared_sections(
+            transition_input.narrative,
+            story_result,
+        )
+        sections.extend(
+            [
+                "\n".join(
+                    [
+                        pack.narrative_transition_target_header,
+                        f"{pack.background_transition_current_name_label}: {transition_input.current_background_name}",
+                    ]
+                ),
+                candidates_section,
+                pack.background_transition_output_instructions,
+                allowed_targets_line,
+            ]
+        )
+        return allowed_targets, "\n\n".join(sections)
+
+    def build_character_background_transition_prompt(
+        self,
+        transition_input: CharacterBackgroundTransitionPromptInput,
+        story_result: StoryCreationResponse,
+    ) -> tuple[dict[int, str], str]:
+        """Build a character background transition prompt and return ``(allowed_targets, prompt)``.
+
+        Shares the exact top-level world/history/latest-turn prefix with narrative and sibling
+        character transition prompts for KV prefix cache reuse, then appends the target
+        character's post-update state and outgoing transition candidates (``id``, ``name``,
+        ``condition`` only).
+        """
+        pack = self.prompt_pack
+        character = transition_input.character
+        allowed_targets, candidates_section, allowed_targets_line = (
+            self._format_background_transition_candidates(transition_input.candidates)
+        )
+
+        opinion_to_ids = (
+            [opinion.character_id for opinion in character.opinions_to_others]
+            if character.opinions_to_others
+            else None
+        )
+        character_text = self.format_character(
+            character,
+            opinion_to_ids=opinion_to_ids,
+            opinion_from_ids=None,
+            enable_history=True,
+        )
+
+        sections = self._build_background_transition_shared_sections(
+            transition_input.narrative,
+            story_result,
+        )
+        sections.extend(
+            [
+                "\n".join(
+                    [
+                        pack.character_transition_target_header,
+                        f"{pack.background_transition_current_name_label}: {transition_input.current_background_name}",
+                        character_text,
+                    ]
+                ),
+                pack.character_transition_perspective_rule,
+                candidates_section,
+                pack.background_transition_output_instructions,
+                allowed_targets_line,
+            ]
+        )
+        return allowed_targets, "\n\n".join(sections)
 
     def build_story_summary_prompt(
         self,

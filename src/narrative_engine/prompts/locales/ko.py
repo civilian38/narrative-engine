@@ -190,4 +190,48 @@ KO_PROMPT_PACK = PromptPack(
     character_emotion_label="현재 감정 마커",
     character_allowed_emotions_label="사용할 수 있는 감정 마커 목록",
     no_allowed_markers_label="(없음 - null 반환)",
+    # Dynamic background transition evaluation prompts (shared prefix first, target last)
+    background_transition_intro=(
+        "아래 세계관 정보, 지금까지의 이야기, 그리고 이번 턴의 전개 결과를 바탕으로 "
+        "제시된 배경 전이 조건 중 엄격하게 충족된 것이 있는지 판별하라.\n"
+        "기본 원칙: 대부분의 턴에서는 배경 전이가 일어나지 않으며, action='stay'를 반환하는 것이 "
+        "정상적인 기본 응답이다. 배경 전이는 중대한 국면 전환이므로, 후보 조건의 충족이 명백하게 "
+        "입증되지 않는 한 반드시 action='stay'를 선택하라.\n"
+        "엄격한 검증 규칙:\n"
+        "- 아직 시도 중이거나 계획·의도·임박·암시 단계인 경우, 또는 관련 키워드·장소·인물만 언급된 경우는 "
+        "미충족으로 간주하고 반드시 'stay'를 선택하라.\n"
+        "- 복합 조건(예: A 그리고 B)은 모든 요건이 이미 완료되고 확정된 경우에만 충족으로 인정한다.\n"
+        "- 주어진 기록과 갱신된 상태의 확정된 사실에만 근거해 판단하며, 다음 턴의 전개나 미확인 사실을 추측하지 말라.\n"
+        "판별 절차:\n"
+        "1. 각 후보의 전이 조건을 핵심 필수 요건으로 분해하라.\n"
+        "2. 스토리 기록(특히 이번 턴)과 갱신된 상태에서 각 요건이 이미 완료·확정되었는지 직접 증거를 대조하라.\n"
+        "3. 모든 요건이 명백히 충족된 후보가 없으면 즉시 action='stay'를 선택하라.\n"
+        "4. 만약 복수의 후보가 모두 명백히 충족되었다면, 이번 턴의 결정적 사건과 가장 직접적으로 부합하는 단일 후보 1개만 선택하라."
+    ),
+    background_transition_history_header="===지금까지의 이야기===",
+    background_transition_current_turn_header="===이번 턴의 전개===",
+    background_transition_turn_event_summary_label="이번 턴 사건 요약",
+    background_transition_new_world_situation_label="이번 턴 이후 세계관 상황",
+    narrative_transition_target_header="===판별 대상: 세계관 배경===",
+    character_transition_target_header="===판별 대상: 등장인물 배경===",
+    background_transition_current_name_label="현재 배경 이름",
+    character_transition_perspective_rule=(
+        "인물 관점 규칙: 이 인물이 알고 있는 사실, 믿음, 감정, 결심 등 내면에 관한 조건은 "
+        "반드시 이 인물의 기억, 갱신된 현재 상태, 갱신된 의견을 기준으로만 판정하며, "
+        "직접 보거나 듣지 못한 비밀을 안다고 가정하지 말라."
+    ),
+    background_transition_candidates_header="===전이 후보 목록===",
+    background_transition_candidate_template=(
+        "- 전이 대상: {target_name_id}\n"
+        "  전이 조건: {condition}"
+    ),
+    background_transition_allowed_targets_label="허용된 전이 대상 목록",
+    background_transition_output_instructions=(
+        "출력은 `decision` 필드 하나를 가진 JSON 객체로 작성하라:\n"
+        '- 명백히 충족된 조건이 없을 때(기본값): {"decision": {"action": "stay"}}\n'
+        '- 명백히 충족된 조건이 있을 때: '
+        '{"decision": {"action": "transition", "target_background_name": 이름, "target_background_id": ID}}\n'
+        "'transition'을 선택할 때는 하단의 허용된 전이 대상 목록에서 `target_background_name`과 "
+        "`target_background_id`를 원문 그대로 정확히 일치시켜 작성하라."
+    ),
 )

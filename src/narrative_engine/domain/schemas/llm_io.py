@@ -165,6 +165,20 @@ def _extract_allowed_character_emotions(info: ValidationInfo) -> dict[int, list[
     return {int(character_id): list(emotions) for character_id, emotions in mapping.items()}
 
 
+def _extract_allowed_target_backgrounds(info: ValidationInfo) -> dict[int, str]:
+    """Extract required ``{target_background_id: target_background_name}`` map from context."""
+    if not info.context or "allowed_target_backgrounds" not in info.context:
+        raise InvalidOperationError(
+            "The validation context must include 'allowed_target_backgrounds'."
+        )
+    mapping = info.context["allowed_target_backgrounds"]
+    if mapping is None:
+        raise InvalidOperationError(
+            "The validation context must include 'allowed_target_backgrounds'."
+        )
+    return {int(bg_id): str(bg_name) for bg_id, bg_name in mapping.items()}
+
+
 def _validate_marker_value(
     value: str | None,
     allowed_values: list[str] | None,
@@ -647,3 +661,82 @@ class CharacterMemorySummaryResponse(BaseModel):
                 f"received {len(value)}."
             )
         return value
+
+
+# ==========================================
+# 5. Dynamic Background Transition
+# ==========================================
+
+
+class StayBackgroundDecision(BaseModel):
+    """Decision indicating no background transition condition was satisfied."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["stay"]
+
+
+class TransitionBackgroundDecision(BaseModel):
+    """Decision selecting one outgoing target background whose condition was satisfied."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["transition"]
+    target_background_name: str = Field(
+        description=(
+            "Exact name of the selected target background from the allowed transition candidates."
+        )
+    )
+    target_background_id: int = Field(
+        description=(
+            "Exact ID of the selected target background from the allowed transition candidates."
+        )
+    )
+
+    @model_validator(mode="after")
+    def validate_target_background(self, info: ValidationInfo) -> Self:
+        """Verify ``target_background_id`` is allowed and matches ``target_background_name``."""
+        allowed_targets = _extract_allowed_target_backgrounds(info)
+        if not allowed_targets:
+            raise ValueError(
+                "No background transitions are allowed. Return action='stay'."
+            )
+
+        allowed_pairs = _format_allowed_character_pairs(
+            allowed_targets,
+            set(allowed_targets.keys()),
+        )
+        if self.target_background_id not in allowed_targets:
+            raise ValueError(
+                f"Invalid target_background_id {self.target_background_id}. "
+                f"Allowed target backgrounds: [{allowed_pairs}]."
+            )
+
+        expected_name = allowed_targets[self.target_background_id]
+        if self.target_background_name != expected_name:
+            raise ValueError(
+                f"target_background_name {self.target_background_name!r} does not match "
+                f"target_background_id {self.target_background_id} (expected {expected_name!r}). "
+                f"Allowed target backgrounds: [{allowed_pairs}]."
+            )
+        return self
+
+
+BackgroundTransitionDecision = Annotated[
+    StayBackgroundDecision | TransitionBackgroundDecision,
+    Field(discriminator="action"),
+]
+
+
+class BackgroundTransitionResponse(BaseModel):
+    """Structured LLM decision on whether to stay in or transition from the active background."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: BackgroundTransitionDecision = Field(
+        description=(
+            "Choose action='stay' by default; choose action='transition' with exact "
+            "target_background_name and target_background_id only when a candidate's "
+            "condition is strictly satisfied."
+        )
+    )

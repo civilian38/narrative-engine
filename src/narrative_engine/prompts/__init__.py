@@ -3,6 +3,8 @@
 from narrative_engine.prompts.base import PromptPack
 from narrative_engine.prompts.builder import PromptBuilder, TokenCounter
 from narrative_engine.prompts.inputs import (
+    BackgroundTransitionCandidateInput,
+    CharacterBackgroundTransitionPromptInput,
     CharacterIdentityInput,
     CharacterMemoryInput,
     CharacterMemorySummaryInput,
@@ -11,6 +13,7 @@ from narrative_engine.prompts.inputs import (
     CharacterUpdatePromptInput,
     DialogueInput,
     DialogueKind,
+    NarrativeBackgroundTransitionPromptInput,
     NarrativeContextInput,
     StoryPromptInput,
     StorySummaryInput,
@@ -28,6 +31,8 @@ from narrative_engine.prompts.registry import (
 
 __all__ = [
     "BUILTIN_PROMPT_PACKS",
+    "BackgroundTransitionCandidateInput",
+    "CharacterBackgroundTransitionPromptInput",
     "CharacterIdentityInput",
     "CharacterMemoryInput",
     "CharacterMemorySummaryInput",
@@ -38,6 +43,7 @@ __all__ = [
     "DialogueKind",
     "EN_PROMPT_PACK",
     "KO_PROMPT_PACK",
+    "NarrativeBackgroundTransitionPromptInput",
     "NarrativeContextInput",
     "PromptBuilder",
     "PromptPack",
